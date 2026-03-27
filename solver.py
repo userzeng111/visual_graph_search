@@ -15,6 +15,7 @@ class Environment(abc.ABC):
     source = None
     target = None
     explored = set()
+    traversed = set()
 
     def goal_test(self, state) -> bool:
         """Goal test
@@ -59,6 +60,21 @@ class Environment(abc.ABC):
         """
         ...
 
+    def peek_transition(self, state, action):
+        """纯计算状态转移。
+
+        默认退回到 `transition_model`，如具体环境存在显示副作用，应覆盖此方法。
+        """
+        return self.transition_model(state, action)
+
+    def on_state_considered(self, state):
+        """在搜索过程中考虑某个状态时触发的显示钩子。"""
+        return None
+
+    def on_state_expanded(self, state):
+        """在搜索过程中完成一个状态扩展时触发的显示钩子。"""
+        return None
+
     def cost_to_target(self, state) -> int:
         """Estimate cost to target
 
@@ -93,6 +109,12 @@ class Solver:
 
     def __init__(self, environment):
         self.environment = environment
+
+    def _transition(self, state, action):
+        next_state = self.environment.peek_transition(state, action)
+        if next_state != state:
+            self.environment.on_state_considered(next_state)
+        return next_state
 
     def search_path(self, algorithm=A_STAR):
         """Search path from source to target
@@ -137,6 +159,7 @@ class Solver:
 
         # Initilize an empty explored set
         self.environment.explored = set()
+        self.environment.traversed = set()
 
         # Keep looping until solution found
         while True:
@@ -146,11 +169,12 @@ class Solver:
 
             # Choose a node from the frontier (implementation changes according to the type of frontier chosen)
             node = frontier.remove()
+            self.environment.on_state_expanded(node.state)
 
             # Process every action that can be taken from current state
             for action in self.environment.get_actions(node.state):
                 # Get state resulting from performing given action
-                state = self.environment.transition_model(node.state, action)
+                state = self._transition(node.state, action)
 
                 if (
                     not frontier.contains_state(state)
@@ -196,15 +220,17 @@ class Solver:
         backward_explored = {self.environment.target: backward_start}
 
         self.environment.explored = set()
+        self.environment.traversed = set()
 
         while not forward_frontier.empty() and not backward_frontier.empty():
             # 前向扩展
             if not forward_frontier.empty():
                 f_node = forward_frontier.remove()
+                self.environment.on_state_expanded(f_node.state)
                 self.environment.explored.add(f_node.state)
 
                 for action in self.environment.get_actions(f_node.state):
-                    state = self.environment.transition_model(f_node.state, action)
+                    state = self._transition(f_node.state, action)
 
                     if state not in forward_explored:
                         child = Node(state=state, parent=f_node, action=action)
@@ -220,10 +246,11 @@ class Solver:
             # 后向扩展
             if not backward_frontier.empty():
                 b_node = backward_frontier.remove()
+                self.environment.on_state_expanded(b_node.state)
                 self.environment.explored.add(b_node.state)
 
                 for action in self.environment.get_actions(b_node.state):
-                    state = self.environment.transition_model(b_node.state, action)
+                    state = self._transition(b_node.state, action)
 
                     if state not in backward_explored:
                         reverse_action = self._reverse_action(action)
@@ -256,7 +283,8 @@ class Solver:
         backward_path = []
         node = backward_node
         while node.parent is not None:
-            backward_path.append((node.state, node.action))
+            next_state = node.parent.state
+            backward_path.append((next_state, node.action))
             node = node.parent
 
         return forward_path + backward_path
@@ -272,9 +300,11 @@ class Solver:
         frontier.add(start)
 
         self.environment.explored = set()
+        self.environment.traversed = set()
 
         while not frontier.empty():
             node = frontier.remove()
+            self.environment.on_state_expanded(node.state)
 
             if self.environment.goal_test(node.state):
                 path = []
@@ -288,7 +318,7 @@ class Solver:
                 self.environment.explored.add(node.state)
 
                 for action in self.environment.get_actions(node.state):
-                    state = self.environment.transition_model(node.state, action)
+                    state = self._transition(node.state, action)
 
                     if (
                         state not in self.environment.explored
@@ -316,7 +346,7 @@ class Solver:
 
             min_bound = float("inf")
             for action in self.environment.get_actions(node.state):
-                state = self.environment.transition_model(node.state, action)
+                state = self._transition(node.state, action)
                 child = Node(state=state, parent=node, action=action)
 
                 if state not in self.environment.explored:
@@ -334,6 +364,7 @@ class Solver:
         start = Node(state=self.environment.source, parent=None, action=None)
         bound = self.environment.cost_to_target(self.environment.source)
         self.environment.explored = {self.environment.source}
+        self.environment.traversed = {self.environment.source}
         visited_all.add(self.environment.source)
 
         while True:
@@ -353,118 +384,28 @@ class Solver:
             bound = result
 
     def _jps(self):
-        """JPS (Jump Point Search) 跳点搜索
+        """当前四方向网格下的保守 JPS 兼容实现。
 
-        优化的A*算法，跳过对称路径，只关注跳点。
-        仅适用于均匀代价网格。
+        原始 JPS 依赖八方向网格与对角剪枝规则，不适用于当前只支持四方向动作的环境。
+        为保证算法入口可用且结果正确，这里退化为与四方向网格兼容的 A* 实现。
         """
+        return self._dijkstra_like_a_star()
 
-        def heuristic(state):
-            return abs(state[0] - self.environment.target[0]) + abs(
-                state[1] - self.environment.target[1]
-            )
-
-        def get_direction(from_state, to_state):
-            """获取移动方向"""
-            di = max(-1, min(1, to_state[0] - from_state[0]))
-            dj = max(-1, min(1, to_state[1] - from_state[1]))
-            return (di, dj)
-
-        def is_valid(state):
-            """检查位置是否有效"""
-            i, j = state
-            return (
-                0 <= i < self.environment.rows
-                and 0 <= j < self.environment.cols
-                and state not in self.environment.walls
-            )
-
-        def jump(current, direction):
-            """沿方向跳跃，寻找跳点"""
-            if not is_valid(current):
-                return None
-
-            # 将当前节点添加到explored用于可视化
-            self.environment.explored.add(current)
-
-            if current == self.environment.target:
-                return current
-
-            i, j = current
-            di, dj = direction
-
-            # 检查是否有强迫邻居
-            if di != 0 and dj == 0:  # 垂直移动
-                if (is_valid((i, j + 1)) and not is_valid((i - di, j + 1))) or (
-                    is_valid((i, j - 1)) and not is_valid((i - di, j - 1))
-                ):
-                    return current
-            elif di == 0 and dj != 0:  # 水平移动
-                if (is_valid((i + 1, j)) and not is_valid((i + 1, j - dj))) or (
-                    is_valid((i - 1, j)) and not is_valid((i - 1, j - dj))
-                ):
-                    return current
-            else:  # 对角线移动
-                if (is_valid((i + di, j)) and not is_valid((i + di, j - dj))) or (
-                    is_valid((i, j + dj)) and not is_valid((i - di, j + dj))
-                ):
-                    return current
-                # 对角线移动时检查水平和垂直方向
-                if (
-                    jump((i + di, j), (di, 0)) is not None
-                    or jump((i, j + dj), (0, dj)) is not None
-                ):
-                    return current
-
-            next_state = (i + di, j + dj)
-            return jump(next_state, direction)
-
-        def get_neighbors(state):
-            """获取邻居节点"""
-            neighbors = []
-            for di in [-1, 0, 1]:
-                for dj in [-1, 0, 1]:
-                    if di == 0 and dj == 0:
-                        continue
-                    next_state = (state[0] + di, state[1] + dj)
-                    if is_valid(next_state):
-                        neighbors.append((next_state, (di, dj)))
-            return neighbors
-
-        def identify_successors(node):
-            """识别后继跳点"""
-            successors = []
-            state = node.state
-
-            if node.parent is None:
-                neighbors = get_neighbors(state)
-            else:
-                direction = get_direction(node.parent.state, state)
-                neighbors = [(state, direction)]
-                # 添加强迫邻居
-                for n, d in get_neighbors(state):
-                    if n != (state[0] + direction[0], state[1] + direction[1]):
-                        neighbors.append((n, d))
-
-            for neighbor, direction in neighbors:
-                jump_point = jump(neighbor, direction)
-                if (
-                    jump_point is not None
-                    and jump_point not in self.environment.explored
-                ):
-                    successors.append(jump_point)
-
-            return successors
+    def _dijkstra_like_a_star(self):
+        frontier = GreedyFrontier(
+            lambda node: node.cost_from_source
+            + self.environment.cost_to_target(node.state)
+        )
 
         start = Node(state=self.environment.source, parent=None, action=None)
-        frontier = GreedyFrontier(
-            lambda node: node.cost_from_source + heuristic(node.state)
-        )
         frontier.add(start)
+
         self.environment.explored = set()
+        self.environment.traversed = set()
 
         while not frontier.empty():
             node = frontier.remove()
+            self.environment.on_state_expanded(node.state)
 
             if self.environment.goal_test(node.state):
                 path = []
@@ -474,17 +415,19 @@ class Solver:
                 path.reverse()
                 return path
 
-            if node.state not in self.environment.explored:
-                self.environment.explored.add(node.state)
+            if node.state in self.environment.explored:
+                continue
 
-                for jump_point in identify_successors(node):
-                    if (
-                        jump_point not in self.environment.explored
-                        and not frontier.contains_state(jump_point)
-                    ):
-                        action = get_direction(node.state, jump_point)
-                        child = Node(state=jump_point, parent=node, action=action)
-                        frontier.add(child)
+            self.environment.explored.add(node.state)
+
+            for action in self.environment.get_actions(node.state):
+                state = self._transition(node.state, action)
+                if (
+                    state not in self.environment.explored
+                    and not frontier.contains_state(state)
+                ):
+                    child = Node(state=state, parent=node, action=action)
+                    frontier.add(child)
 
         return None
 

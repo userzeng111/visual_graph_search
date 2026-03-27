@@ -63,6 +63,7 @@ class Board(Environment):
         selected source and target cells and walls.
         """
         self.explored = set()
+        self.traversed = set()
         self.path = []
         self.draw()
         pygame.display.flip()
@@ -117,12 +118,31 @@ class Board(Environment):
             i, j = state[0], state[1]+1
 
         if (i, j) not in self.walls:
-            self.cells[i][j].draw(Cell.ACTIVE)
-            pygame.display.flip()
-
             return i, j
         else:
             return state
+
+    def peek_transition(self, state, action):
+        """无显示副作用的状态转移计算。"""
+        return self.transition_model(state, action)
+
+    def on_state_considered(self, state):
+        """在搜索考虑某个节点时显示活动状态。"""
+        if state in self.walls or state == self.source or state == self.target:
+            return
+
+        self.traversed.add(state)
+        self.cells[state[0]][state[1]].draw(Cell.ACTIVE)
+        pygame.display.flip()
+
+    def on_state_expanded(self, state):
+        """在搜索完成当前节点扩展时保留遍历痕迹。"""
+        if state in self.walls or state == self.source or state == self.target:
+            return
+
+        self.traversed.add(state)
+        self.cells[state[0]][state[1]].draw(Cell.EXPLORED)
+        pygame.display.flip()
 
     def cost_to_target(self, cell):
         """Estimate cost to target
@@ -154,7 +174,7 @@ class Board(Environment):
                 elif self.path is not None and cell.position in [item[0] for item in self.path]:
                     # If cell is part of the path found
                     cell.draw(Cell.PATH)
-                elif cell.position in self.explored:
+                elif cell.position in self.traversed:
                     cell.draw(Cell.EXPLORED)
                 elif cell.position in self.walls:
                     cell.draw(Cell.WALL)

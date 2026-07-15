@@ -1,418 +1,238 @@
-import pygame
 import sys
 import time
-import random
 
-from solver import Solver
+import pygame
+
 from board import Board
+from local_planner import DynamicWindowPlanner
+from solver import Solver
 from ui_metrics import RunStatsStore
 
 
-def load_ui_font(size):
-    candidate_fonts = [
-        "microsoftyaheiui",
-        "microsoftyahei",
-        "simhei",
-        "simsun",
-    ]
+WIDTH, HEIGHT = 1180, 760
+PADDING = 18
+MAP_SIZES = (25, 50, 75, 100)
+ALGORITHMS = (
+    ("DFS", Solver.DFS), ("BFS", Solver.BFS), ("贪心", Solver.GREEDY_BFS), ("A*", Solver.A_STAR),
+    ("双向BFS", Solver.BIDIRECTIONAL_BFS), ("Dijkstra", Solver.DIJKSTRA), ("IDA*", Solver.IDA_STAR), ("JPS", Solver.JPS),
+)
 
-    for font_name in candidate_fonts:
-        font_path = pygame.font.match_font(font_name)
-        if font_path:
-            return pygame.font.Font(font_path, size)
 
+def load_font(size):
+    for name in ("microsoftyaheiui", "microsoftyahei", "simhei", "simsun"):
+        path = pygame.font.match_font(name)
+        if path:
+            return pygame.font.Font(path, size)
     return pygame.font.Font("assets/fonts/OpenSans-Regular.ttf", size)
 
 
+def draw_button(screen, rect, label, font, selected=False, enabled=True):
+    color = (80, 187, 235) if selected else (70, 77, 92)
+    if not enabled:
+        color = (47, 50, 60)
+    pygame.draw.rect(screen, color, rect, border_radius=5)
+    pygame.draw.rect(screen, (140, 153, 178), rect, 1, border_radius=5)
+    text = font.render(label, True, (245, 247, 250) if enabled else (150, 150, 150))
+    screen.blit(text, text.get_rect(center=rect.center))
+
+
+def draw_legend(screen, font, x, y):
+    items = (
+        (Board.SOURCE, "起点"), (Board.TARGET, "终点"), (Board.ROBOT, "机器人"),
+        (Board.WALL, "静态障碍"), (Board.DYNAMIC_OBSTACLE, "动态障碍"),
+        (Board.GLOBAL_EXPLORED, "全局遍历"), (Board.GLOBAL_PATH, "全局路径"),
+        (Board.LOCAL_EXPLORED, "局部候选"), (Board.LOCAL_PATH, "局部预测"),
+        (Board.EXECUTED_PATH, "实际轨迹"),
+    )
+    for index, (color, label) in enumerate(items):
+        row, col = divmod(index, 3)
+        left = x + col * 102
+        top = y + row * 24
+        pygame.draw.rect(screen, color, (left, top + 3, 15, 15))
+        screen.blit(font.render(label, True, (210, 218, 230)), (left + 20, top))
+
+
 def main():
-    width = 900
-    height = 600
-
-    padding = 20
-
     pygame.init()
-    screen = pygame.display.set_mode((width, height))
+    pygame.display.set_caption("全局 + 局部路径规划演示")
+    screen = pygame.display.set_mode((WIDTH, HEIGHT))
+    clock = pygame.time.Clock()
+    title_font, font, small_font = load_font(25), load_font(17), load_font(14)
 
-    # 字体
-    OPEN_SANS = "assets/fonts/OpenSans-Regular.ttf"
-    smallFont = pygame.font.Font(OPEN_SANS, 20)
-    mediumFont = pygame.font.Font(OPEN_SANS, 28)
-    uiSmallFont = load_ui_font(18)
-    uiMediumFont = load_ui_font(24)
-    uiButtonFont = load_ui_font(22)
+    board_width = 730
+    board = Board(screen, (PADDING, PADDING), (board_width, board_width), 50, 50)
+    planner = DynamicWindowPlanner()
+    stats = RunStatsStore()
+    selected_algorithm = Solver.A_STAR
+    selected_name = "A*"
+    running = False
+    message = "请生成地图，然后选择全局算法并计算路径。"
+    last_step_at = 0
+    obstacle_count_text = "3"
+    obstacle_input_active = False
 
-    # 计算棋盘区域尺寸
-    board_width = ((2 / 3) * width) - (padding * 2)
-    board_height = height - (padding * 2)
+    panel_x = PADDING + board_width + 18
 
-    board = Board(screen, (padding, padding), (board_width, board_height), 25, 25)
-    stats_store = RunStatsStore()
-
-    def run_algorithm(algorithm, algorithm_name):
+    def calculate_global_path():
+        nonlocal message, running
         if board.source is None or board.target is None:
+            message = "请先生成随机地图或设置起点、终点。"
             return
+        running = False
+        board.clean(clear_global=True)
+        board.search_layer = "global"
+        started = time.perf_counter()
+        path = Solver(board).search_path(selected_algorithm)
+        elapsed_ms = (time.perf_counter() - started) * 1000
+        board.global_path = path or []
+        board.path = board.global_path
+        board.robot = board.source
+        requested_obstacle_count = max(1, min(12, int(obstacle_count_text or "3")))
+        if path:
+            board.place_dynamic_obstacles(board.global_states(), requested_obstacle_count)
+        stats.record_run(selected_name, path, elapsed_ms)
+        message = (
+            f"全局路径已生成，已布置 {len(board.dynamic_obstacles)}/{requested_obstacle_count} 个动态障碍。"
+            if path
+            else "未找到全局可行路径，请重新生成地图。"
+        )
 
-        solver = Solver(board)
-        board.clean()
-
-        started_at = time.perf_counter()
-        board.path = solver.search_path(algorithm)
-        elapsed_ms = (time.perf_counter() - started_at) * 1000
-
-        stats_store.record_run(algorithm_name, board.path, elapsed_ms)
-
-    # 按钮布局常量
-    button_height = 36
-    button_gap = 6
-    panel_x = int((2 / 3) * width + padding)
-    panel_width = int((width / 3) - padding * 2)
-    half_width = (panel_width - button_gap) // 2
+    def simulation_step():
+        nonlocal running, message
+        board.update_dynamic_obstacles()
+        trajectory, explored, target = planner.plan(
+            board.robot, board.global_states(), board.walls, board.dynamic_positions(), board.rows, board.cols,
+        )
+        board.local_traversed = explored
+        board.local_path = trajectory
+        if not trajectory:
+            running = False
+            message = "DWA 未找到安全局部轨迹，仿真已暂停。"
+            return
+        board.robot = trajectory[0]
+        board.executed_path.append(board.robot)
+        if board.robot == board.target:
+            running = False
+            message = "机器人已到达终点。"
+        else:
+            message = f"DWA 正在避障，局部参考点：({target[0]}, {target[1]})"
 
     while True:
-        # 检查是否关闭窗口
+        now = pygame.time.get_ticks()
+        algo_rects = []
+        for index in range(len(ALGORITHMS)):
+            row, col = divmod(index, 2)
+            algo_rects.append(pygame.Rect(panel_x + col * 205, 82 + row * 42, 195, 34))
+        size_rects = [pygame.Rect(panel_x + i * 101, 290, 93, 32) for i in range(len(MAP_SIZES))]
+        maze_rect = pygame.Rect(panel_x, 340, 128, 36)
+        standard_rect = pygame.Rect(panel_x + 136, 340, 128, 36)
+        global_rect = pygame.Rect(panel_x + 272, 340, 128, 36)
+        obstacle_input_rect = pygame.Rect(panel_x, 386, 128, 36)
+        start_rect = pygame.Rect(panel_x + 136, 386, 128, 36)
+        clear_rect = pygame.Rect(panel_x + 272, 386, 128, 36)
+
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
+                pygame.quit()
                 sys.exit()
+            if event.type == pygame.KEYDOWN and obstacle_input_active:
+                if event.key == pygame.K_BACKSPACE:
+                    obstacle_count_text = obstacle_count_text[:-1]
+                elif event.unicode.isdigit() and len(obstacle_count_text) < 2:
+                    candidate = obstacle_count_text + event.unicode
+                    if int(candidate) <= 12:
+                        obstacle_count_text = candidate
+                continue
+            if event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                mouse = event.pos
+                if obstacle_input_rect.collidepoint(mouse):
+                    if not obstacle_input_active:
+                        obstacle_count_text = ""
+                    obstacle_input_active = True
+                    continue
+                if obstacle_input_active and not obstacle_count_text:
+                    obstacle_count_text = "3"
+                obstacle_input_active = False
+                for index, rect in enumerate(algo_rects):
+                    if rect.collidepoint(mouse):
+                        selected_name, selected_algorithm = ALGORITHMS[index]
+                        message = f"已选择全局规划器：{selected_name}"
+                for index, rect in enumerate(size_rects):
+                    if rect.collidepoint(mouse):
+                        board.set_grid_size(MAP_SIZES[index], MAP_SIZES[index])
+                        running = False
+                        message = f"已切换为 {MAP_SIZES[index]}×{MAP_SIZES[index]} 地图，请生成随机地图。"
+                if maze_rect.collidepoint(mouse):
+                    board.generate_maze()
+                    running = False
+                    message = f"已生成有效随机地图（种子 {board.random_seed}），请计算全局路径。"
+                elif standard_rect.collidepoint(mouse):
+                    board.generate_maze(seed=20260714)
+                    running = False
+                    message = "已生成可复现的标准演示地图，请计算全局路径。"
+                elif global_rect.collidepoint(mouse):
+                    calculate_global_path()
+                elif start_rect.collidepoint(mouse):
+                    if board.global_path:
+                        running = not running
+                        message = "DWA 局部仿真已启动。" if running else "DWA 局部仿真已暂停。"
+                    else:
+                        message = "请先计算全局路径。"
+                elif clear_rect.collidepoint(mouse):
+                    board.clean(clear_global=True)
+                    running = False
+                    message = "已清除路径与搜索显示。"
+                else:
+                    cell = board.cell_at_pixel(mouse)
+                    if cell and cell not in (board.source, board.target, board.robot):
+                        if cell in board.walls:
+                            board.walls.remove(cell)
+                        else:
+                            board.walls.add(cell)
+                        board.clean(clear_global=True)
+                        running = False
+                        message = "已修改静态障碍；请重新计算全局路径。"
 
-        screen.fill((0, 0, 0))
+        if running and now - last_step_at >= 260:
+            simulation_step()
+            last_step_at = now
+
+        screen.fill((20, 23, 31))
         board.draw()
+        pygame.draw.rect(screen, (142, 153, 172), (PADDING, PADDING, board_width, board_width), 1)
+        screen.blit(title_font.render("全局 + 局部路径规划", True, (238, 242, 250)), (panel_x, 18))
+        screen.blit(font.render(f"全局规划器：{selected_name}", True, (180, 220, 255)), (panel_x, 52))
 
-        # 算法标签
-        algo_label_y = padding
-        algoLabel = uiSmallFont.render("寻路算法", True, (200, 200, 200))
-        screen.blit(algoLabel, (panel_x, algo_label_y))
+        for index, ((name, algorithm), rect) in enumerate(zip(ALGORITHMS, algo_rects)):
+            draw_button(screen, rect, name, small_font, algorithm == selected_algorithm)
 
-        # 算法按钮区域（两列布局，4行）
-        algo_start_y = algo_label_y + 22
+        screen.blit(font.render("地图尺寸", True, (220, 224, 235)), (panel_x, 258))
+        for size, rect in zip(MAP_SIZES, size_rects):
+            draw_button(screen, rect, f"{size}×{size}", small_font, board.rows == size)
+        draw_button(screen, maze_rect, "有效随机", small_font)
+        draw_button(screen, standard_rect, "标准演示", small_font)
+        draw_button(screen, global_rect, "计算全局", small_font, bool(board.global_path))
+        input_color = (80, 187, 235) if obstacle_input_active else (48, 54, 67)
+        pygame.draw.rect(screen, input_color, obstacle_input_rect, border_radius=5)
+        pygame.draw.rect(screen, (140, 153, 178), obstacle_input_rect, 1, border_radius=5)
+        value = obstacle_count_text or "-"
+        screen.blit(small_font.render(f"动态数量：{value}", True, (245, 247, 250)), (obstacle_input_rect.x + 9, obstacle_input_rect.y + 10))
+        draw_button(screen, start_rect, "暂停" if running else "启动 DWA", small_font, running, bool(board.global_path))
+        draw_button(screen, clear_rect, "清除显示", small_font)
 
-        # 左列按钮
-        # DFS 按钮
-        dfsButton = pygame.Rect(panel_x, algo_start_y, half_width, button_height)
-        buttonText = uiButtonFont.render("DFS", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = dfsButton.center
-        pygame.draw.rect(screen, (255, 255, 255), dfsButton)
-        screen.blit(buttonText, buttonRect)
-
-        # GREEDY BFS 按钮
-        greedyBfsButton = pygame.Rect(
-            panel_x,
-            algo_start_y + button_height + button_gap,
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("GREEDY", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = greedyBfsButton.center
-        pygame.draw.rect(screen, (255, 255, 255), greedyBfsButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 双向BFS 按钮
-        bidirectionalButton = pygame.Rect(
-            panel_x,
-            algo_start_y + 2 * (button_height + button_gap),
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("双向BFS", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = bidirectionalButton.center
-        pygame.draw.rect(screen, (200, 255, 200), bidirectionalButton)
-        screen.blit(buttonText, buttonRect)
-
-        # IDA* 按钮
-        idaStarButton = pygame.Rect(
-            panel_x,
-            algo_start_y + 3 * (button_height + button_gap),
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("IDA*", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = idaStarButton.center
-        pygame.draw.rect(screen, (255, 220, 200), idaStarButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 右列按钮
-        right_col_x = panel_x + half_width + button_gap
-
-        # BFS 按钮
-        bfsButton = pygame.Rect(right_col_x, algo_start_y, half_width, button_height)
-        buttonText = uiButtonFont.render("BFS", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = bfsButton.center
-        pygame.draw.rect(screen, (255, 255, 255), bfsButton)
-        screen.blit(buttonText, buttonRect)
-
-        # A* 按钮
-        aStarButton = pygame.Rect(
-            right_col_x,
-            algo_start_y + button_height + button_gap,
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("A*", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = aStarButton.center
-        pygame.draw.rect(screen, (255, 255, 255), aStarButton)
-        screen.blit(buttonText, buttonRect)
-
-        # Dijkstra 按钮
-        dijkstraButton = pygame.Rect(
-            right_col_x,
-            algo_start_y + 2 * (button_height + button_gap),
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("Dijkstra", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = dijkstraButton.center
-        pygame.draw.rect(screen, (200, 200, 255), dijkstraButton)
-        screen.blit(buttonText, buttonRect)
-
-        # JPS 按钮
-        jpsButton = pygame.Rect(
-            right_col_x,
-            algo_start_y + 3 * (button_height + button_gap),
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("JPS", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = jpsButton.center
-        pygame.draw.rect(screen, (200, 255, 255), jpsButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 操作按钮区域
-        ops_label_y = algo_start_y + 4 * (button_height + button_gap) + 8
-        opsLabel = uiSmallFont.render("操作", True, (200, 200, 200))
-        screen.blit(opsLabel, (panel_x, ops_label_y))
-
-        ops_start_y = ops_label_y + 22
-
-        # 清空路径按钮
-        cleanButton = pygame.Rect(panel_x, ops_start_y, half_width, button_height)
-        buttonText = uiButtonFont.render("清空路径", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = cleanButton.center
-        pygame.draw.rect(screen, (255, 255, 255), cleanButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 重置棋盘按钮
-        resetButton = pygame.Rect(
-            right_col_x,
-            ops_start_y,
-            half_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("重置棋盘", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = resetButton.center
-        pygame.draw.rect(screen, (255, 255, 255), resetButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 随机迷宫按钮
-        randomMazeButton = pygame.Rect(
-            panel_x,
-            ops_start_y + button_height + button_gap,
-            panel_width,
-            button_height,
-        )
-        buttonText = uiButtonFont.render("随机迷宫", True, (0, 0, 0))
-        buttonRect = buttonText.get_rect()
-        buttonRect.center = randomMazeButton.center
-        pygame.draw.rect(screen, (255, 200, 200), randomMazeButton)
-        screen.blit(buttonText, buttonRect)
-
-        # 信息区域 - 使用表格布局
-        info_start_y = ops_start_y + 2 * (button_height + button_gap) + 12
-        comparison_rows = stats_store.comparison_rows()
-        log_entries = stats_store.log_entries()
-
-        # 最近运行结果区域
-        resultLabel = uiSmallFont.render("最近运行结果", True, (180, 220, 255))
-        screen.blit(resultLabel, (panel_x, info_start_y))
-
-        # 表头
-        header_y = info_start_y + 22
-        header_bg = pygame.Rect(panel_x, header_y, panel_width, 20)
-        pygame.draw.rect(screen, (50, 50, 70), header_bg)
-
-        col_algo = panel_x + 4
-        col_status = panel_x + 65
-        col_steps = panel_x + 115
-        col_time = panel_x + 165
-
-        header_font = load_ui_font(13)
-        screen.blit(
-            header_font.render("算法", True, (200, 200, 200)), (col_algo, header_y + 3)
-        )
-        screen.blit(
-            header_font.render("状态", True, (200, 200, 200)),
-            (col_status, header_y + 3),
-        )
-        screen.blit(
-            header_font.render("步数", True, (200, 200, 200)), (col_steps, header_y + 3)
-        )
-        screen.blit(
-            header_font.render("耗时", True, (200, 200, 200)), (col_time, header_y + 3)
-        )
-
-        # 表格内容 - 只显示最近运行的4个
-        recent_algorithms = stats_store.recent_runs()
-        row_height = 18
-        content_start_y = header_y + 20
-
-        for index, row in enumerate(recent_algorithms[:4]):
-            row_y = content_start_y + index * row_height
-            # 交替行背景色
-            if index % 2 == 0:
-                row_bg = pygame.Rect(panel_x, row_y, panel_width, row_height)
-                pygame.draw.rect(screen, (35, 35, 45), row_bg)
-
-            # 状态颜色
-            status_color = (
-                (100, 255, 100)
-                if row["status"] == "已找到"
-                else (255, 100, 100)
-                if row["status"] == "未找到"
-                else (180, 180, 180)
-            )
-
-            screen.blit(
-                header_font.render(row["algorithm"], True, (255, 255, 255)),
-                (col_algo, row_y + 2),
-            )
-            screen.blit(
-                header_font.render(row["status"], True, status_color),
-                (col_status, row_y + 2),
-            )
-            screen.blit(
-                header_font.render(str(row["path_length"]), True, (255, 255, 255)),
-                (col_steps, row_y + 2),
-            )
-            screen.blit(
-                header_font.render(
-                    str(row["elapsed_ms"]) + "ms", True, (255, 255, 255)
-                ),
-                (col_time, row_y + 2),
-            )
-
-        # 运行日志区域
-        log_title_y = content_start_y + 4 * row_height + 12
-        logLabel = uiSmallFont.render("运行日志", True, (180, 220, 255))
-        screen.blit(logLabel, (panel_x, log_title_y))
-
-        log_box = pygame.Rect(panel_x, log_title_y + 22, panel_width, 54)
-        pygame.draw.rect(screen, (25, 25, 35), log_box)
-        pygame.draw.rect(screen, (80, 80, 100), log_box, 1)
-
-        visible_logs = log_entries[-3:] if log_entries else ["等待执行算法..."]
-        for index, line in enumerate(visible_logs):
-            # 添加序号
-            log_text = f"{index + 1}. {line}" if log_entries else line
-            text = header_font.render(log_text, True, (200, 200, 200))
-            screen.blit(text, (log_box.x + 8, log_box.y + 6 + index * 16))
-
-        # 鼠标操作
-        left, _, right = pygame.mouse.get_pressed()
-
-        if left == 1:
-            mouse = pygame.mouse.get_pos()
-
-            # 点击 DFS 按钮
-            if dfsButton.collidepoint(mouse):
-                run_algorithm(Solver.DFS, "DFS")
-                time.sleep(0.2)
-
-            # 点击 BFS 按钮
-            elif bfsButton.collidepoint(mouse):
-                run_algorithm(Solver.BFS, "BFS")
-                time.sleep(0.2)
-
-            # 点击 GREEDY BFS 按钮
-            elif greedyBfsButton.collidepoint(mouse):
-                run_algorithm(Solver.GREEDY_BFS, "GREEDY BFS")
-                time.sleep(0.2)
-
-            # 点击 A* 按钮
-            elif aStarButton.collidepoint(mouse):
-                run_algorithm(Solver.A_STAR, "A*")
-                time.sleep(0.2)
-
-            # 点击双向BFS 按钮
-            elif bidirectionalButton.collidepoint(mouse):
-                run_algorithm(Solver.BIDIRECTIONAL_BFS, "双向BFS")
-                time.sleep(0.2)
-
-            # 点击 Dijkstra 按钮
-            elif dijkstraButton.collidepoint(mouse):
-                run_algorithm(Solver.DIJKSTRA, "Dijkstra")
-                time.sleep(0.2)
-
-            # 点击 IDA* 按钮
-            elif idaStarButton.collidepoint(mouse):
-                run_algorithm(Solver.IDA_STAR, "IDA*")
-                time.sleep(0.2)
-
-            # 点击 JPS 按钮
-            elif jpsButton.collidepoint(mouse):
-                run_algorithm(Solver.JPS, "JPS")
-                time.sleep(0.2)
-
-            # 点击清空路径按钮
-            elif cleanButton.collidepoint(mouse):
-                board.clean()
-                time.sleep(0.2)
-
-            # 点击重置棋盘按钮
-            elif resetButton.collidepoint(mouse):
-                board.reset()
-                time.sleep(0.2)
-
-            # 点击随机迷宫按钮
-            elif randomMazeButton.collidepoint(mouse):
-                board.reset()
-                # 随机生成迷宫墙壁
-                wall_count = int(board.rows * board.cols * 0.25)
-                all_positions = [
-                    (i, j) for i in range(board.rows) for j in range(board.cols)
-                ]
-                random.shuffle(all_positions)
-                for pos in all_positions[:wall_count]:
-                    board.walls.add(pos)
-                # 随机设置起点和终点
-                free_positions = [
-                    p for p in all_positions[wall_count:] if p not in board.walls
-                ]
-                if len(free_positions) >= 2:
-                    board.source = free_positions[0]
-                    board.target = free_positions[1]
-                board.draw()
-                time.sleep(0.2)
-
-            # 左键点击格子，设置墙体
-            else:
-                for row in board.cells:
-                    for cell in row:
-                        if cell.rect.collidepoint(mouse):
-                            board.walls.add(cell.position)
-
-        elif right == 1:
-            mouse = pygame.mouse.get_pos()
-
-            # 右键点击格子，先设置起点，再设置终点
-            for row in board.cells:
-                for cell in row:
-                    if cell.rect.collidepoint(mouse):
-                        if board.source is None:
-                            board.source = cell.position
-                        elif board.target is None:
-                            board.target = cell.position
-
-            time.sleep(0.1)
-
+        screen.blit(font.render("显示图例", True, (220, 224, 235)), (panel_x, 448))
+        draw_legend(screen, small_font, panel_x, 477)
+        pygame.draw.rect(screen, (35, 40, 52), (panel_x, 568, 400, 78), border_radius=5)
+        screen.blit(font.render("状态", True, (180, 220, 255)), (panel_x + 10, 577))
+        for index, line in enumerate((message[i:i + 29] for i in range(0, len(message), 29))):
+            screen.blit(small_font.render(line, True, (220, 225, 235)), (panel_x + 10, 603 + index * 18))
+        summary = stats.latest_summary()
+        if summary:
+            info = f"最近全局结果：{summary['algorithm']}，{summary['path_length']} 步，{summary['elapsed_ms']}ms"
+            screen.blit(small_font.render(info, True, (195, 205, 220)), (panel_x, 665))
+        screen.blit(small_font.render("点击“动态数量”后输入 1–12；左键地图可增删静态障碍", True, (160, 170, 185)), (panel_x, 700))
         pygame.display.flip()
+        clock.tick(60)
 
 
 if __name__ == "__main__":

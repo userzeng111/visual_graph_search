@@ -49,6 +49,16 @@ class MapGenerationTests(unittest.TestCase):
         color = board._cell_color((2, 2), {(2, 2)}, set(), {(2, 2)}, set())
         self.assertEqual(color, Board.EXECUTED_PATH)
 
+    def test_diagonal_local_step_expands_to_safe_orthogonal_steps(self):
+        board = Board(self.screen, (0, 0), (200, 200), 10, 10)
+        self.assertEqual(board.expand_orthogonal_trajectory((4, 4), [(3, 5)]), [(3, 4), (3, 5)])
+
+        board.walls = {(3, 4)}
+        self.assertEqual(board.expand_orthogonal_trajectory((4, 4), [(3, 5)]), [(4, 5), (3, 5)])
+
+        board.walls = {(3, 4), (4, 5)}
+        self.assertEqual(board.expand_orthogonal_trajectory((4, 4), [(3, 5)]), [])
+
 
 if __name__ == "__main__":
     unittest.main()

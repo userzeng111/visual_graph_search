@@ -231,6 +231,39 @@ class Board(Environment):
     def dynamic_positions(self):
         return {item["position"] for item in self.dynamic_obstacles}
 
+    def expand_orthogonal_trajectory(self, start, trajectory):
+        """将局部规划器的斜向输出安全展开为四邻接执行轨迹。"""
+        current = start
+        expanded = []
+        occupied = self.dynamic_positions()
+        for target in trajectory:
+            vertical = [(row, current[1]) for row in self._between(current[0], target[0])]
+            horizontal = [(target[0], col) for col in self._between(current[1], target[1])]
+            vertical_first = vertical + [(target[0], col) for col in self._between(current[1], target[1])]
+            horizontal_first = [(current[0], col) for col in self._between(current[1], target[1])]
+            horizontal_first += [(row, target[1]) for row in self._between(current[0], target[0])]
+            choices = (vertical_first, horizontal_first) if current[0] != target[0] else (horizontal_first,)
+            choice = next((item for item in choices if self._trajectory_is_safe(item, occupied)), None)
+            if choice is None:
+                return []
+            expanded.extend(choice)
+            current = target
+        return expanded
+
+    @staticmethod
+    def _between(source, target):
+        step = 1 if target > source else -1
+        return range(source + step, target + step, step) if source != target else ()
+
+    def _trajectory_is_safe(self, trajectory, occupied):
+        return all(
+            0 <= cell[0] < self.rows
+            and 0 <= cell[1] < self.cols
+            and cell not in self.walls
+            and cell not in occupied
+            for cell in trajectory
+        )
+
     def cell_at_pixel(self, point):
         x, y = point
         col = int((x - self.origin[0]) / self.cell_size)

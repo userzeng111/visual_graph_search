@@ -4,6 +4,8 @@ import time
 import pygame
 
 from board import Board
+from frenet_planner import FrenetLatticePlanner
+from hybrid_astar import HybridAStarPlanner
 from local_planner import DynamicWindowPlanner
 from solver import Solver
 from ui_metrics import RunStatsStore
@@ -61,7 +63,10 @@ def main():
 
     board_width = 730
     board = Board(screen, (PADDING, PADDING), (board_width, board_width), 50, 50)
-    planner = DynamicWindowPlanner()
+    dwa_planner = DynamicWindowPlanner()
+    frenet_planner = FrenetLatticePlanner()
+    hybrid_planner = HybridAStarPlanner()
+    local_planner_name = "DWA"
     stats = RunStatsStore()
     selected_algorithm = Solver.A_STAR
     selected_name = "A*"
@@ -100,15 +105,31 @@ def main():
     def simulation_step():
         nonlocal running, message
         board.update_dynamic_obstacles()
-        trajectory, explored, target = planner.plan(
-            board.robot, board.global_states(), board.walls, board.dynamic_positions(), board.rows, board.cols,
-        )
+        if local_planner_name == "Hybrid A*":
+            trajectory, explored = hybrid_planner.plan(
+                board.robot, board.target, board.walls, board.dynamic_positions(), board.rows, board.cols,
+            )
+            target = board.target
+        else:
+            planner = dwa_planner if local_planner_name == "DWA" else frenet_planner
+            trajectory, explored, target = planner.plan(
+                board.robot, board.global_states(), board.walls, board.dynamic_positions(), board.rows, board.cols,
+            )
+        trajectory = board.expand_orthogonal_trajectory(board.robot, trajectory)
         board.local_traversed = explored
         board.local_path = trajectory
         if not trajectory:
-            running = False
-            message = "DWA 未找到安全局部轨迹，仿真已暂停。"
-            return
+            recovery, explored = hybrid_planner.plan(
+                board.robot, board.target, board.walls, board.dynamic_positions(), board.rows, board.cols,
+            )
+            trajectory = board.expand_orthogonal_trajectory(board.robot, recovery)
+            board.local_traversed = explored
+            board.local_path = trajectory
+            if not trajectory:
+                running = False
+                message = "局部规划与 Hybrid A* 恢复规划均未找到安全轨迹，仿真已暂停。"
+                return
+            message = "局部规划失败，已切换 Hybrid A* 恢复轨迹。"
         board.robot = trajectory[0]
         board.executed_path.append(board.robot)
         if board.robot == board.target:
@@ -128,8 +149,9 @@ def main():
         standard_rect = pygame.Rect(panel_x + 136, 340, 128, 36)
         global_rect = pygame.Rect(panel_x + 272, 340, 128, 36)
         obstacle_input_rect = pygame.Rect(panel_x, 386, 128, 36)
-        start_rect = pygame.Rect(panel_x + 136, 386, 128, 36)
-        clear_rect = pygame.Rect(panel_x + 272, 386, 128, 36)
+        planner_rect = pygame.Rect(panel_x + 136, 386, 128, 36)
+        start_rect = pygame.Rect(panel_x + 272, 386, 128, 36)
+        clear_rect = pygame.Rect(panel_x, 432, 400, 32)
 
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
@@ -172,6 +194,13 @@ def main():
                     message = "已生成可复现的标准演示地图，请计算全局路径。"
                 elif global_rect.collidepoint(mouse):
                     calculate_global_path()
+                elif planner_rect.collidepoint(mouse):
+                    planners = ("DWA", "Frenet-Lattice", "Hybrid A*")
+                    local_planner_name = planners[(planners.index(local_planner_name) + 1) % len(planners)]
+                    running = False
+                    board.local_path = []
+                    board.local_traversed = set()
+                    message = f"已切换局部规划器：{local_planner_name}"
                 elif start_rect.collidepoint(mouse):
                     if board.global_path:
                         running = not running
@@ -217,20 +246,21 @@ def main():
         pygame.draw.rect(screen, (140, 153, 178), obstacle_input_rect, 1, border_radius=5)
         value = obstacle_count_text or "-"
         screen.blit(small_font.render(f"动态数量：{value}", True, (245, 247, 250)), (obstacle_input_rect.x + 9, obstacle_input_rect.y + 10))
-        draw_button(screen, start_rect, "暂停" if running else "启动 DWA", small_font, running, bool(board.global_path))
+        draw_button(screen, planner_rect, local_planner_name, small_font, local_planner_name == "Frenet-Lattice")
+        draw_button(screen, start_rect, "暂停" if running else "启动", small_font, running, bool(board.global_path))
         draw_button(screen, clear_rect, "清除显示", small_font)
 
-        screen.blit(font.render("显示图例", True, (220, 224, 235)), (panel_x, 448))
-        draw_legend(screen, small_font, panel_x, 477)
-        pygame.draw.rect(screen, (35, 40, 52), (panel_x, 568, 400, 78), border_radius=5)
-        screen.blit(font.render("状态", True, (180, 220, 255)), (panel_x + 10, 577))
+        screen.blit(font.render("显示图例", True, (220, 224, 235)), (panel_x, 480))
+        draw_legend(screen, small_font, panel_x, 509)
+        pygame.draw.rect(screen, (35, 40, 52), (panel_x, 606, 400, 78), border_radius=5)
+        screen.blit(font.render("状态", True, (180, 220, 255)), (panel_x + 10, 615))
         for index, line in enumerate((message[i:i + 29] for i in range(0, len(message), 29))):
-            screen.blit(small_font.render(line, True, (220, 225, 235)), (panel_x + 10, 603 + index * 18))
+            screen.blit(small_font.render(line, True, (220, 225, 235)), (panel_x + 10, 641 + index * 18))
         summary = stats.latest_summary()
         if summary:
             info = f"最近全局结果：{summary['algorithm']}，{summary['path_length']} 步，{summary['elapsed_ms']}ms"
-            screen.blit(small_font.render(info, True, (195, 205, 220)), (panel_x, 665))
-        screen.blit(small_font.render("点击“动态数量”后输入 1–12；左键地图可增删静态障碍", True, (160, 170, 185)), (panel_x, 700))
+            screen.blit(small_font.render(info, True, (195, 205, 220)), (panel_x, 695))
+        screen.blit(small_font.render("点击“动态数量”后输入 1–12；左键地图可增删静态障碍", True, (160, 170, 185)), (panel_x, 728))
         pygame.display.flip()
         clock.tick(60)
 

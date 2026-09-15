@@ -29,8 +29,10 @@ from pcd_nav.types import (
 
 try:
     from pcd_nav.pcd_loader import (
+        filter_relative_obstacles,
         height_band_filter,
         load_pcd_points,
+        ransac_ground_plane,
         remove_ground,
         voxel_downsample,
     )
@@ -39,11 +41,19 @@ except ImportError:  # pragma: no cover
     voxel_downsample = None
     height_band_filter = None
     remove_ground = None
+    ransac_ground_plane = None
+    filter_relative_obstacles = None
 
 try:
-    from pcd_nav.costmap import build_costmap
+    from pcd_nav.costmap import (
+        build_costmap,
+        build_regional_costmap,
+        normalize_ground_to_zero,
+    )
 except ImportError:  # pragma: no cover
     build_costmap = None
+    build_regional_costmap = None
+    normalize_ground_to_zero = None
 
 try:
     from pcd_nav.hybrid_astar_vehicle import HybridAStarVehicle
@@ -402,13 +412,11 @@ def run_pipeline(
     smooth: bool = True,
     show: bool = False,
     save_png: Optional[str] = None,
+    via_points: Optional[Sequence[XY]] = None,
 ) -> dict:
-    """端到端：读 PCD → 滤波 → 代价地图 → 规划 → 平滑 → 可视化。
+    """端到端：读 PCD → RANSAC 地面/相对高度 → 代价地图 → 分段规划 → 平滑。
 
-    返回 dict 字段:
-        path, length_m, elapsed_s, costmap, free_ratio,
-        points_after_filter, success, message,
-        start_xy, goal_xy（实际使用的世界坐标，可能经过吸附/自动选取）
+    via_points: 顺序经过的中间点列表；完整序列为 start → vias… → goal。
     """
     t0 = time.perf_counter()
     result = {
@@ -422,6 +430,9 @@ def run_pipeline(
         "message": "",
         "start_xy": None,
         "goal_xy": None,
+        "via_xy": [],
+        "failed_segment": None,
+        "ground_plane": None,
     }
 
     def _fail(msg: str) -> dict:
@@ -456,26 +467,60 @@ def run_pipeline(
         if voxel_downsample is not None and cfg.voxel_size and cfg.voxel_size > 0:
             points = voxel_downsample(points, cfg.voxel_size)
 
-        if remove_ground is not None and cfg.ground_z is not None:
-            points = remove_ground(points, cfg.ground_z)
-
-        if height_band_filter is not None:
-            points = height_band_filter(points, cfg.z_min, cfg.z_max)
+        if getattr(cfg, "use_ransac_ground", False) and ransac_ground_plane is not None:
+            a, b, c, ratio = ransac_ground_plane(
+                points,
+                iterations=int(getattr(cfg, "ransac_iters", 200)),
+                inlier_threshold=float(getattr(cfg, "ransac_inlier", 0.20)),
+            )
+            result["ground_plane"] = (a, b, c, ratio)
+            # 地面归零：保留全点，z 变为相对高度，供分层区域代价地图
+            if normalize_ground_to_zero is not None:
+                points = normalize_ground_to_zero(points, (a, b, c), local_ground=True)
+                # 归零后去掉贴地噪声与过高树冠（车高 1.5 + 余量）
+                veh_h = float(cfg.vehicle.height)
+                points = height_band_filter(points, -0.05, max(veh_h + 1.5, cfg.z_max))
+            else:
+                points = filter_relative_obstacles(
+                    points,
+                    (a, b, c),
+                    rel_min=float(cfg.z_min),
+                    rel_max=float(cfg.z_max),
+                    local_ground=True,
+                )
+        else:
+            if remove_ground is not None and cfg.ground_z is not None:
+                points = remove_ground(points, cfg.ground_z)
+            if height_band_filter is not None:
+                points = height_band_filter(points, cfg.z_min, cfg.z_max)
 
         points = np.asarray(points, dtype=np.float64)
         if points.ndim == 1:
             points = points.reshape(1, -1)
         if points.size == 0:
-            return _fail("高度/地面过滤后无剩余点")
+            return _fail("地面/高度过滤后无剩余点")
         result["points_after_filter"] = int(points.shape[0])
 
-        # ---- 2. 代价地图 ----
-        costmap = _call_build_costmap(points, cfg)
+        # ---- 2. 分层区域代价地图 ----
+        costmap = None
+        if build_regional_costmap is not None and getattr(cfg, "use_ransac_ground", False):
+            inflation = float(cfg.vehicle.inflation_radius) if cfg.inflate else 0.0
+            costmap = build_regional_costmap(
+                points,
+                resolution=float(cfg.resolution),
+                min_points_per_cell=int(cfg.min_points_per_cell),
+                inflation_radius=inflation,
+                opening_radius_cells=int(getattr(cfg, "opening_radius_cells", 1)),
+                vehicle_height=float(cfg.vehicle.height),
+                low_obstacle_h=float(getattr(cfg.vehicle, "low_obstacle_h", 0.30)),
+                headroom_h=float(getattr(cfg.vehicle, "headroom_h", 0.50)),
+            )
+        else:
+            costmap = _call_build_costmap(points, cfg)
         result["costmap"] = costmap
         result["free_ratio"] = float(costmap.free_ratio(use_inflated=True))
 
-        # ---- 3. 起终点 ----
-        # 选点/吸附均基于膨胀图（已含车体对角线包络），保证车体不压障碍
+        # ---- 3. 路径点序列：start → via… → goal ----
         auto_start: Optional[XY] = None
         auto_goal: Optional[XY] = None
         if start_xy is None or goal_xy is None:
@@ -492,38 +537,64 @@ def run_pipeline(
         result["start_xy"] = snapped_start
         result["goal_xy"] = snapped_goal
 
-        # ---- 4. 规划：默认栅格 A*（快且稳），可选 footprint Hybrid A* ----
-        planner_name = str(getattr(cfg, "planner", "grid")).lower()
-        path: Path = []
-        if planner_name in ("hybrid", "footprint") and HybridAStarVehicle is not None:
-            planner = HybridAStarVehicle()
-            path = list(
-                _call_planner(
-                    planner, costmap, snapped_start, snapped_goal, cfg.vehicle, cfg
-                )
-                or []
-            )
-        elif plan_grid_astar is not None:
-            path = list(
-                plan_grid_astar(
-                    costmap, snapped_start, snapped_goal, use_inflated=True
-                )
-                or []
-            )
-            # 失败再试占据图（膨胀可能堵死）
-            if not path:
-                path = list(
-                    plan_grid_astar(
-                        costmap, snapped_start, snapped_goal, use_inflated=False
-                    )
-                    or []
-                )
+        vias: List[XY] = []
+        for vp in via_points or []:
+            snapped = _snap_to_free(costmap, vp, use_inflated=True)
+            if snapped is None:
+                return _fail(f"中间点无法吸附到空闲栅格：{vp}")
+            vias.append(snapped)
+        result["via_xy"] = vias
 
+        chain: List[XY] = [snapped_start] + list(vias) + [snapped_goal]
+
+        # ---- 4. 分段规划：默认 Hybrid，失败回退栅格 A* ----
+        planner_name = str(getattr(cfg, "planner", "hybrid")).lower()
+        full_path: Path = []
+        for seg_i in range(len(chain) - 1):
+            a_xy, b_xy = chain[seg_i], chain[seg_i + 1]
+            seg = []
+            if planner_name in ("hybrid", "footprint") and HybridAStarVehicle is not None:
+                planner = HybridAStarVehicle()
+                desired = {
+                    "heading_bins": cfg.heading_bins,
+                    "allow_reverse": cfg.allow_reverse,
+                    "step_size": cfg.step_size,
+                    "goal_tol_xy": cfg.goal_tol_xy,
+                    "time_limit_s": float(getattr(cfg, "time_limit_s", 6.0)),
+                    "max_expansions": int(getattr(cfg, "max_expansions", 250_000)),
+                }
+                try:
+                    import inspect
+
+                    sig = inspect.signature(planner.plan)
+                    kwargs = {
+                        k: v for k, v in desired.items() if k in sig.parameters
+                    }
+                except (TypeError, ValueError):
+                    kwargs = {
+                        "heading_bins": cfg.heading_bins,
+                        "allow_reverse": cfg.allow_reverse,
+                        "step_size": cfg.step_size,
+                    }
+                seg = list(planner.plan(costmap, a_xy, b_xy, cfg.vehicle, **kwargs) or [])
+            if not seg and plan_grid_astar is not None:
+                seg = list(
+                    plan_grid_astar(costmap, a_xy, b_xy, use_inflated=True) or []
+                )
+            if not seg:
+                result["failed_segment"] = seg_i
+                return _fail(
+                    f"第 {seg_i + 1}/{len(chain) - 1} 段规划失败："
+                    f"({a_xy[0]:.1f},{a_xy[1]:.1f})→({b_xy[0]:.1f},{b_xy[1]:.1f})"
+                )
+            # 拼接时去掉重复的段起点
+            if full_path:
+                seg = seg[1:]
+            full_path.extend(seg)
+
+        path = full_path
         if not path:
-            return _fail(
-                f"规划失败：空闲比例={result['free_ratio']:.3f}，"
-                f"滤波后点数={result['points_after_filter']}"
-            )
+            return _fail("规划结果为空")
 
         # ---- 5. 平滑 ----
         if smooth and smooth_path is not None:

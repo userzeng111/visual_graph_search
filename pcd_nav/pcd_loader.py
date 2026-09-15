@@ -153,3 +153,128 @@ def remove_ground(points: np.ndarray, ground_z: float) -> np.ndarray:
         return pts.copy()
     mask = pts[:, 2] > float(ground_z)
     return pts[mask].copy()
+
+
+def ransac_ground_plane(
+    points: np.ndarray,
+    iterations: int = 200,
+    inlier_threshold: float = 0.20,
+    sample_size: int = 40000,
+    seed: int = 0,
+):
+    """RANSAC 拟合主地面平面 z = a*x + b*y + c。
+
+    返回:
+        (a, b, c, inlier_ratio)；失败时 a=b=0, c=中位数 z, inlier_ratio=0。
+    """
+    pts = _as_points_array(points)
+    if pts.shape[0] < 3:
+        return 0.0, 0.0, 0.0, 0.0
+
+    rng = np.random.default_rng(seed)
+    n = pts.shape[0]
+    # 优先从低高度点采样，避免树冠/屋顶主导拟合
+    z_sorted_idx = np.argsort(pts[:, 2])
+    low_n = max(int(n * 0.35), min(n, 5000))
+    pool = pts[z_sorted_idx[:low_n]]
+    if pool.shape[0] < 3:
+        pool = pts
+    if pool.shape[0] > int(sample_size):
+        idx = rng.choice(pool.shape[0], size=int(sample_size), replace=False)
+        sample = pool[idx]
+    else:
+        sample = pool
+
+    best = (0.0, 0.0, float(np.median(pts[:, 2])), 0.0)
+    best_count = -1
+    xs, ys, zs = sample[:, 0], sample[:, 1], sample[:, 2]
+
+    for _ in range(int(iterations)):
+        i, j, k = rng.choice(len(sample), size=3, replace=False)
+        p0, p1, p2 = sample[i], sample[j], sample[k]
+        v1 = p1 - p0
+        v2 = p2 - p0
+        nrm = np.cross(v1, v2)
+        if abs(nrm[2]) < 1e-8:
+            continue
+        # 地面法向应接近竖直，拒绝墙面等陡峭平面
+        nn = np.linalg.norm(nrm)
+        if nn < 1e-12:
+            continue
+        if abs(nrm[2]) / nn < 0.85:
+            continue
+        # n·(p-p0)=0 → z = a x + b y + c
+        a = -nrm[0] / nrm[2]
+        b = -nrm[1] / nrm[2]
+        c = p0[2] - a * p0[0] - b * p0[1]
+        residual = np.abs(a * xs + b * ys + c - zs)
+        count = int(np.count_nonzero(residual < inlier_threshold))
+        if count > best_count:
+            best_count = count
+            best = (float(a), float(b), float(c), count / float(len(sample)))
+
+    # 用内点做一次最小二乘精修
+    a, b, c, ratio = best
+    if best_count > 10:
+        residual = np.abs(a * xs + b * ys + c - zs)
+        inl = residual < inlier_threshold
+        if int(inl.sum()) >= 3:
+            A = np.stack([xs[inl], ys[inl], np.ones(int(inl.sum()))], axis=1)
+            coef, *_ = np.linalg.lstsq(A, zs[inl], rcond=None)
+            a, b, c = float(coef[0]), float(coef[1]), float(coef[2])
+            residual = np.abs(a * xs + b * ys + c - zs)
+            ratio = float(np.mean(residual < inlier_threshold))
+    return a, b, c, ratio
+
+
+def ground_height(xy, plane) -> np.ndarray:
+    """由平面系数计算 ground(x,y)。plane=(a,b,c)。"""
+    a, b, c = plane
+    xy = np.asarray(xy, dtype=np.float64)
+    if xy.ndim == 1:
+        return a * xy[0] + b * xy[1] + c
+    return a * xy[:, 0] + b * xy[:, 1] + c
+
+
+def filter_relative_obstacles(
+    points: np.ndarray,
+    plane,
+    rel_min: float = 0.25,
+    rel_max: float = 1.80,
+    local_ground: bool = True,
+    cell: float = 1.0,
+) -> np.ndarray:
+    """保留相对地面高度在 [rel_min, rel_max] 的近地障碍点。
+
+    local_ground=True 时，地面高度取「RANSAC 平面」与「局部 XY 柱 min_z」的较小值，
+    以适应多层/起伏的 LIO 全局地图。
+    """
+    pts = _as_points_array(points)
+    if pts.shape[0] == 0:
+        return pts.copy()
+
+    g = ground_height(pts[:, :2], plane)
+    if local_ground and cell and cell > 0:
+        ox = float(pts[:, 0].min())
+        oy = float(pts[:, 1].min())
+        cols = np.floor((pts[:, 0] - ox) / cell).astype(np.int64)
+        rows = np.floor((pts[:, 1] - oy) / cell).astype(np.int64)
+        h = int(rows.max()) + 1
+        w = int(cols.max()) + 1
+        # 避免超大图：限制网格
+        if h * w > 8_000_000:
+            cell = cell * max(h, w) / 2000.0
+            cols = np.floor((pts[:, 0] - ox) / cell).astype(np.int64)
+            rows = np.floor((pts[:, 1] - oy) / cell).astype(np.int64)
+            h = int(rows.max()) + 1
+            w = int(cols.max()) + 1
+        mins = np.full((h, w), np.inf, dtype=np.float64)
+        np.minimum.at(mins, (rows, cols), pts[:, 2])
+        cell_min = mins[rows, cols]
+        # 仅在柱内确有点时用局部 min；否则退回平面
+        local_ok = np.isfinite(cell_min)
+        g = np.where(local_ok, np.minimum(g, cell_min), g)
+
+    rel = pts[:, 2] - g
+    mask = (rel >= float(rel_min)) & (rel <= float(rel_max))
+    return pts[mask].copy()

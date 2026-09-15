@@ -33,18 +33,13 @@ class HybridAStarVehicle:
         allow_reverse: bool = False,
         max_expansions: int = 400_000,
         time_limit_s: float = 8.0,
+        goal_tol_xy: float = 0.25,
     ) -> Path:
-        """从 start_xy 规划到 goal_xy，返回 [(x, y, yaw), ...]；失败返回 []。
-
-        - 初始航向：由起点指向目标。
-        - 到达判据：位置误差 <= goal_tol_xy（忽略终点 yaw）。
-        - 碰撞：footprint 在 inflated 图上不得有致命格。
-        """
+        """从 start_xy 规划到 goal_xy，返回 [(x, y, yaw), ...]；失败返回 []。"""
         sx, sy = float(start_xy[0]), float(start_xy[1])
         gx, gy = float(goal_xy[0]), float(goal_xy[1])
 
-        # 与 PipelineConfig.goal_tol_xy 默认值保持一致
-        goal_tol_xy = 0.25
+        goal_tol_xy = float(goal_tol_xy)
         heading_bins = max(int(heading_bins), 1)
         xy_res = float(costmap.resolution)
 

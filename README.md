@@ -38,7 +38,12 @@ python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.
 python pcd_nav_runner.py --pcd <path.pcd> --ui --length 2.5 --width 1.2 --min-turn-radius 5 --safety-margin 0.3
 ```
 
-流程：Open3D 读 PCD → 体素降采样/高度带过滤 → 2D 占据代价地图 → 车辆 footprint 碰撞的 Hybrid A\*（带航向）→ 平滑 → 可选 Open3D/俯视图可视化。碰撞默认 **footprint × occupancy**（不与预膨胀叠加）。未指定起终点时在最大空闲连通分量上自动选取（默认约 40 m 跨度）。
+流程：Open3D 读 PCD → RANSAC 地面 + 相对高度带 → 2D 代价地图（半宽膨胀）→ **Hybrid A\***（可回退栅格 A\*）→ 支持 **多中间点分段规划**（起点→W1→…→Wn→终点）→ 平滑。CLI 用多次 `--via x,y`；UI 用「加中间点」。
+
+```bash
+python pcd_nav_runner.py --pcd <path.pcd> --no-show \
+  --via 190,180 --via 195,170
+```
 
 ## 当前功能
 

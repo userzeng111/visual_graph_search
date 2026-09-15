@@ -233,6 +233,7 @@ class PipelineStructTests(unittest.TestCase):
                 voxel_size=0.10,
                 z_min=0.2,
                 z_max=2.5,
+                use_ransac_ground=False,
             )
             png_path = os.path.join(td, "costmap.png")
             result = run_pipeline(

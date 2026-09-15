@@ -18,6 +18,8 @@ class Costmap2D:
 
     occupancy: 0=空闲, 1=占据(致命)
     inflated:  0=空闲, 1=膨胀/致命（含车体安全区）
+    cost:      可选 0-100 连续代价（0 空闲，100 致命）
+    region:    可选区域标签 0=空闲 1=低障 2=车高致命 3=高空(可穿越) 4=膨胀
     origin: 世界坐标系下栅格 (0,0) 角点（米）
     resolution: 格边长（米）
     """
@@ -27,6 +29,8 @@ class Costmap2D:
     origin: Tuple[float, float]
     resolution: float
     frame_id: str = "map"
+    cost: Optional[np.ndarray] = None
+    region: Optional[np.ndarray] = None
 
     @property
     def height(self) -> int:
@@ -101,6 +105,11 @@ class VehicleSpec:
     min_turn_radius: float = 4.0
     height: float = 1.5
     safety_margin: float = 0.2
+    # 头碰余量：致命层上界 = height + headroom_h
+    headroom_h: float = 0.50
+    # 分层区域阈值（相对地面，米）
+    low_obstacle_h: float = 0.30
+    # 车高以下均为致命体（含 low 之上的车体层）
     footprint_x: Tuple[float, float] = field(default_factory=lambda: (-1.0, 1.0))
     footprint_y: Tuple[float, float] = field(default_factory=lambda: (-0.5, 0.5))
 
@@ -112,14 +121,15 @@ class VehicleSpec:
         self.footprint_y = (-half_w, half_w)
 
     @property
-    def inflation_radius(self) -> float:
-        """车体包络半径：矩形对角线一半 + 安全裕度。
+    def lethal_height(self) -> float:
+        """致命高度上界：车高 + 头碰余量。"""
+        return float(self.height) + float(self.headroom_h)
 
-        用圆形包络覆盖 2 m×1 m 车体，使“点机器人走膨胀图”等价于
-        “车体在占据图上不碰撞”的保守近似，规划更稳、更快。
-        """
-        half_diag = 0.5 * float(np.hypot(self.length, self.width))
-        return half_diag + self.safety_margin
+    @property
+    def inflation_radius(self) -> float:
+        """车体半宽包络 + 安全裕度。"""
+        half = 0.5 * max(float(self.length), float(self.width))
+        return half + self.safety_margin
 
     def footprint_corners(self, x: float, y: float, yaw: float) -> np.ndarray:
         """返回 4 个角点 (4,2)。"""
@@ -144,19 +154,24 @@ class PipelineConfig:
     """端到端管线配置。"""
 
     resolution: float = 0.20
-    voxel_size: float = 0.20
-    # 高度带聚焦车体高度的竖直障碍（树干/围墙/车辆），避开树冠与地面碎点
-    z_min: float = 0.60
-    z_max: float = 2.00
+    voxel_size: float = 0.15
+    # 相对地面高度带（RANSAC/局部地面），替代绝对 z
+    z_min: float = 0.25
+    z_max: float = 1.80
     ground_z: float = 0.25
-    min_points_per_cell: int = 2
+    use_ransac_ground: bool = True
+    ransac_iters: int = 200
+    ransac_inlier: float = 0.20
+    min_points_per_cell: int = 1
     opening_radius_cells: int = 1
     inflate: bool = True
-    planner: str = "grid"  # grid=膨胀图 A*（默认）| hybrid=footprint Hybrid A*
+    planner: str = "hybrid"  # hybrid=默认 footprint | grid=膨胀图 A*
     heading_bins: int = 16
     allow_reverse: bool = False
     step_size: float = 0.35
     goal_tol_xy: float = 0.25
+    time_limit_s: float = 6.0
+    max_expansions: int = 250_000
     vehicle: VehicleSpec = field(default_factory=VehicleSpec)
     maps_dir: str = "PCD/maps"
 

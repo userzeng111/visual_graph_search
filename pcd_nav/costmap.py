@@ -248,4 +248,137 @@ def costmap_from_config(points: np.ndarray, cfg: PipelineConfig) -> Costmap2D:
         resolution=float(cfg.resolution),
         min_points_per_cell=int(cfg.min_points_per_cell),
         inflation_radius=inflation_radius,
+        opening_radius_cells=int(getattr(cfg, "opening_radius_cells", 1)),
+    )
+
+
+def normalize_ground_to_zero(points: np.ndarray, plane=None, local_ground: bool = True, cell: float = 1.0):
+    """将点云地面归零：z' = z - ground(x,y)。"""
+    from pcd_nav.pcd_loader import ground_height
+
+    pts = _as_points_array(points)
+    if pts.shape[0] == 0:
+        return pts.copy()
+    if plane is None:
+        plane = (0.0, 0.0, float(np.median(pts[:, 2])))
+
+    g = ground_height(pts[:, :2], plane)
+    if local_ground and cell and cell > 0:
+        ox = float(pts[:, 0].min())
+        oy = float(pts[:, 1].min())
+        cols = np.floor((pts[:, 0] - ox) / cell).astype(np.int64)
+        rows = np.floor((pts[:, 1] - oy) / cell).astype(np.int64)
+        h = int(rows.max()) + 1
+        w = int(cols.max()) + 1
+        if h * w <= 8_000_000:
+            mins = np.full((h, w), np.inf, dtype=np.float64)
+            np.minimum.at(mins, (rows, cols), pts[:, 2])
+            cell_min = mins[rows, cols]
+            local_ok = np.isfinite(cell_min)
+            g = np.where(local_ok, np.minimum(g, cell_min), g)
+
+    out = pts.copy()
+    out[:, 2] = pts[:, 2] - g
+    return out
+
+
+def build_regional_costmap(
+    points: np.ndarray,
+    resolution: float = 0.2,
+    min_points_per_cell: int = 1,
+    inflation_radius: Optional[float] = None,
+    opening_radius_cells: int = 1,
+    vehicle_height: float = 1.5,
+    low_obstacle_h: float = 0.30,
+    headroom_h: float = 0.50,
+    high_passable_h: float = 3.5,
+) -> Costmap2D:
+    """按高度区域构建分层代价地图（输入点云须已地面归零）。
+
+    区域 region:
+      0 空闲 | 1 低障 | 2 车体+头碰致命 | 3 纯高空(可穿越) | 4 膨胀
+    """
+    pts = _as_points_array(points)
+    res = float(resolution)
+    if res <= 0:
+        raise ValueError("resolution 必须 > 0")
+    min_pts = max(1, int(min_points_per_cell))
+
+    if pts.shape[0] == 0:
+        occ = np.zeros((1, 1), dtype=np.uint8)
+        return Costmap2D(
+            occupancy=occ,
+            inflated=occ.copy(),
+            origin=(0.0, 0.0),
+            resolution=res,
+            cost=np.zeros((1, 1), dtype=np.uint8),
+            region=np.zeros((1, 1), dtype=np.uint8),
+        )
+
+    xs, ys, zs = pts[:, 0], pts[:, 1], pts[:, 2]
+    origin_x = float(xs.min()) - res
+    origin_y = float(ys.min()) - res
+    width = max(int(np.ceil((xs.max() - origin_x) / res)) + 1, 1)
+    height = max(int(np.ceil((ys.max() - origin_y) / res)) + 1, 1)
+    cols = np.clip(np.floor((xs - origin_x) / res).astype(np.int64), 0, width - 1)
+    rows = np.clip(np.floor((ys - origin_y) / res).astype(np.int64), 0, height - 1)
+
+    def count_mask(mask: np.ndarray) -> np.ndarray:
+        c = np.zeros((height, width), dtype=np.int32)
+        np.add.at(c, (rows[mask], cols[mask]), 1)
+        return c
+
+    low_h = float(low_obstacle_h)
+    # 车高 + 头碰余量 = 致命上界
+    veh_h = float(vehicle_height) + float(headroom_h)
+    high_h = max(float(high_passable_h), veh_h + 0.5)
+
+    c_low = count_mask((zs >= -0.05) & (zs < low_h))
+    c_mid = count_mask((zs >= low_h) & (zs <= veh_h))
+    c_high = count_mask((zs > veh_h) & (zs <= high_h))
+
+    m_low = (c_low >= min_pts).astype(np.uint8)
+    m_mid = (c_mid >= min_pts).astype(np.uint8)
+    m_high = (c_high >= min_pts).astype(np.uint8)
+    m_near = ((c_low + c_mid) >= min_pts).astype(np.uint8)
+    m_high_solid = (m_high & m_near).astype(np.uint8)
+    m_high_only = (m_high & (1 - m_near)).astype(np.uint8)
+
+    op = int(opening_radius_cells)
+    if op > 0:
+        m_low = open_occupancy(m_low, op)
+        m_mid = open_occupancy(m_mid, op)
+        m_high_solid = open_occupancy(m_high_solid, op)
+
+    occupancy = ((m_mid | m_low | m_high_solid) > 0).astype(np.uint8)
+    if op > 0:
+        occupancy = open_occupancy(occupancy, op)
+
+    if inflation_radius is not None and float(inflation_radius) > 0:
+        radius_cells = int(np.ceil(float(inflation_radius) / res))
+        inflated = inflate_occupancy(occupancy, radius_cells)
+    else:
+        inflated = occupancy.copy()
+
+    region = np.zeros((height, width), dtype=np.uint8)
+    region[m_high_only > 0] = 3
+    region[m_low > 0] = 1
+    region[m_mid > 0] = 2
+    region[m_high_solid > 0] = 2
+    infl_only = (inflated > 0) & (occupancy == 0)
+    region[infl_only] = 4
+
+    cost = np.zeros((height, width), dtype=np.uint8)
+    cost[region == 3] = 15
+    cost[region == 4] = 35
+    cost[region == 1] = 60
+    cost[occupancy > 0] = 100
+
+    return Costmap2D(
+        occupancy=occupancy,
+        inflated=inflated,
+        origin=(origin_x, origin_y),
+        resolution=res,
+        cost=cost,
+        region=region,
     )

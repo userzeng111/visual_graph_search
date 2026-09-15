@@ -86,6 +86,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="终点世界坐标（米）",
     )
     goals.add_argument(
+        "--via",
+        action="append",
+        default=None,
+        metavar="X,Y",
+        help="中间点（可多次指定），顺序为 起点→via…→终点",
+    )
+    goals.add_argument(
         "--auto-goals",
         action="store_true",
         help="忽略手给起终点，在最大空闲连通分量上自动选取",
@@ -117,9 +124,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="障碍物高度上限（米）",
     )
     grid.add_argument(
+        "--no-ransac",
+        action="store_true",
+        help="关闭 RANSAC 地面，退回绝对高度带",
+    )
+    grid.add_argument(
         "--min-points",
         type=int,
-        default=2,
+        default=1,
         help="格内判定占据的最小点数",
     )
 
@@ -218,7 +230,8 @@ def main(argv: Optional[list] = None) -> int:
         z_min=float(args.z_min),
         z_max=float(args.z_max),
         ground_z=float(args.ground_z),
-        min_points_per_cell=int(getattr(args, "min_points", 2)),
+        min_points_per_cell=int(getattr(args, "min_points", 1)),
+        use_ransac_ground=not getattr(args, "no_ransac", False),
         vehicle=vehicle,
     )
 
@@ -233,19 +246,24 @@ def main(argv: Optional[list] = None) -> int:
 
     start_xy: Optional[XY] = args.start
     goal_xy: Optional[XY] = args.goal
+    vias = []
+    for item in getattr(args, "via", None) or []:
+        vias.append(_parse_xy(item))
 
     if args.auto_goals:
-        # 明确要求自动选取时，忽略手给坐标
         start_xy = None
         goal_xy = None
         print("[提示] 已启用 --auto-goals，将在最大空闲连通分量上自动选取起终点。")
     elif start_xy is None or goal_xy is None:
         print("[提示] 起点/终点未给全，自动启用空闲区自动选取补齐缺省坐标。")
+    if vias:
+        print(f"[信息] 中间点数量: {len(vias)}")
 
     print(f"[信息] PCD: {pcd_path}")
     print(
         f"[信息] 分辨率={cfg.resolution} m，体素={cfg.voxel_size} m，"
-        f"高度带=[{cfg.z_min}, {cfg.z_max}] m"
+        f"相对高度带=[{cfg.z_min}, {cfg.z_max}] m，"
+        f"RANSAC地面={'开' if cfg.use_ransac_ground else '关'}，规划器={cfg.planner}"
     )
 
     result = run_pipeline(
@@ -256,6 +274,7 @@ def main(argv: Optional[list] = None) -> int:
         smooth=not args.no_smooth,
         show=not args.no_show,
         save_png=args.save_png,
+        via_points=vias,
     )
 
     used_start = result.get("start_xy")

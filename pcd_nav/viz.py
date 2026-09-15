@@ -53,7 +53,8 @@ def save_costmap_png(
     if parent and not os.path.isdir(parent):
         os.makedirs(parent, exist_ok=True)
 
-    # 三层配色：空闲浅 / 膨胀带中 / 致命深
+    # 分层区域配色（优先 region），否则退回三层
+    region = getattr(costmap, "region", None)
     occ = np.asarray(costmap.occupancy, dtype=np.float64)
     if use_inflated:
         inf = np.asarray(costmap.inflated, dtype=np.float64)
@@ -65,12 +66,20 @@ def save_costmap_png(
     extent = [ox, ox + w * res, oy, oy + h * res]
 
     rgb = np.zeros((h, w, 3), dtype=np.uint8)
-    free = inf == 0
-    inflated_only = (inf != 0) & (occ == 0)
-    lethal = occ != 0
-    rgb[free] = (230, 232, 236)
-    rgb[inflated_only] = (120, 128, 140)
-    rgb[lethal] = (35, 38, 45)
+    if region is not None:
+        reg = np.asarray(region)
+        rgb[reg == 0] = (230, 232, 236)      # 空闲
+        rgb[reg == 1] = (255, 193, 94)       # 低障
+        rgb[reg == 2] = (35, 38, 45)         # 车高致命
+        rgb[reg == 3] = (170, 140, 200)      # 纯高空可穿越
+        rgb[reg == 4] = (120, 128, 140)      # 膨胀
+    else:
+        free = inf == 0
+        inflated_only = (inf != 0) & (occ == 0)
+        lethal = occ != 0
+        rgb[free] = (230, 232, 236)
+        rgb[inflated_only] = (120, 128, 140)
+        rgb[lethal] = (35, 38, 45)
 
     fig, ax = plt.subplots(figsize=(10, 8))
     ax.imshow(rgb, origin="lower", extent=extent, interpolation="nearest")

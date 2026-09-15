@@ -79,5 +79,30 @@ class MultiViaGridTests(unittest.TestCase):
         self.assertLess(np.hypot(full[-1][0] - 7.0, full[-1][1] - 1.0), 0.2)
 
 
+class VoxelGroundPlaneTests(unittest.TestCase):
+    def test_voxel_candidates_fit_xy_plane(self):
+        from pcd_nav.pcd_loader import estimate_local_ground_plane
+
+        rng = np.random.default_rng(1)
+        xs = rng.uniform(0, 20, size=5000)
+        ys = rng.uniform(0, 20, size=5000)
+        zs = 0.04 * xs - 0.01 * ys + rng.normal(0, 0.02, size=5000)
+        ground = np.stack([xs, ys, zs], axis=1)
+        obs = np.stack(
+            [
+                rng.uniform(8, 8.5, size=200),
+                rng.uniform(8, 8.5, size=200),
+                zs.min() + rng.uniform(1.0, 3.0, size=200),
+            ],
+            axis=1,
+        )
+        pts = np.concatenate([ground, obs], axis=0)
+        info = estimate_local_ground_plane(pts, voxel_xy=2.0, low_percentile=15.0)
+        a, b, _c = info["plane"]
+        self.assertGreater(info["inlier_ratio"], 0.4)
+        self.assertLess(abs(a - 0.04), 0.02)
+        self.assertLess(abs(b - (-0.01)), 0.02)
+
+
 if __name__ == "__main__":
     unittest.main()

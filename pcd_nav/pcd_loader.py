@@ -227,6 +227,179 @@ def ransac_ground_plane(
     return a, b, c, ratio
 
 
+def extract_voxel_ground_candidates(
+    points: np.ndarray,
+    voxel_xy: float = 2.0,
+    low_percentile: float = 15.0,
+    min_points_per_voxel: int = 5,
+):
+    """按 XY 体素切块，在每块内取低分位点作为地面候选。
+
+    返回:
+        candidates: (M,3) 地面候选点
+        meta: dict 含 voxel_xy、voxel_count 等
+    """
+    pts = _as_points_array(points)
+    if pts.shape[0] == 0:
+        return pts.copy(), {"voxel_xy": voxel_xy, "voxel_count": 0}
+
+    v = max(float(voxel_xy), 1e-3)
+    ox = float(pts[:, 0].min())
+    oy = float(pts[:, 1].min())
+    cols = np.floor((pts[:, 0] - ox) / v).astype(np.int64)
+    rows = np.floor((pts[:, 1] - oy) / v).astype(np.int64)
+    h = int(rows.max()) + 1
+    w = int(cols.max()) + 1
+    # 超大图自动放大体素
+    if h * w > 2_000_000:
+        scale = float(np.sqrt(h * w / 2_000_000.0))
+        v *= scale
+        cols = np.floor((pts[:, 0] - ox) / v).astype(np.int64)
+        rows = np.floor((pts[:, 1] - oy) / v).astype(np.int64)
+        h = int(rows.max()) + 1
+        w = int(cols.max()) + 1
+
+    key = rows * (w + 1) + cols
+    order = np.argsort(key, kind="mergesort")
+    key_s = key[order]
+    pts_s = pts[order]
+    # 分组边界
+    boundaries = np.flatnonzero(np.diff(key_s)) + 1
+    starts = np.concatenate([[0], boundaries])
+    ends = np.concatenate([boundaries, [len(key_s)]])
+
+    cands = []
+    used_voxels = 0
+    for s, e in zip(starts, ends):
+        if e - s < int(min_points_per_voxel):
+            continue
+        block = pts_s[s:e]
+        zthr = np.percentile(block[:, 2], low_percentile)
+        # 取不高于该分位 + 小容差的点
+        mask = block[:, 2] <= zthr + 0.05
+        sel = block[mask]
+        if sel.shape[0] == 0:
+            continue
+        cands.append(sel)
+        used_voxels += 1
+
+    if not cands:
+        # 兜底：全局低分位
+        zthr = np.percentile(pts[:, 2], low_percentile)
+        return pts[pts[:, 2] <= zthr + 0.05].copy(), {
+            "voxel_xy": v,
+            "voxel_count": 0,
+            "fallback": True,
+        }
+
+    candidates = np.concatenate(cands, axis=0)
+    meta = {
+        "voxel_xy": float(v),
+        "voxel_count": int(used_voxels),
+        "candidate_count": int(candidates.shape[0]),
+        "low_percentile": float(low_percentile),
+    }
+    return candidates, meta
+
+
+def fit_xy_aligned_plane(
+    points: np.ndarray,
+    iterations: int = 300,
+    inlier_threshold: float = 0.15,
+    min_normal_z: float = 0.92,
+    sample_size: int = 50000,
+    seed: int = 0,
+):
+    """在候选点上拟合「贴近 XY 平面」的单一地面平面 z=ax+by+c。
+
+    强约束 |n_z|/|n| >= min_normal_z，拒绝墙面/陡坡。
+    返回 (a, b, c, inlier_ratio, inlier_mask_on_points)。
+    """
+    pts = _as_points_array(points)
+    if pts.shape[0] < 3:
+        z0 = float(pts[0, 2]) if pts.shape[0] else 0.0
+        return 0.0, 0.0, z0, 0.0, np.zeros(pts.shape[0], dtype=bool)
+
+    rng = np.random.default_rng(seed)
+    if pts.shape[0] > int(sample_size):
+        idx = rng.choice(pts.shape[0], size=int(sample_size), replace=False)
+        sample = pts[idx]
+    else:
+        sample = pts
+
+    xs, ys, zs = sample[:, 0], sample[:, 1], sample[:, 2]
+    best = (0.0, 0.0, float(np.median(zs)), 0.0)
+    best_count = -1
+
+    for _ in range(int(iterations)):
+        i, j, k = rng.choice(len(sample), size=3, replace=False)
+        p0, p1, p2 = sample[i], sample[j], sample[k]
+        nrm = np.cross(p1 - p0, p2 - p0)
+        nn = float(np.linalg.norm(nrm))
+        if nn < 1e-12:
+            continue
+        if abs(nrm[2]) / nn < float(min_normal_z):
+            continue
+        a = -nrm[0] / nrm[2]
+        b = -nrm[1] / nrm[2]
+        c = p0[2] - a * p0[0] - b * p0[1]
+        residual = np.abs(a * xs + b * ys + c - zs)
+        count = int(np.count_nonzero(residual < inlier_threshold))
+        if count > best_count:
+            best_count = count
+            best = (float(a), float(b), float(c), count / float(len(sample)))
+
+    a, b, c, ratio = best
+    if best_count > 10:
+        residual = np.abs(a * xs + b * ys + c - zs)
+        inl = residual < inlier_threshold
+        if int(inl.sum()) >= 3:
+            A = np.stack([xs[inl], ys[inl], np.ones(int(inl.sum()))], axis=1)
+            coef, *_ = np.linalg.lstsq(A, zs[inl], rcond=None)
+            a, b, c = float(coef[0]), float(coef[1]), float(coef[2])
+            residual = np.abs(a * xs + b * ys + c - zs)
+            ratio = float(np.mean(residual < inlier_threshold))
+
+    # 对全量候选点求 mask
+    if pts.shape[0]:
+        residual_all = np.abs(a * pts[:, 0] + b * pts[:, 1] + c - pts[:, 2])
+        inlier_mask = residual_all < inlier_threshold
+        ratio_all = float(np.mean(inlier_mask)) if pts.shape[0] else 0.0
+    else:
+        inlier_mask = np.zeros(0, dtype=bool)
+        ratio_all = 0.0
+    return a, b, c, ratio_all, inlier_mask
+
+
+def estimate_local_ground_plane(
+    points: np.ndarray,
+    voxel_xy: float = 2.0,
+    low_percentile: float = 15.0,
+    inlier_threshold: float = 0.15,
+    min_normal_z: float = 0.92,
+):
+    """体素切块取地面候选 → 拟合贴近 XY 的单一局部平面。
+
+    返回 dict:
+        plane=(a,b,c), inlier_ratio, candidates, candidate_mask_on_candidates,
+        meta
+    """
+    pts = _as_points_array(points)
+    cands, meta = extract_voxel_ground_candidates(
+        pts, voxel_xy=voxel_xy, low_percentile=low_percentile
+    )
+    a, b, c, ratio, mask = fit_xy_aligned_plane(
+        cands, inlier_threshold=inlier_threshold, min_normal_z=min_normal_z
+    )
+    return {
+        "plane": (a, b, c),
+        "inlier_ratio": float(ratio),
+        "candidates": cands,
+        "candidate_inlier_mask": mask,
+        "meta": meta,
+    }
+
+
 def ground_height(xy, plane) -> np.ndarray:
     """由平面系数计算 ground(x,y)。plane=(a,b,c)。"""
     a, b, c = plane

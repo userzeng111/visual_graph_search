@@ -146,7 +146,8 @@ class PcdNavUI:
             "map_prev": pygame.Rect(bx, row(0), third, bh),
             "map_next": pygame.Rect(bx + third + 8, row(0), third, bh),
             "show_cloud": pygame.Rect(bx + 2 * (third + 8), row(0), third, bh),
-            "build_cm": pygame.Rect(bx, row(1), bw, bh),
+            "build_cm": pygame.Rect(bx, row(1), half, bh),
+            "debug_steps": pygame.Rect(bx + half + 8, row(1), half, bh),
             "start": pygame.Rect(bx, row(2), third, bh),
             "via": pygame.Rect(bx + third + 8, row(2), third, bh),
             "goal": pygame.Rect(bx + 2 * (third + 8), row(2), third, bh),
@@ -167,7 +168,8 @@ class PcdNavUI:
             "map_prev": "上一张图",
             "map_next": "下一张图",
             "show_cloud": "Open3D点云",
-            "build_cm": "生成代价地图（点击后建图）",
+            "build_cm": "生成代价地图",
+            "debug_steps": "VTK调试步骤",
             "start": "设起点",
             "via": "加中间点",
             "goal": "设终点",
@@ -301,24 +303,28 @@ class PcdNavUI:
     def _filter_by_height(self, pts):
         if getattr(self.cfg, "use_ransac_ground", False):
             from pcd_nav.costmap import normalize_ground_to_zero
-            from pcd_nav.pcd_loader import ransac_ground_plane
+            from pcd_nav.pcd_loader import estimate_local_ground_plane
 
-            if getattr(self, "ground_plane", None) is None or len(self.ground_plane) < 3:
-                a, b, c, ratio = ransac_ground_plane(
-                    pts,
-                    iterations=int(getattr(self.cfg, "ransac_iters", 200)),
-                    inlier_threshold=float(getattr(self.cfg, "ransac_inlier", 0.20)),
-                )
-                self.ground_plane = (a, b, c, ratio)
-            else:
-                a, b, c, ratio = self.ground_plane
+            # 体素切块 → 贴近 XY 的单一局部平面
+            info = estimate_local_ground_plane(
+                pts,
+                voxel_xy=float(getattr(self.cfg, "ground_voxel_xy", 2.0)),
+                low_percentile=float(getattr(self.cfg, "ground_low_percentile", 15.0)),
+                inlier_threshold=float(getattr(self.cfg, "ground_inlier", 0.15)),
+                min_normal_z=float(getattr(self.cfg, "ground_min_normal_z", 0.92)),
+            )
+            a, b, c = info["plane"]
+            ratio = info["inlier_ratio"]
+            self.ground_plane = (a, b, c, ratio)
+            self.ground_info = info
             pts = normalize_ground_to_zero(pts, (a, b, c), local_ground=True)
             veh_h = float(self.cfg.vehicle.height)
-            # 动态高度带：z_min/z_max 现在解释为「相对地面高度」
-            pts = height_band_filter(pts, self.cfg.z_min, max(self.cfg.z_max, veh_h + 0.5))
+            head = float(getattr(self.cfg.vehicle, "headroom_h", 0.5))
+            pts = height_band_filter(pts, self.cfg.z_min, max(self.cfg.z_max, veh_h + head + 0.5))
             self.message = (
-                f"地面已归零 | 相对高度 [{self.cfg.z_min:.2f},{self.cfg.z_max:.2f}] | "
-                f"车高 {veh_h:.1f}m | 点数 {len(pts)} | RANSAC {ratio:.1%}"
+                f"局部平面 z={a:+.4f}x{b:+.4f}y{c:+.2f} 内点{ratio:.1%} "
+                f"体素{info['meta'].get('voxel_xy',0):.1f}m | "
+                f"车高{veh_h}m 叠在平面上 | 高度带[{self.cfg.z_min:.2f},{self.cfg.z_max:.2f}]"
             )
         else:
             if self.cfg.ground_z is not None:
@@ -326,6 +332,47 @@ class PcdNavUI:
             pts = height_band_filter(pts, self.cfg.z_min, self.cfg.z_max)
         self.filtered = pts
         return pts
+
+    def debug_ground_steps(self):
+        """调试：VTK 分步看 原始→候选→平面→归零。"""
+        try:
+            from pcd_nav import debug_viz
+            from pcd_nav.costmap import normalize_ground_to_zero
+            from pcd_nav.pcd_loader import estimate_local_ground_plane
+        except Exception as exc:
+            self.message = f"调试模块不可用: {exc}"
+            return
+        base = getattr(self, "voxel_points", None)
+        if base is None:
+            self.prepare_points()
+            base = getattr(self, "voxel_points", None)
+        if base is None or len(base) == 0:
+            self.message = "无点云，无法调试"
+            return
+        debug_viz.show_cloud(base, title=f"原始/体素点云 N={len(base)}")
+        info = estimate_local_ground_plane(
+            base,
+            voxel_xy=float(getattr(self.cfg, "ground_voxel_xy", 2.0)),
+            low_percentile=float(getattr(self.cfg, "ground_low_percentile", 15.0)),
+            inlier_threshold=float(getattr(self.cfg, "ground_inlier", 0.15)),
+            min_normal_z=float(getattr(self.cfg, "ground_min_normal_z", 0.92)),
+        )
+        a, b, c = info["plane"]
+        cands = info["candidates"]
+        mask = info["candidate_inlier_mask"]
+        col = np.zeros((max(len(cands), 1), 3))
+        if len(cands):
+            col = np.zeros((len(cands), 3))
+            m = np.asarray(mask, dtype=bool)
+            col[m] = (0.2, 0.9, 0.3)
+            col[~m] = (0.9, 0.3, 0.2)
+            debug_viz.show_cloud(
+                cands, colors=col, plane=(a, b, c),
+                title=f"体素地面候选 内点{info['inlier_ratio']:.1%}",
+            )
+        zeroed = normalize_ground_to_zero(base, (a, b, c), local_ground=True)
+        debug_viz.show_cloud(zeroed, title="地面归零后（车高从此平面叠加）")
+        self.message = f"调试完成 平面 z={a:+.4f}x{b:+.4f}y{c:+.2f}"
 
     def refilter_height(self):
         """仅按新高度带重滤波并重建代价地图（不重读 PCD）。"""
@@ -814,6 +861,8 @@ class PcdNavUI:
                         self.show_open3d_cloud()
                     elif hit == "build_cm":
                         self.build_costmap_now()
+                    elif hit == "debug_steps":
+                        self.debug_ground_steps()
                     elif hit == "start":
                         if not self.costmap_ready:
                             self.message = "请先点「生成代价地图」"
@@ -921,7 +970,9 @@ def build_parser():
     p.add_argument("--wheelbase", type=float, default=1.5, help="轴距 m")
     p.add_argument("--min-turn-radius", type=float, default=4.0, help="最小转弯半径 m")
     p.add_argument("--safety-margin", type=float, default=0.2, help="安全裕度 m")
-    p.add_argument("--ground-z", type=float, default=0.25)
+    p.add_argument("--no-ransac", action="store_true", help="关闭体素局部地面")
+    p.add_argument("--debug-pipeline", action="store_true", help="建图时 VTK 分步可视化")
+    p.add_argument("--ground-voxel", type=float, default=2.0, help="地面体素 XY 米")
     return p
 
 
@@ -961,8 +1012,11 @@ def main(argv=None):
         voxel_size=float(args.voxel),
         z_min=float(args.z_min),
         z_max=float(args.z_max),
-        ground_z=float(args.ground_z),
-        min_points_per_cell=int(getattr(args, "min_points", 2)),
+        ground_z=float(getattr(args, "ground_z", 0.25)),
+        min_points_per_cell=int(getattr(args, "min_points", 1)),
+        use_ransac_ground=not getattr(args, "no_ransac", False),
+        ground_voxel_xy=float(getattr(args, "ground_voxel", 2.0)),
+        pipeline_mode="debug" if getattr(args, "debug_pipeline", False) else "full",
         vehicle=vehicle,
     )
     print(f"[信息] 打开交互 UI: {pcd}")

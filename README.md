@@ -38,11 +38,15 @@ python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.
 python pcd_nav_runner.py --pcd <path.pcd> --ui --length 2.5 --width 1.2 --min-turn-radius 5 --safety-margin 0.3
 ```
 
-流程：Open3D 读 PCD → RANSAC 地面 + 相对高度带 → 2D 代价地图（半宽膨胀）→ **Hybrid A\***（可回退栅格 A\*）→ 支持 **多中间点分段规划**（起点→W1→…→Wn→终点）→ 平滑。CLI 用多次 `--via x,y`；UI 用「加中间点」。
+流程：体素切块取地面候选 → 拟合**贴近 XY 的单一局部平面** → 车高相对该平面归零 → 分层区域代价图 → Hybrid/栅格规划 → 多中间点分段。
 
 ```bash
-python pcd_nav_runner.py --pcd <path.pcd> --no-show \
-  --via 190,180 --via 195,170
+# 全流程（无弹窗）
+python pcd_nav_runner.py --pcd <path.pcd> --no-show
+# 调试：VTK 分步看 原始→体素地面候选→平面→归零→分层图
+python pcd_nav_runner.py --pcd <path.pcd> --debug --no-show --save-png out/nav.png
+# UI：Open3D 点云 →「生成代价地图」或「VTK调试步骤」
+python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.pcd
 ```
 
 ## 当前功能

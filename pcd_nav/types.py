@@ -160,7 +160,14 @@ class PipelineConfig:
     z_max: float = 1.80
     ground_z: float = 0.25
     use_ransac_ground: bool = True
-    ransac_iters: int = 200
+    # 地面：体素切块 → 贴近 XY 的单一局部平面
+    ground_voxel_xy: float = 2.0
+    ground_low_percentile: float = 15.0
+    ground_inlier: float = 0.15
+    ground_min_normal_z: float = 0.92
+    # full=全流程无弹窗 | debug=VTK 分步可视化
+    pipeline_mode: str = "full"
+    ransac_iters: int = 300
     ransac_inlier: float = 0.20
     min_points_per_cell: int = 1
     opening_radius_cells: int = 1

@@ -1,0 +1,10 @@
+{
+  "name": "pcd-nav-electron",
+  "version": "0.1.0",
+  "private": true,
+  "main": "main.js",
+  "scripts": {
+    "start": "electron .",
+    "install-electron": "electron -v || echo 请先安装 electron"
+  }
+}

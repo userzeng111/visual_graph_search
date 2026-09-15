@@ -29,6 +29,7 @@ from pcd_nav.types import (
 
 try:
     from pcd_nav.pcd_loader import (
+        estimate_local_ground_plane,
         filter_relative_obstacles,
         height_band_filter,
         load_pcd_points,
@@ -43,6 +44,7 @@ except ImportError:  # pragma: no cover
     remove_ground = None
     ransac_ground_plane = None
     filter_relative_obstacles = None
+    estimate_local_ground_plane = None
 
 try:
     from pcd_nav.costmap import (
@@ -464,22 +466,56 @@ def run_pipeline(
         if points.size == 0:
             return _fail("点云为空")
 
+        debug = str(getattr(cfg, "pipeline_mode", "full")).lower() == "debug"
+        debug_viz = None
+        if debug:
+            try:
+                from pcd_nav import debug_viz as debug_viz
+            except ImportError:
+                debug_viz = None
+            if debug_viz is not None:
+                debug_viz.show_cloud(points, title=f"[1] 原始点云 N={len(points)}")
+
         if voxel_downsample is not None and cfg.voxel_size and cfg.voxel_size > 0:
             points = voxel_downsample(points, cfg.voxel_size)
+            if debug and debug_viz is not None:
+                debug_viz.show_cloud(
+                    points, title=f"[2] 体素降采样 {cfg.voxel_size}m N={len(points)}"
+                )
 
-        if getattr(cfg, "use_ransac_ground", False) and ransac_ground_plane is not None:
-            a, b, c, ratio = ransac_ground_plane(
+        ground_info = None
+        if getattr(cfg, "use_ransac_ground", False) and estimate_local_ground_plane is not None:
+            # 体素切块 → 贴近 XY 的单一局部平面
+            ground_info = estimate_local_ground_plane(
                 points,
-                iterations=int(getattr(cfg, "ransac_iters", 200)),
-                inlier_threshold=float(getattr(cfg, "ransac_inlier", 0.20)),
+                voxel_xy=float(getattr(cfg, "ground_voxel_xy", 2.0)),
+                low_percentile=float(getattr(cfg, "ground_low_percentile", 15.0)),
+                inlier_threshold=float(getattr(cfg, "ground_inlier", 0.15)),
+                min_normal_z=float(getattr(cfg, "ground_min_normal_z", 0.92)),
             )
+            a, b, c = ground_info["plane"]
+            ratio = ground_info["inlier_ratio"]
             result["ground_plane"] = (a, b, c, ratio)
-            # 地面归零：保留全点，z 变为相对高度，供分层区域代价地图
+            result["ground_meta"] = ground_info.get("meta")
+            cands = ground_info["candidates"]
+            mask = ground_info["candidate_inlier_mask"]
+            if debug and debug_viz is not None:
+                # 候选地面点 + 拟合平面
+                if cands is not None and len(cands) > 0:
+                    col = np.zeros((len(cands), 3))
+                    col[np.asarray(mask, dtype=bool)] = (0.2, 0.9, 0.3)  # 内点绿
+                    col[~np.asarray(mask, dtype=bool)] = (0.9, 0.3, 0.2)  # 外点红
+                    debug_viz.show_cloud(
+                        cands,
+                        colors=col,
+                        title=f"[3] 体素地面候选+XY平面 内点{ratio:.1%} 体素{ground_info['meta'].get('voxel_count')}",
+                        plane=(a, b, c),
+                    )
+            # 车高相对该局部平面叠加
             if normalize_ground_to_zero is not None:
                 points = normalize_ground_to_zero(points, (a, b, c), local_ground=True)
-                # 归零后去掉贴地噪声与过高树冠（车高 1.5 + 余量）
                 veh_h = float(cfg.vehicle.height)
-                points = height_band_filter(points, -0.05, max(veh_h + 1.5, cfg.z_max))
+                points = height_band_filter(points, -0.05, max(veh_h + float(getattr(cfg.vehicle, "headroom_h", 0.5)) + 0.5, cfg.z_max))
             else:
                 points = filter_relative_obstacles(
                     points,
@@ -487,6 +523,11 @@ def run_pipeline(
                     rel_min=float(cfg.z_min),
                     rel_max=float(cfg.z_max),
                     local_ground=True,
+                )
+            if debug and debug_viz is not None:
+                debug_viz.show_cloud(
+                    points,
+                    title=f"[4] 地面归零+车高带后 N={len(points)} (车高{cfg.vehicle.height}m 相对平面)",
                 )
         else:
             if remove_ground is not None and cfg.ground_z is not None:
@@ -519,6 +560,27 @@ def run_pipeline(
             costmap = _call_build_costmap(points, cfg)
         result["costmap"] = costmap
         result["free_ratio"] = float(costmap.free_ratio(use_inflated=True))
+        if debug and debug_viz is not None and costmap is not None:
+            # 用 region/occupancy 上色俯视近似：把格心当点
+            if getattr(costmap, "region", None) is not None:
+                reg = np.asarray(costmap.region)
+                rows, cols = np.where(reg > 0)
+                if len(rows):
+                    xs, ys = [], []
+                    for r, c in zip(rows[:: max(1, len(rows)//200000)], cols[:: max(1, len(rows)//200000)]):
+                        wx, wy = costmap.cell_to_world(int(r), int(c))
+                        xs.append(wx)
+                        ys.append(wy)
+                    xs = np.asarray(xs)
+                    ys = np.asarray(ys)
+                    zz = np.zeros_like(xs)
+                    sample_reg = reg[rows[:: max(1, len(rows)//200000)], cols[:: max(1, len(rows)//200000)]]
+                    col = debug_viz.color_by_label(sample_reg)
+                    debug_viz.show_cloud(
+                        np.stack([xs, ys, zz], axis=1),
+                        colors=col,
+                        title="[5] 分层代价地图区域(俯视)",
+                    )
 
         # ---- 3. 路径点序列：start → via… → goal ----
         auto_start: Optional[XY] = None

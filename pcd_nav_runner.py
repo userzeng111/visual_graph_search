@@ -126,7 +126,18 @@ def build_parser() -> argparse.ArgumentParser:
     grid.add_argument(
         "--no-ransac",
         action="store_true",
-        help="关闭 RANSAC 地面，退回绝对高度带",
+        help="关闭体素局部地面，退回绝对高度带",
+    )
+    grid.add_argument(
+        "--debug",
+        action="store_true",
+        help="调试模式：VTK 分步弹窗可视化点云/地面/代价图",
+    )
+    grid.add_argument(
+        "--ground-voxel",
+        type=float,
+        default=2.0,
+        help="地面体素 XY 边长（米）",
     )
     grid.add_argument(
         "--min-points",
@@ -232,6 +243,8 @@ def main(argv: Optional[list] = None) -> int:
         ground_z=float(args.ground_z),
         min_points_per_cell=int(getattr(args, "min_points", 1)),
         use_ransac_ground=not getattr(args, "no_ransac", False),
+        ground_voxel_xy=float(getattr(args, "ground_voxel", 2.0)),
+        pipeline_mode="debug" if getattr(args, "debug", False) else "full",
         vehicle=vehicle,
     )
 

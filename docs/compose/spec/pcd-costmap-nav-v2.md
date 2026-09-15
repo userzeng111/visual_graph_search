@@ -51,8 +51,8 @@ commits:
 
 ## Tasks
 
-- [ ] T1: RANSAC 地面 + 相对高度占据（loader/costmap）— acceptance: park 对比图可见更多连续近地障碍、更少悬空误检；单测覆盖平面拟合 (covers: S2)
-- [ ] T2: 膨胀改为半宽包络 + pipeline/UI 吸附统一 inflated — acceptance: 窄走廊用例可通过；UI 点选不再落入膨胀带 (covers: S2; depends: T1)
-- [ ] T3: 多中间点分段规划（pipeline + grid/hybrid 组合）— acceptance: 合成三段路径成功拼接；失败段可诊断 (covers: S2; depends: T2)
-- [ ] T4: CLI `--via` 与 UI 多点交互 — acceptance: CLI 多 via 输出总长；UI 可加/删中间点并规划 (covers: S2; depends: T3)
-- [ ] T5: 测试与文档 — acceptance: 全量 unittest 通过；README/spec 更新 (covers: S2; depends: T4)
+- [x] T1: RANSAC 地面 + 相对高度占据（loader/costmap）— acceptance: park 对比图可见更多连续近地障碍、更少悬空误检；单测覆盖平面拟合 (covers: S2)
+- [x] T2: 膨胀改为半宽包络 + pipeline/UI 吸附统一 inflated — acceptance: 窄走廊用例可通过；UI 点选不再落入膨胀带 (covers: S2; depends: T1)
+- [x] T3: 多中间点分段规划（pipeline + grid/hybrid 组合）— acceptance: 合成三段路径成功拼接；失败段可诊断 (covers: S2; depends: T2)
+- [x] T4: CLI `--via` 与 UI 多点交互 — acceptance: CLI 多 via 输出总长；UI 可加/删中间点并规划 (covers: S2; depends: T3)
+- [x] T5: 测试与文档 — acceptance: 全量 unittest 通过；README/spec 更新 (covers: S2; depends: T4)

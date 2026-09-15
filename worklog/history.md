@@ -7,3 +7,4 @@
 - 动态数量输入交互修复 ｜ `worklog/archive/ui/20260714-05-动态数量输入交互修复.md` ｜ 已修复默认数量与新输入拼接导致的交互失败。
 - 连续局部轨迹规划算法集成评估 ｜ `worklog/archive/planning/20260715-06-连续局部轨迹规划算法集成评估.md` ｜ 已集成 Frenet-Lattice、轨迹代价优化与 Hybrid A* 恢复规划。
 - 局部轨迹四邻接运动约束 ｜ `worklog/archive/planning/20260715-07-局部轨迹四邻接运动约束.md` ｜ 已统一局部规划执行为四邻接正交移动。
+- PCD 代价地图车辆导航兼容 ｜ `worklog/archive/pcd_nav/20260716-01-PCD代价地图车辆导航兼容.md` ｜ 已新增独立 pcd_nav 包与交互 UI，点云转代价地图并完成车辆导航规划，原 2D 零改动。

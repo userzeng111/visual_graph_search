@@ -17,7 +17,28 @@
 | `frenet_planner.py` | Frenet-Lattice 局部规划器 |
 | `hybrid_astar.py` | 简化 Hybrid A\* 恢复规划器 |
 | `ui_metrics.py` | 算法运行耗时统计 |
-| `tests/` | 14 项单元测试，覆盖所有规划器与地图生成 |
+| `pcd_nav/` | PCD 点云 → 代价地图 → 车辆 Footprint Hybrid A\*（独立包） |
+| `pcd_nav_runner.py` | 点云导航独立 CLI 入口（与 2D 演示解耦） |
+| `pcd_nav_ui.py` | 点云导航交互 UI（点选起终点/调车辆参数） |
+| `tests/` | 单元测试，覆盖原规划器与 pcd_nav |
+
+### PCD 车辆导航（独立入口）
+
+原 2D 栅格演示不受影响。点云地图走独立管线：
+
+```bash
+# 依赖：open3d numpy scipy matplotlib（见 requirements.txt）
+python pcd_nav_runner.py --pcd PCD/maps/lio_park_GlobalMap.pcd --no-show
+python pcd_nav_runner.py --maps-dir <主仓>/PCD/maps --map-name lio_garden_GlobalMap.pcd \
+    --resolution 0.2 --voxel 0.2 --save-png out/nav.png --no-show
+
+# 交互 UI（点选起终点、调安全裕度、看 footprint）
+python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.pcd --resolution 0.2 --voxel 0.2
+# 或
+python pcd_nav_runner.py --pcd <path.pcd> --ui --length 2.5 --width 1.2 --min-turn-radius 5 --safety-margin 0.3
+```
+
+流程：Open3D 读 PCD → 体素降采样/高度带过滤 → 2D 占据代价地图 → 车辆 footprint 碰撞的 Hybrid A\*（带航向）→ 平滑 → 可选 Open3D/俯视图可视化。碰撞默认 **footprint × occupancy**（不与预膨胀叠加）。未指定起终点时在最大空闲连通分量上自动选取（默认约 40 m 跨度）。
 
 ## 当前功能
 

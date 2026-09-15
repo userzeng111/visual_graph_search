@@ -1,1 +1,8 @@
 pygame
+
+# --- PCD 车辆导航（pcd_nav_runner.py，可选）---
+# 原 2D 栅格演示仅需 pygame；点云导航额外需要：
+open3d
+numpy
+scipy
+matplotlib

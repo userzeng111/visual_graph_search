@@ -122,8 +122,11 @@ PoseKey makePoseKey(const Costmap& cm, const PathPoint& pose, int heading_bins) 
   }
   const int bins = std::max(1, heading_bins);
   const double wrapped = normalizeYaw(pose.yaw) + kPi;
-  int heading = static_cast<int>(std::floor(wrapped / (2.0 * kPi) * bins));
-  heading = std::max(0, std::min(bins - 1, heading));
+  // 整桶原语多次累加存在浮点误差；边界按同一侧归桶，首尾桶在 ±π 处相接。
+  double bucket = wrapped / (2.0 * kPi) * bins;
+  const double nearest = std::round(bucket);
+  if (std::abs(bucket - nearest) <= 1e-9) bucket = nearest;
+  const int heading = static_cast<int>(std::floor(bucket)) % bins;
   return {row, col, heading};
 }
 
@@ -251,10 +254,34 @@ struct HeapNode {
   bool operator>(const HeapNode& other) const { return f > other.f; }
 };
 
+struct SearchDiagnostics {
+  std::string stop = "搜索队列耗尽";
+  int expansions = 0, blocked = 0;
+  PathPoint first_blocked;
+
+  void reject(const PathPoint& pose) {
+    if (blocked++ == 0) first_blocked = pose;
+  }
+
+  std::string describe(const char* name) const {
+    std::ostringstream stream;
+    stream << name << "：" << stop << "，扩展 " << expansions
+           << "，足迹/净空或扫掠受阻 " << blocked;
+    if (blocked > 0) {
+      stream << "（首个受阻候选 " << first_blocked.x << ", "
+             << first_blocked.y << "）";
+    }
+    return stream.str();
+  }
+};
+
 std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
                                   PathPoint start, const PathPoint& goal,
                                   const PlannerOptions& options,
-                                  bool require_goal_yaw) {
+                                  bool require_goal_yaw,
+                                  SearchDiagnostics* diagnostic = nullptr) {
+  SearchDiagnostics local_diagnostic;
+  if (!diagnostic) diagnostic = &local_diagnostic;
   start = poseWithGround(cm, start);
   if (!std::isfinite(start.z) || !isPoseFree(cm, vehicle, start)) return {};
   const int heading_bins = std::max(1, options.heading_bins);
@@ -268,8 +295,30 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
     return {start};
   }
 
-  const double step = std::max(options.step_size, std::max(0.05, cm.resolution * 0.5));
-  const double radius = std::max(vehicle.min_turn_radius, 1e-6);
+  if (heading_bins < 3 || !std::isfinite(options.step_size) ||
+      !std::isfinite(vehicle.min_turn_radius) || vehicle.min_turn_radius <= 0.0) {
+    diagnostic->stop = "运动原语参数无效（朝向桶至少为 3，步长和转弯半径须有限且半径为正）";
+    return {};
+  }
+  // 弦长须离开当前格，转角须跨越整数个朝向桶；否则合法转向会被同桶直行剪掉。
+  const double min_chord = std::max(options.step_size,
+                                    std::sqrt(2.0) * cm.resolution * (1.0 + 1e-6));
+  const double bin_angle = 2.0 * kPi / heading_bins;
+  const double requested_angle = 2.0 * std::asin(
+      std::min(1.0, min_chord / (2.0 * vehicle.min_turn_radius)));
+  const int turn_bins = std::max(1, std::min(heading_bins / 2,
+      static_cast<int>(std::ceil(requested_angle / bin_angle))));
+  const double turn_angle = turn_bins * bin_angle;
+  // 粗格配极小半径时扩大实际圆弧半径，仍满足最小半径，且不生成整圈原语。
+  const double radius = std::max(vehicle.min_turn_radius,
+      min_chord / (2.0 * std::sin(turn_angle * 0.5)));
+  const double turn_step = radius * turn_angle;
+  // 直行只需离格，不随极大转弯半径变长，以保留短距离目标的采样密度。
+  const double straight_step = min_chord;
+  if (!std::isfinite(turn_step) || !std::isfinite(straight_step)) {
+    diagnostic->stop = "运动原语长度超出有限数值范围";
+    return {};
+  }
   const auto started = std::chrono::steady_clock::now();
 
   std::vector<HybridNode> nodes;
@@ -279,12 +328,16 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
   std::priority_queue<HeapNode, std::vector<HeapNode>, std::greater<HeapNode>> open;
   open.push({std::hypot(goal.x - start.x, goal.y - start.y), 0.0, 0});
 
-  int expansions = 0;
   const std::array<int, 3> steers = {-1, 0, 1};
-  while (!open.empty() && expansions < std::max(0, options.max_expansions)) {
+  while (!open.empty()) {
+    if (diagnostic->expansions >= std::max(0, options.max_expansions)) {
+      diagnostic->stop = "达到扩展预算";
+      break;
+    }
     if (options.time_limit_s > 0.0 &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                 .count() > options.time_limit_s) {
+      diagnostic->stop = "达到时间上限";
       break;
     }
 
@@ -305,16 +358,18 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
       return path;
     }
 
-    ++expansions;
+    ++diagnostic->expansions;
     for (const double direction : {1.0, -1.0}) {
       if (direction < 0.0 && !options.allow_reverse) continue;
       for (const int steer : steers) {
+        const double step = steer == 0 ? straight_step : turn_step;
         const double curvature = static_cast<double>(steer) / radius;
         const double signed_length = direction * step;
         PathPoint next = advanceCurve(current.pose, signed_length, curvature);
         next = poseWithGround(cm, next);
         if (!std::isfinite(next.z) ||
             !sweepCurveFree(cm, vehicle, current.pose, signed_length, curvature)) {
+          diagnostic->reject(next);
           continue;
         }
 
@@ -532,7 +587,12 @@ bool isPoseFree(const Costmap& cm, const Vehicle& vehicle, const PathPoint& pose
 
 static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx,
                                                     double sy, double gx, double gy,
-                                                    double max_snap_distance) {
+                                                    double max_snap_distance,
+                                                    const Vehicle* vehicle = nullptr,
+                                                    double time_limit_s = 0.0,
+                                                    SearchDiagnostics* diagnostic = nullptr) {
+  SearchDiagnostics local_diagnostic;
+  if (!diagnostic) diagnostic = &local_diagnostic;
   if (!hasMapStorage(cm) || !std::isfinite(sx) || !std::isfinite(sy) ||
       !std::isfinite(gx) || !std::isfinite(gy) ||
       !std::isfinite(max_snap_distance) || max_snap_distance < 0.0) {
@@ -543,9 +603,19 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
   int start_col = 0;
   int goal_row = 0;
   int goal_col = 0;
-  if (!findNearestGridCell(cm, sx, sy, max_snap_distance, start_row, start_col) ||
-      !findNearestGridCell(cm, gx, gy, max_snap_distance, goal_row, goal_col)) {
-    return {};
+  if (vehicle) {
+    // 正式车辆接口已经完成端点预检；保留其精确位置，不再吸附到中心格参考路径。
+    if (!worldToCellSafe(cm, sx, sy, start_row, start_col) ||
+        !worldToCellSafe(cm, gx, gy, goal_row, goal_col) ||
+        !cm.inBounds(start_row, start_col) || !cm.inBounds(goal_row, goal_col)) {
+      diagnostic->stop = "已预检端点超出地图范围";
+      return {};
+    }
+  } else {
+    if (!findNearestGridCell(cm, sx, sy, max_snap_distance, start_row, start_col) ||
+        !findNearestGridCell(cm, gx, gy, max_snap_distance, goal_row, goal_col)) {
+      return {};
+    }
   }
 
   const int count = cm.rows * cm.cols;
@@ -559,14 +629,55 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
   const auto heuristic = [goal_row, goal_col](int row, int col) {
     return static_cast<float>(std::hypot(row - goal_row, col - goal_col));
   };
+  const auto position = [&](int row, int col) {
+    PathPoint pose;
+    cm.cellToWorld(row, col, pose.x, pose.y);
+    if (vehicle && row == start_row && col == start_col) {
+      pose.x = sx;
+      pose.y = sy;
+    } else if (vehicle && row == goal_row && col == goal_col) {
+      pose.x = gx;
+      pose.y = gy;
+    }
+    return poseWithGround(cm, pose);
+  };
+  const auto cellFree = [&](int row, int col) {
+    if (!gridCellFree(cm, row, col)) return false;
+    if (!vehicle) return true;
+    return rawCellFree(cm, row, col,
+        cm.ground_z[cm.index(row, col)] + vehicle->lethalHeight());
+  };
+
+  if (vehicle && (!cellFree(start_row, start_col) || !cellFree(goal_row, goal_col))) {
+    diagnostic->stop = "端点中心格不满足栅格阻挡规则";
+    diagnostic->reject(!cellFree(start_row, start_col) ? position(start_row, start_col)
+                                                      : position(goal_row, goal_col));
+    return {};
+  }
+
+  if (vehicle && start_row == goal_row && start_col == goal_col) {
+    PathPoint from = poseWithGround(cm, {sx, sy, std::atan2(gy - sy, gx - sx), 0.0});
+    PathPoint to = poseWithGround(cm, {gx, gy, from.yaw, 0.0});
+    if (sweepLineFree(cm, *vehicle, from, to)) return {from, to};
+    diagnostic->reject(to);
+    diagnostic->stop = "同格端点之间的整车扫掠受阻";
+    return {};
+  }
 
   const int start_index = index(start_row, start_col);
   g_cost[start_index] = 0.0F;
   open.emplace(heuristic(start_row, start_col), 0.0F, start_row, start_col);
   const std::array<int, 8> dr = {-1, -1, -1, 0, 0, 1, 1, 1};
   const std::array<int, 8> dc = {-1, 0, 1, -1, 1, -1, 0, 1};
+  const auto started = std::chrono::steady_clock::now();
 
   while (!open.empty()) {
+    if (time_limit_s > 0.0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+                .count() > time_limit_s) {
+      diagnostic->stop = "达到时间上限";
+      break;
+    }
     const auto [f_score, current_g, row, col] = open.top();
     (void)f_score;
     open.pop();
@@ -584,35 +695,38 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
       std::vector<PathPoint> path;
       path.reserve(cells.size());
       for (size_t i = 0; i < cells.size(); ++i) {
-        double x = 0.0;
-        double y = 0.0;
-        cm.cellToWorld(cells[i].first, cells[i].second, x, y);
+        PathPoint pose = position(cells[i].first, cells[i].second);
         double yaw = 0.0;
         if (i + 1 < cells.size()) {
-          double nx = 0.0;
-          double ny = 0.0;
-          cm.cellToWorld(cells[i + 1].first, cells[i + 1].second, nx, ny);
-          yaw = std::atan2(ny - y, nx - x);
+          const PathPoint next = position(cells[i + 1].first, cells[i + 1].second);
+          yaw = std::atan2(next.y - pose.y, next.x - pose.x);
         } else if (i > 0) {
           yaw = path.back().yaw;
         } else {
           yaw = std::atan2(gy - sy, gx - sx);
         }
-        path.push_back(poseWithGround(cm, {x, y, normalizeYaw(yaw), 0.0}));
+        pose.yaw = normalizeYaw(yaw);
+        path.push_back(pose);
       }
       return path;
     }
 
+    ++diagnostic->expansions;
     for (size_t neighbor = 0; neighbor < dr.size(); ++neighbor) {
       const int next_row = row + dr[neighbor];
       const int next_col = col + dc[neighbor];
-      if (!gridCellFree(cm, next_row, next_col)) continue;
+      if (!cellFree(next_row, next_col)) {
+        if (vehicle) diagnostic->reject(position(next_row, next_col));
+        continue;
+      }
       if (dr[neighbor] != 0 && dc[neighbor] != 0 &&
-          (!gridCellFree(cm, row + dr[neighbor], col) ||
-           !gridCellFree(cm, row, col + dc[neighbor]))) {
+          (!cellFree(row + dr[neighbor], col) ||
+           !cellFree(row, col + dc[neighbor]))) {
+        if (vehicle) diagnostic->reject(position(next_row, next_col));
         continue;
       }
       const int next_index = index(next_row, next_col);
+      if (closed[next_index] != 0) continue;
       const float distance = dr[neighbor] != 0 && dc[neighbor] != 0 ? 1.41421356F : 1.0F;
       const double extra_cost =
           cm.cost.size() == static_cast<size_t>(count) &&
@@ -621,6 +735,12 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
               : 0.0;
       const float next_g = current_g + distance * static_cast<float>(1.0 + extra_cost);
       if (next_g >= g_cost[next_index] - 1e-6F) continue;
+      // 每条候选边沿行驶方向检查整车足迹与净空；碰撞只淘汰此边，搜索继续绕行。
+      if (vehicle && !sweepLineFree(cm, *vehicle, position(row, col),
+                                     position(next_row, next_col))) {
+        diagnostic->reject(position(next_row, next_col));
+        continue;
+      }
       g_cost[next_index] = next_g;
       parent[next_index] = current_index;
       open.emplace(next_g + heuristic(next_row, next_col), next_g, next_row,
@@ -855,33 +975,36 @@ PlanResult planWaypoints(const Costmap& cm, const Vehicle& vehicle,
   for (size_t segment = 0; segment + 1 < snapped.size(); ++segment) {
     const PathPoint& target = snapped[segment + 1];
     std::vector<PathPoint> section;
+    SearchDiagnostics hybrid_diagnostic, grid_diagnostic;
     bool section_reference = options.planner == "grid";
     if (!section_reference) {
       section = planHybrid(cm, vehicle, current, target, options,
-                           result.checks[segment + 1].explicit_yaw);
+                           result.checks[segment + 1].explicit_yaw,
+                           &hybrid_diagnostic);
     }
     if (section.empty()) {
       section = planGridAStarWithSnap(cm, current.x, current.y, target.x, target.y,
-                                      options.snap_distance);
+                                      options.snap_distance, &vehicle,
+                                      options.time_limit_s, &grid_diagnostic);
       section_reference = true;
-      if (!section.empty() &&
-          (std::hypot(section.front().x - current.x, section.front().y - current.y) >
-               options.snap_distance + 1e-9 ||
-           std::hypot(section.back().x - target.x, section.back().y - target.y) >
-               options.snap_distance + 1e-9)) {
-        section.clear();
-      }
-      if (!section.empty() && !sweepLineFree(cm, vehicle, current, section.front())) {
-        section.clear();
-      }
-      if (!section.empty() && !referencePathSafe(cm, vehicle, section)) {
-        section.clear();
+      if (!section.empty()) {
+        section.front().yaw = current.yaw;
+        if (result.checks[segment + 1].explicit_yaw) section.back().yaw = target.yaw;
+        if (!referencePathSafe(cm, vehicle, section)) {
+          grid_diagnostic.stop = "最终整车路径复核未通过";
+          section.clear();
+        }
       }
     }
     if (section.empty()) {
       std::ostringstream stream;
       stream << "第 " << (segment + 1) << "/" << (snapped.size() - 1)
-             << " 段规划失败：没有可用的曲率路径或栅格参考路径";
+             << " 段规划失败：";
+      if (options.planner == "hybrid") {
+        stream << hybrid_diagnostic.describe("Hybrid") << "；";
+      }
+      stream << grid_diagnostic.describe("整车栅格参考搜索")
+             << "。端点预检通过不代表两点之间可达";
       result.message = stream.str();
       result.failed_segment = static_cast<int>(segment);
       result.path.clear();

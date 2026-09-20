@@ -100,12 +100,46 @@ class MockChild extends EventEmitter {
 }
 
 function makeHarness(missingInitialFrame = false, includeLayerMask = true, normalHigh = false,
-                     environment = process.env, exitBeforeReady = null) {
+                     environment = process.env, exitBeforeReady = null, configuration = {}) {
   const handlers = new Map();
   const children = [];
+  const lifecycle = new Map();
+  const windows = [];
+  let ready;
+  class MockWindow extends EventEmitter {
+    constructor() {
+      super();
+      this.destroyed = false;
+      this.webContents = Object.assign(new EventEmitter(), sender(), { mainFrame: {} });
+      windows.push(this);
+    }
+    loadFile() { this.webContents.emit('did-start-loading'); }
+    isDestroyed() { return this.destroyed; }
+    close() {
+      const event = { prevented: false, preventDefault() { this.prevented = true; } };
+      this.emit('close', event);
+      if (event.prevented) return;
+      this.destroyed = true;
+      this.emit('closed');
+      lifecycle.get('window-all-closed')?.();
+    }
+  }
   const electron = {
-    app: { whenReady: () => ({ then() {} }), on() {} },
-    BrowserWindow: class {},
+    app: {
+      whenReady: () => ({ then(callback) { ready = callback; } }),
+      on(name, callback) { lifecycle.set(name, callback); },
+      getPath(name) {
+        assert.equal(name, 'userData');
+        assert(configuration.userData, '配置测试必须显式使用隔离userData');
+        return configuration.userData;
+      },
+      quit() {
+        lifecycle.get('before-quit')?.();
+        windows.filter(window => !window.isDestroyed()).forEach(window => window.close());
+        if (windows.every(window => window.isDestroyed())) lifecycle.get('will-quit')?.();
+      },
+    },
+    BrowserWindow: MockWindow,
     ipcMain: { handle(name, callback) { handlers.set(name, callback); } },
     dialog: {},
   };
@@ -130,6 +164,10 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     if (name === 'os') return os;
     if (name === 'path') return path;
     if (name === 'readline') return require('readline');
+    if (name === './settings') return configuration.store || {
+      readSettings: (...args) => require('./settings').readSettings(...args),
+      writeSettings: (...args) => require('./settings').writeSettings(...args),
+    };
     throw new Error(`不允许加载模块：${name}`);
   };
   const context = vm.createContext({
@@ -137,7 +175,9 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
   });
   const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
   vm.runInContext(source, context, { filename: 'main.js' });
-  return { handlers, children, readExport: vm.runInContext('readExport', context) };
+  return { handlers, children, lifecycle, app: electron.app,
+    startWindow() { ready(); return windows.at(-1); },
+    readExport: vm.runInContext('readExport', context) };
 }
 
 function sender() {
@@ -156,6 +196,78 @@ async function run() {
   const previousCli = process.env.PCDNAV_CLI;
   process.env.PCDNAV_CLI = executable;
   try {
+    const settingsStore = require('./settings');
+    const profile = path.join(temporary, 'settings-profile');
+    const settingsFile = path.join(profile, 'pcd-nav', 'settings.json');
+    const settingsHarness = makeHarness(false, true, false, process.env, null, { userData: profile });
+    const settingsWindow = settingsHarness.startWindow();
+    const settingsEvent = { sender: settingsWindow.webContents, senderFrame: settingsWindow.webContents.mainFrame };
+    const getSettings = settingsHarness.handlers.get('settings-get');
+    const saveSettings = settingsHarness.handlers.get('settings-save');
+    assert.equal(saveSettings(settingsEvent, { values: { radius: '9' } }).ok, false,
+      '尚未读取配置时不能写默认表单');
+    assert(!fs.existsSync(settingsFile), '读取前拒绝保存不得创建配置');
+    assert.equal(getSettings({ sender: sender(), senderFrame: {} }).ok, false, '其他窗口不得读取配置');
+    assert.equal(getSettings({ ...settingsEvent, senderFrame: {} }).ok, false, '子框架不得读取配置');
+    assert.equal(getSettings(settingsEvent).ok, true);
+    const initialSettings = { values: { veh: '2.5,1.2,1.6,0.4', radius: '4' }, checks: { smooth: true } };
+    assert.equal(saveSettings(settingsEvent, initialSettings).ok, true);
+    settingsWindow.close();
+    assert(!settingsWindow.isDestroyed(), '退出前必须等待最后一次表单快照');
+    assert.equal(settingsWindow.webContents.events.filter(event => event.channel === 'settings-flush-request').length, 1);
+    settingsWindow.close();
+    assert.equal(settingsWindow.webContents.events.filter(event => event.channel === 'settings-flush-request').length, 1,
+      '重复关闭不得发起多次最终保存');
+    const finalSettings = { ...initialSettings, values: { ...initialSettings.values, radius: '6.5' } };
+    assert.equal(saveSettings(settingsEvent, finalSettings, true).ok, true, '最后一个尚未失焦输入必须能够保存');
+    await delay(5);
+    assert(settingsWindow.isDestroyed(), '落盘成功后应继续关闭');
+    assert.equal(String(settingsStore.readSettings(settingsFile).settings.values.radius), '6.5');
+    const reopened = makeHarness(false, true, false, process.env, null, { userData: profile });
+    const reopenedWindow = reopened.startWindow();
+    const reopenedEvent = { sender: reopenedWindow.webContents, senderFrame: reopenedWindow.webContents.mainFrame };
+    assert.equal(String(reopened.handlers.get('settings-get')(reopenedEvent).settings.values.radius), '6.5',
+      '同一隔离目录重启后必须读回最终配置');
+    reopenedWindow.close();
+    reopenedWindow.webContents.emit('render-process-gone');
+    assert(reopenedWindow.isDestroyed(), '最终保存期间渲染进程崩溃不能卡住退出');
+    assert.equal(String(settingsStore.readSettings(settingsFile).settings.values.radius), '6.5', '崩溃退出不得写默认值');
+    const unopened = makeHarness(false, true, false, process.env, null, { userData: profile });
+    unopened.startWindow().close();
+    assert.equal(String(settingsStore.readSettings(settingsFile).settings.values.radius), '6.5', '尚未初始化页面直接退出应保留旧配置');
+
+    let failWrites = false;
+    const failureProfile = path.join(temporary, 'settings-write-failure');
+    const failureHarness = makeHarness(false, true, false, process.env, null, {
+      userData: failureProfile,
+      store: { ...settingsStore, writeSettings(...args) {
+        if (failWrites) throw new Error('测试写入失败');
+        return settingsStore.writeSettings(...args);
+      } },
+    });
+    const failureWindow = failureHarness.startWindow();
+    const failureEvent = { sender: failureWindow.webContents, senderFrame: failureWindow.webContents.mainFrame };
+    const initialRead = failureHarness.handlers.get('settings-get')(failureEvent);
+    assert.notEqual(String(initialRead.settings.values?.radius), '6.5', '独立userData不得串用其他测试的配置');
+    assert(failureHarness.handlers.get('settings-save')(failureEvent, initialSettings).ok);
+    await failureHarness.handlers.get('run-pipeline')(failureEvent, { pcd: 'settings.pcd', debugVtk: true });
+    const liveChild = failureHarness.children[0];
+    const oldFile = fs.readFileSync(path.join(failureProfile, 'pcd-nav', 'settings.json'));
+    failWrites = true;
+    failureHarness.app.quit();
+    assert(!liveChild.commands.includes('close'), '退出配置尚未落盘时不能提前关闭原生会话');
+    const failure = failureHarness.handlers.get('settings-save')(failureEvent, finalSettings, true);
+    assert(!failure.ok && failure.message.includes('测试写入失败'));
+    assert(!failureWindow.isDestroyed(), '保存失败必须保留窗口供重试');
+    assert(!liveChild.commands.includes('close'), '保存失败不得丢失现有地图会话');
+    assert(fs.readFileSync(path.join(failureProfile, 'pcd-nav', 'settings.json')).equals(oldFile), '失败后旧配置必须保持');
+    failWrites = false;
+    failureWindow.close();
+    assert(failureHarness.handlers.get('settings-save')(failureEvent, finalSettings, true).ok, '失败后应允许重新关闭保存');
+    await delay(5);
+    assert(failureWindow.isDestroyed());
+    assert(liveChild.commands.includes('close'), '最终关闭后应清理原生会话');
+
     const { handlers, children, readExport } = makeHarness();
     const runPipeline = handlers.get('run-pipeline');
     const vtkCommand = handlers.get('vtk-command');

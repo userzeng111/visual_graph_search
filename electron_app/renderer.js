@@ -28,6 +28,114 @@ let routeCurrent = true;
 let vtkVehicleCurrent = true;
 let establishedInspect = '';
 let precheckMessage = '';
+const mapParameterIds = ['res', 'voxel', 'groundVoxel', 'groundInlier', 'groundClassify',
+  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep'];
+const settingValueIds = ['veh', 'radius', 'margin', 'planner', ...mapParameterIds, 'stageSel'];
+const settingCheckIds = ['reverse', 'smooth', 'showCompletion'];
+const settingDetailIds = ['mapSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
+let settingsPanel = document.querySelector?.('.tab.active')?.dataset.panel || 'nav';
+let settingsReady = false;
+let settingsTimer = null;
+let settingsLastSnapshot = '';
+let settingsSaveTail = Promise.resolve();
+
+function collectSettings() {
+  let overlay = 0;
+  document.querySelectorAll('[data-overlay]').forEach(input => {
+    if (input.checked) overlay |= Number(input.dataset.overlay);
+  });
+  return {
+    values: Object.fromEntries(settingValueIds.map(id => [id, $(id).value])),
+    checks: Object.fromEntries(settingCheckIds.map(id => [id, $(id).checked])),
+    regionMask: regionMask(), overlayMask: overlay, panel: settingsPanel,
+    details: Object.fromEntries(settingDetailIds.map(id => [id, !!$(id).open])),
+  };
+}
+
+function settingsStatus(message, state = '') {
+  $('settingsStatus').textContent = message;
+  $('settingsStatus').dataset.state = state;
+}
+
+function applySettings(settings) {
+  for (const id of settingValueIds) if (typeof settings.values?.[id] === 'string') $(id).value = settings.values[id];
+  for (const id of settingCheckIds) if (typeof settings.checks?.[id] === 'boolean') $(id).checked = settings.checks[id];
+  for (const id of settingDetailIds) if (typeof settings.details?.[id] === 'boolean') $(id).open = settings.details[id];
+  if (Number.isInteger(settings.regionMask)) {
+    document.querySelectorAll('[data-region]').forEach(input => {
+      input.checked = !!(settings.regionMask & (1 << Number(input.dataset.region)));
+    });
+  }
+  if (Number.isInteger(settings.overlayMask)) {
+    document.querySelectorAll('[data-overlay]').forEach(input => {
+      input.checked = !!(settings.overlayMask & Number(input.dataset.overlay));
+    });
+  }
+  if (settings.panel === 'nav' || settings.panel === 'dbg') activatePanel(settings.panel);
+}
+
+function saveSettingsSnapshot(snapshot, closeAfterSave = false) {
+  clearTimeout(settingsTimer);
+  const snapshotText = JSON.stringify(snapshot);
+  settingsLastSnapshot = snapshotText;
+  settingsStatus('正在保存配置…');
+  const save = async () => {
+    try {
+      const result = await window.pcdnav.saveSettings(snapshot, closeAfterSave);
+      if (!result.ok && settingsLastSnapshot === snapshotText) settingsLastSnapshot = '';
+      if (!closeAfterSave && JSON.stringify(collectSettings()) !== snapshotText) return;
+      if (!result.ok) {
+        settingsStatus(`配置保存失败：${result.message || '请检查本地配置文件是否可写'}`, 'error');
+        return;
+      }
+      $('settingsStatus').title = result.path || '';
+      settingsStatus(result.warning ? `配置保存提示：${result.warning}` : '配置已自动保存', result.warning ? 'warning' : '');
+    } catch (error) {
+      if (settingsLastSnapshot === snapshotText) settingsLastSnapshot = '';
+      if (!closeAfterSave && JSON.stringify(collectSettings()) !== snapshotText) return;
+      settingsStatus(`配置保存失败：${error.message || error}`, 'error');
+    }
+  };
+  settingsSaveTail = settingsSaveTail.then(save, save);
+  return settingsSaveTail;
+}
+
+function scheduleSettingsSave() {
+  if (!settingsReady) return;
+  const snapshot = collectSettings();
+  if (JSON.stringify(snapshot) === settingsLastSnapshot) return;
+  clearTimeout(settingsTimer);
+  settingsStatus('配置已修改，等待保存…');
+  settingsTimer = setTimeout(() => saveSettingsSnapshot(collectSettings()), 350);
+}
+
+async function initializeSettings() {
+  if (typeof window.pcdnav.getSettings !== 'function' || typeof window.pcdnav.saveSettings !== 'function') {
+    settingsStatus('当前入口未启用配置保存');
+    $('btnDefaults').disabled = true;
+    resizeAll();
+    return;
+  }
+  const controls = [...document.querySelectorAll('button,input,select,textarea')]
+    .map(element => [element, element.disabled]);
+  controls.forEach(([element]) => { element.disabled = true; });
+  settingsStatus('正在读取配置…');
+  try {
+    const result = await window.pcdnav.getSettings();
+    if (!result.ok) throw new Error(result.message || '本地配置读取失败');
+    applySettings(result.settings || {});
+    settingsLastSnapshot = JSON.stringify(collectSettings());
+    settingsReady = true;
+    $('settingsStatus').title = result.path || '';
+    settingsStatus(result.warning ? `配置读取提示：${result.warning}` : '配置已读取，修改后自动保存', result.warning ? 'warning' : '');
+  } catch (error) {
+    settingsStatus(`配置读取失败：${error.message || error}；当前可使用默认参数，未覆盖原配置`, 'error');
+  } finally {
+    controls.forEach(([element, disabled]) => { element.disabled = disabled; });
+    $('btnDefaults').disabled = !settingsReady;
+    resizeAll();
+  }
+}
 
 function collectPipelineOptions(useAuto = false, costmapOnly = false) {
   return {
@@ -136,6 +244,7 @@ function log(s) {
 }
 
 function activatePanel(name) {
+  settingsPanel = name;
   document.querySelectorAll('.tab').forEach((tab) => tab.classList.remove('active'));
   document.querySelectorAll('.panel').forEach((panel) => panel.classList.remove('active'));
   const tab = document.querySelector(`.tab[data-panel="${name}"]`);
@@ -144,6 +253,7 @@ function activatePanel(name) {
   if (panel) panel.classList.add('active');
   resizeAll();
   if (name === 'dbg') requestVtkView();
+  scheduleSettingsSave();
 }
 
 document.querySelectorAll('.tab').forEach((el) => {
@@ -544,23 +654,22 @@ function inspectChanged() {
 for (const id of ['start', 'goal', 'via', 'inspect']) {
   $(id).addEventListener('input', id === 'inspect' ? inspectChanged : pathPointsChanged);
 }
-for (const id of ['roi', 'res', 'voxel', 'groundVoxel', 'groundInlier', 'groundClassify',
-  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep']) {
-  $(id).addEventListener('input', () => {
-    vtkVehicleCurrent = false;
-    mapNeedsRebuild = !!navView;
-    pathPointsChanged();
-  });
+function mapParametersChanged() {
+  vtkVehicleCurrent = false;
+  mapNeedsRebuild = !!navView;
+  pathPointsChanged();
 }
+for (const id of ['roi', ...mapParameterIds]) $(id).addEventListener('input', mapParametersChanged);
 for (const id of ['margin', 'radius', 'planner', 'reverse', 'smooth']) {
   $(id).addEventListener(id === 'planner' || id === 'reverse' || id === 'smooth' ? 'change' : 'input', pathPointsChanged);
 }
-$('veh').addEventListener('input', () => {
+function vehicleParametersChanged() {
   vtkVehicleCurrent = false;
   const [, , height, headroom] = $('veh').value.split(',').map(Number);
   if (navView && (height !== navView.meta.vehicle_height || headroom !== navView.meta.headroom)) mapNeedsRebuild = true;
   pathPointsChanged();
-});
+}
+$('veh').addEventListener('input', vehicleParametersChanged);
 
 // ---- 内嵌 VTK 离屏帧 ----
 function canVtk() {
@@ -698,7 +807,7 @@ $('stageSel').onchange = drawDebug;
 document.querySelectorAll('[data-region],[data-overlay]').forEach((input) => {
   input.addEventListener('change', () => { drawNav(); requestVtkView(); });
 });
-if ($('vtkTop')) $('vtkTop').onclick = () => { $('stageSel').value = 'top'; requestVtkView(); };
+if ($('vtkTop')) $('vtkTop').onclick = () => { $('stageSel').value = 'top'; requestVtkView(); scheduleSettingsSave(); };
 if ($('vtkReset')) $('vtkReset').onclick = () => sendVtk('reset');
 
 cvDbg.addEventListener('pointerdown', (event) => {
@@ -886,4 +995,31 @@ $('logPanel').addEventListener('toggle', () => {
   if ($('logPanel').open) $('log').scrollTop = $('log').scrollHeight;
 });
 
-resizeAll();
+// 默认值直接取 HTML 初始控件，地图坐标、运行状态和相机不进入通用配置。
+const settingsDefaults = collectSettings();
+for (const id of settingValueIds) $(id).addEventListener(id === 'planner' || id === 'stageSel' ? 'change' : 'input', scheduleSettingsSave);
+for (const id of settingCheckIds) $(id).addEventListener('change', scheduleSettingsSave);
+for (const id of settingDetailIds) $(id).addEventListener('toggle', scheduleSettingsSave);
+document.querySelectorAll('[data-region],[data-overlay]').forEach(input => input.addEventListener('change', scheduleSettingsSave));
+$('btnDefaults').onclick = () => {
+  if (running || !settingsReady) return;
+  const previous = collectSettings();
+  settingsReady = false;
+  applySettings(settingsDefaults);
+  settingsReady = true;
+  if (mapParameterIds.some(id => previous.values[id] !== settingsDefaults.values[id])) mapParametersChanged();
+  else if (previous.values.veh !== settingsDefaults.values.veh) vehicleParametersChanged();
+  else if (['radius', 'margin', 'planner'].some(id => previous.values[id] !== settingsDefaults.values[id]) ||
+           ['reverse', 'smooth'].some(id => previous.checks[id] !== settingsDefaults.checks[id])) pathPointsChanged();
+  else { drawNav(); requestVtkView(); }
+  return saveSettingsSnapshot(collectSettings());
+};
+const settingsInitialized = initializeSettings();
+if (typeof window.pcdnav.onSettingsFlush === 'function') {
+  window.pcdnav.onSettingsFlush(async () => {
+    await settingsInitialized;
+    if (!settingsReady) return;
+    // 关闭时现场读取，包含仍在焦点中、尚未触发 change 的最后一次输入。
+    return saveSettingsSnapshot(collectSettings(), true);
+  });
+}

@@ -288,6 +288,70 @@ void testHugeYawTerminates() {
   require(plan.success && plan.fallback, "极大有限航向必须在有限时间内返回参考路径");
 }
 
+void testVehicleReferenceDetoursAroundFootprintConflict() {
+  for (const bool low_ceiling : {false, true}) {
+    Costmap cm = makeMap(40, 80, 0.2);
+    Vehicle vehicle;
+    vehicle.length = 0.6;
+    vehicle.width = 0.6;
+    vehicle.safety_margin = 0.1;
+    // 直线中心格空闲，但车侧会碰到邻格缺测或低顶面。必须在搜索时绕行。
+    const int obstacle = cm.index(21, 35);
+    cm.region[obstacle] = low_ceiling ? 3 : 5;
+    if (low_ceiling) cm.ceiling_z[obstacle] = 1.5;
+    const auto regions = cm.region;
+    const auto ceilings = cm.ceiling_z;
+    PlannerOptions options;
+    options.max_expansions = 0;
+    options.smooth = false;
+    const auto plan = pcdnav::planWaypoints(cm, vehicle,
+        {{2.1, 4.1, 0.0, 0.0}, {12.1, 4.1, 0.0, 0.0}}, options);
+    require(plan.success && plan.fallback, "参考搜索必须绕过整车足迹冲突，不能拒绝第一条中心路线后直接失败");
+    require(plan.message.find("不保证") != std::string::npos,
+            "整车安全的栅格参考仍须说明不保证转弯半径");
+    bool detoured = false;
+    for (size_t i = 0; i < plan.path.size(); ++i) {
+      require(pcdnav::isPoseFree(cm, vehicle, plan.path[i]), "绕行参考点的整车足迹必须有效");
+      detoured = detoured || std::abs(plan.path[i].y - 4.1) > 0.2;
+      if (i == 0) continue;
+      const auto& from = plan.path[i - 1];
+      const auto& to = plan.path[i];
+      const double yaw = std::atan2(to.y - from.y, to.x - from.x);
+      const int samples = std::max(1, static_cast<int>(std::ceil(
+          std::hypot(to.x - from.x, to.y - from.y) / 0.01)));
+      for (int sample = 0; sample <= samples; ++sample) {
+        const double t = static_cast<double>(sample) / samples;
+        require(pcdnav::isPoseFree(cm, vehicle,
+            {from.x + t * (to.x - from.x), from.y + t * (to.y - from.y), yaw, 0.0}),
+            "绕行参考段的连续扫掠必须避开缺测和净空不足格");
+      }
+    }
+    require(detoured, "整车路线应离开会擦碰的中心直线");
+    require(cm.region == regions && cm.ceiling_z == ceilings,
+            "绕行不得删除未知格或抬高真实顶面");
+  }
+}
+
+void testBlockedRouteKeepsValidEndpointsAndReason() {
+  Costmap cm = makeMap(40, 80, 0.2);
+  for (int row = 0; row < cm.rows; ++row) cm.lethal[cm.index(row, 35)] = 1;
+  Vehicle vehicle;
+  vehicle.length = 0.6;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.1;
+  PlannerOptions options;
+  options.max_expansions = 1;
+  const auto plan = pcdnav::planWaypoints(cm, vehicle,
+      {{2.1, 4.1, 0.0, 0.0}, {12.1, 4.1, 0.0, 0.0}}, options);
+  require(!plan.success && plan.path.empty() && plan.failed_segment == 0 &&
+              plan.failed_waypoint == -1 && plan.checks.size() == 2 &&
+              plan.checks[0].valid && plan.checks[1].valid,
+          "道路被整面墙隔断时必须失败，并保留两端可放车的准确预检结果");
+  require(plan.message.find("Hybrid") != std::string::npos &&
+              plan.message.find("栅格") != std::string::npos,
+          "路段失败应分别说明曲率搜索和栅格参考搜索原因");
+}
+
 void testAutomaticHeadingPrecheck() {
   Costmap cm = makeMap();
   for (int row = 0; row < cm.rows; ++row) {
@@ -371,6 +435,8 @@ int main() {
     runTest("参考路径回退", testFallbackIsClearlyMarked);
     runTest("参考路径吸附距离", testReferenceFallbackRespectsSnapDistance);
     runTest("极大航向", testHugeYawTerminates);
+    runTest("参考搜索绕开整车足迹与净空冲突", testVehicleReferenceDetoursAroundFootprintConflict);
+    runTest("隔断道路保留端点预检与具体失败原因", testBlockedRouteKeepsValidEndpointsAndReason);
     runTest("自动航向与全部路径点预检", testAutomaticHeadingPrecheck);
     runTest("自动目标保留自由航向", testAutomaticGoalKeepsFreeHeading);
   } catch (const std::exception& error) {

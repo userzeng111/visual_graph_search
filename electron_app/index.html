@@ -22,11 +22,15 @@
     canvas { flex:1; width:100%; height:0; background:#0d1014; display:block; }
     #cvNav { cursor:crosshair; min-height:0; touch-action:none; }
     #cvDbg { flex:1; min-height:0; height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
+    #cvDbg:not([src]) { visibility:hidden; }
     h1 { font-size:15px; margin:0 0 8px; }
     h2 { font-size:13px; margin:0 0 10px; color:#e8eef5; }
     .section { padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid #354052; }
     .hint { font-size:12px; color:#b0bfd0; line-height:1.6; }
     #planHint { margin:6px 0; color:#97caff; }
+    #settingsStatus { margin:5px 0; overflow-wrap:anywhere; }
+    #settingsStatus[data-state="error"] { color:#ff8c91; }
+    #settingsStatus[data-state="warning"] { color:#e8c897; }
     #waypointStatus { white-space:pre-line; max-height:180px; overflow:auto; color:#e8c897; }
     button { width:100%; margin:4px 0; padding:8px; border:0; border-radius:6px; background:#2a3342; color:#e8eef5; cursor:pointer; font-size:13px; }
     button.primary { background:#236eaf; }
@@ -120,13 +124,15 @@
     <label><input id="reverse" type="checkbox" style="width:auto" />允许倒车</label>
     <label><input id="smooth" type="checkbox" style="width:auto" checked />路径平滑</label>
     </div></details>
-    <details><summary>车高检查与自动演示</summary><div class="settings">
+    <details id="inspectSettings"><summary>车高检查与自动演示</summary><div class="settings">
     <label for="inspect">VTK 车高检查位置（可选 x,y）</label><input id="inspect" placeholder="点选地图设置" />
     <button id="btnAuto">自动选点规划演示</button>
     <div class="hint">自动选择局部安全路段，会替换手动起终点。</div>
     <button class="ghost" id="btnVtk">查看内嵌 VTK</button>
     </div></details>
     <button id="btnSave">保存代价地图 PNG</button>
+    <div id="settingsStatus" class="hint" role="status">正在读取配置…</div>
+    <button id="btnDefaults" class="ghost">恢复默认设置</button>
   </aside>
   <main class="main">
     <div class="tabs" aria-label="地图视图">

@@ -3,6 +3,53 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const { readSettings, writeSettings } = require('./settings');
+
+let mainWindow = null;
+let savedSettings = null;
+let settingsFile = null;
+let rendererSettingsLoaded = false;
+let settingsClosePending = false;
+let settingsCloseAllowed = false;
+
+function checkSettingsSender(event) {
+  if (!mainWindow || mainWindow.isDestroyed() || event.sender !== mainWindow.webContents ||
+      event.senderFrame !== mainWindow.webContents.mainFrame) {
+    throw new Error('只允许主窗口读取或保存配置');
+  }
+}
+
+ipcMain.handle('settings-get', (event) => {
+  try {
+    checkSettingsSender(event);
+    settingsFile = path.join(app.getPath('userData'), 'pcd-nav', 'settings.json');
+    const result = readSettings(settingsFile);
+    savedSettings = result.settings;
+    rendererSettingsLoaded = true;
+    return { ok: true, ...result, path: settingsFile };
+  } catch (error) { return { ok: false, message: `读取配置失败：${error.message}` }; }
+});
+
+ipcMain.handle('settings-save', (event, snapshot, closeAfterSave = false) => {
+  try {
+    checkSettingsSender(event);
+    if (!rendererSettingsLoaded || savedSettings === null) throw new Error('配置尚未读取，不能以默认值覆盖原配置');
+    if (typeof closeAfterSave !== 'boolean') throw new Error('关闭标记必须为布尔值');
+    if (closeAfterSave && !settingsClosePending) throw new Error('当前没有待完成的窗口关闭请求');
+    const result = writeSettings(settingsFile, snapshot, savedSettings);
+    savedSettings = result.settings;
+    if (closeAfterSave) {
+      settingsCloseAllowed = true;
+      settingsClosePending = false;
+      // 先回复落盘结果，再继续原有窗口关闭流程。
+      setTimeout(() => { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.close(); }, 0);
+    }
+    return { ok: true, ...result, path: settingsFile };
+  } catch (error) {
+    settingsClosePending = false;
+    return { ok: false, message: `保存配置失败：${error.message}` };
+  }
+});
 
 function cliPath() {
   if (process.env.PCDNAV_CLI) return process.env.PCDNAV_CLI;
@@ -22,6 +69,30 @@ function createWindow() {
       contextIsolation: true,
       nodeIntegration: false,
     },
+  });
+  mainWindow = window;
+  rendererSettingsLoaded = false;
+  settingsCloseAllowed = false;
+  settingsClosePending = false;
+  window.on('close', (event) => {
+    // 页面还未读取配置或已崩溃时直接退出，保留磁盘旧配置。
+    if (settingsCloseAllowed || !rendererSettingsLoaded || window.webContents.isDestroyed()) return;
+    event.preventDefault();
+    if (settingsClosePending) return;
+    settingsClosePending = true;
+    window.webContents.send('settings-flush-request');
+  });
+  window.webContents.on('did-start-loading', () => { rendererSettingsLoaded = false; });
+  window.webContents.on('render-process-gone', () => {
+    const wasClosing = settingsClosePending;
+    rendererSettingsLoaded = false;
+    settingsClosePending = false;
+    if (wasClosing) window.close();
+  });
+  window.on('closed', () => {
+    if (mainWindow === window) mainWindow = null;
+    rendererSettingsLoaded = false;
+    settingsClosePending = false;
   });
   window.loadFile(path.join(__dirname, 'index.html'));
 }
@@ -699,4 +770,5 @@ app.on('window-all-closed', () => {
   closeActiveViewer();
   if (process.platform !== 'darwin') app.quit();
 });
-app.on('before-quit', () => closeActiveViewer());
+// 配置保存失败会取消关闭，不能提前销毁仍在使用的原生地图会话。
+app.on('will-quit', () => closeActiveViewer());

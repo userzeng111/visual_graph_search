@@ -25,7 +25,8 @@ class Element {
     this.polygons = [];
     this.rectangles = [];
     this.paints = [];
-    this.classList = { add() {}, remove() {} };
+    const classes = new Set();
+    this.classList = { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } };
     this.dataset = {};
     this.selectedOptions = [{ text: '原始点云' }];
     this.width = canvas ? 640 : 0;
@@ -46,7 +47,10 @@ class Element {
     };
   }
 
-  addEventListener(name, callback) { this.listeners.set(name, callback); }
+  addEventListener(name, callback) {
+    const previous = this.listeners.get(name);
+    this.listeners.set(name, (...args) => { if (previous) previous(...args); return callback(...args); });
+  }
   getBoundingClientRect() { return this.rect; }
   getContext() { return this.context; }
   removeAttribute(name) { if (name === 'src') this.src = ''; }
@@ -61,8 +65,17 @@ function rendererContext(picked) {
     'btnBuild', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
     'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
+    'settingsStatus', 'btnDefaults', 'mapSettings', 'vehicleSettings', 'inspectSettings', 'tab-nav', 'tab-dbg', 'panel-nav', 'panel-dbg',
   ];
   const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg')]));
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  for (const match of html.matchAll(/<input\b[^>]*\bid="([^"]+)"[^>]*\bvalue="([^"]*)"/g)) {
+    if (elements.has(match[1])) elements.get(match[1]).value = match[2];
+  }
+  for (const panel of ['nav', 'dbg']) elements.get(`tab-${panel}`).dataset.panel = panel;
+  elements.get('tab-nav').classList.add('active');
+  elements.get('panel-nav').classList.add('active');
+  elements.get('planner').value = 'hybrid';
   elements.get('stageSel').value = 'costmap';
   elements.get('smooth').checked = true;
   elements.get('showCompletion').checked = true;
@@ -87,12 +100,19 @@ function rendererContext(picked) {
   const document = {
     getElementById(id) { return elements.get(id); },
     querySelectorAll(selector) {
+      if (selector === '.tab') return [elements.get('tab-nav'), elements.get('tab-dbg')];
+      if (selector === '.panel') return [elements.get('panel-nav'), elements.get('panel-dbg')];
       if (selector === 'button') return [...elements.values()].filter((element) => element.id.startsWith('btn'));
       if (selector === 'button,input,select,textarea') return [...elements.values()];
       if (selector === '[data-region]') return regions;
       if (selector === '[data-overlay]') return overlays;
       if (selector === '[data-region],[data-overlay]') return [...regions, ...overlays];
       return [];
+    },
+    querySelector(selector) {
+      if (selector === '.tab.active') return this.querySelectorAll('.tab').find(el => el.classList.contains('active'));
+      const match = /^\.tab\[data-panel="(nav|dbg)"\]$/.exec(selector);
+      return match ? elements.get(`tab-${match[1]}`) : null;
     },
     createElement(tag) { return new Element(tag, tag === 'canvas'); },
   };
@@ -326,6 +346,7 @@ async function testMainPickHandler() {
     if (name === 'os') return require('os');
     if (name === 'child_process') return require('child_process');
     if (name === 'readline') return { createInterface() { return { on() {} }; } };
+    if (name === './settings') return require('./settings');
     throw new Error(`不允许加载模块：${name}`);
   };
   const context = vm.createContext({ require: requireStub, process, console, __dirname });
@@ -508,6 +529,119 @@ async function testGroundCompletionEvidence() {
   assert(vtk.commands.at(-1).startsWith('view ground_completion '), '补全阶段必须调用内嵌VTK的新证据阶段');
 }
 
+async function testSettingsPersistence() {
+  const { context, elements, flushTimers } = rendererContext({ value: null });
+  const clone = value => JSON.parse(JSON.stringify(value));
+  const saved = [], flushCallbacks = [];
+  let finishRead, failure = false, warning = '';
+  const loaded = {
+    values: { veh: '3,1.4,1.8,0.6', radius: '5', margin: '0', planner: 'grid', res: '0.4', voxel: '0',
+      stageSel: 'ground_completion', start: '不应恢复的坐标' },
+    checks: { reverse: true, smooth: false, showCompletion: false },
+    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { mapSettings: true, vehicleSettings: true, logPanel: false },
+  };
+  context.window.pcdnav.getSettings = () => new Promise(resolve => { finishRead = resolve; });
+  context.window.pcdnav.saveSettings = async (snapshot, closeAfterSave) => {
+    saved.push({ snapshot: clone(snapshot), closeAfterSave });
+    return failure ? { ok: false, message: '配置目录无法写入' }
+      : { ok: true, settings: snapshot, warning, path: '测试配置.json' };
+  };
+  context.window.pcdnav.onSettingsFlush = callback => flushCallbacks.push(callback);
+  loadRenderer(context);
+  assert(elements.get('btnPick').disabled && elements.get('veh').disabled, '读取配置完成前不得开放交互');
+  const closingDuringRead = flushCallbacks[0]();
+  assert.equal(saved.length, 0, '启动期间关闭必须等待读取，不能拿HTML默认值覆盖原配置');
+  finishRead({ ok: true, settings: loaded, path: '测试配置.json' });
+  await closingDuringRead;
+  assert(!elements.get('btnPick').disabled && !elements.get('veh').disabled, '恢复完成后必须开放交互');
+  assert.equal(saved.length, 1, '关闭刷新只需保存一次现场快照');
+  assert.equal(saved[0].closeAfterSave, true, '关闭刷新必须使用保存后关闭语义');
+  assert.equal(elements.get('veh').value, loaded.values.veh, '必须恢复车辆完整参数');
+  assert.equal(elements.get('margin').value, '0', '有效零值不能被默认安全余量覆盖');
+  assert.equal(elements.get('smooth').checked, false, '关闭状态不能被HTML默认勾选覆盖');
+  assert.equal(vm.runInContext('regionMask()', context), 0, '全部图层关闭的零掩码必须恢复');
+  assert(elements.get('tab-dbg').classList.contains('active') && elements.get('vehicleSettings').open,
+    '必须恢复当前页面与参数折叠状态');
+  for (const id of ['pcd', 'roi', 'start', 'goal', 'via', 'inspect']) assert.equal(elements.get(id).value, '', `${id}不属于通用配置`);
+  assert.equal(vm.runInContext('navView', context), null, '恢复配置不得恢复地图或启动原生计算');
+
+  // 即使路径编辑临时屏蔽了覆盖层，也必须保存用户真实的勾选状态。
+  vm.runInContext('routeCurrent = false; vtkVehicleCurrent = false;', context);
+  elements.get('margin').value = '0.3';
+  elements.get('margin').listeners.get('input')();
+  await flushTimers();
+  assert.equal(saved.at(-1).snapshot.overlayMask, 27, '不得保存临时屏蔽路径/车体后的派生掩码');
+  assert(!Object.hasOwn(saved.at(-1).snapshot.values, 'roi') && !Object.hasOwn(saved.at(-1).snapshot.values, 'start'),
+    '快照必须只包含通用配置白名单');
+  elements.get('vtkTop').onclick();
+  elements.get('tab-nav').onclick();
+  elements.get('inspectSettings').open = true;
+  elements.get('inspectSettings').listeners.get('toggle')();
+  await flushTimers();
+  assert.equal(saved.at(-1).snapshot.values.stageSel, 'top', '顶视按钮直接赋值的阶段也须保存');
+  assert.equal(saved.at(-1).snapshot.panel, 'nav', '页面切换必须保存');
+  assert(saved.at(-1).snapshot.details.inspectSettings, '检查折叠面板状态必须保存');
+
+  elements.get('veh').value = '3.4,1.6,1.9,0.7';
+  await flushCallbacks[0]();
+  assert.equal(saved.at(-1).snapshot.values.veh, '3.4,1.6,1.9,0.7', '关闭快照必须包含未失焦且没有change事件的最新输入');
+  const reopened = rendererContext({ value: null });
+  reopened.context.window.pcdnav.getSettings = async () => ({ ok: true, settings: saved.at(-1).snapshot });
+  reopened.context.window.pcdnav.saveSettings = async snapshot => ({ ok: true, settings: snapshot });
+  loadRenderer(reopened.context);
+  await vm.runInContext('settingsInitialized', reopened.context);
+  assert.equal(reopened.elements.get('veh').value, elements.get('veh').value, '新窗口必须恢复前一个窗口实际保存的车辆参数');
+  assert.equal(reopened.elements.get('stageSel').value, 'top', '新窗口必须恢复保存的显示设置');
+
+  failure = true;
+  elements.get('radius').value = '6';
+  elements.get('radius').listeners.get('input')();
+  await flushTimers();
+  assert(elements.get('settingsStatus').textContent.includes('配置保存失败') && elements.get('settingsStatus').dataset.state === 'error',
+    '保存失败必须显示中文错误，不能显示成功');
+  const attempts = saved.length;
+  failure = false;
+  elements.get('radius').listeners.get('input')();
+  await flushTimers();
+  assert.equal(saved.length, attempts + 1, '保存失败后相同配置再次输入必须能够重试');
+  warning = '转弯半径无效，已保留上次有效值';
+  elements.get('radius').value = '-1';
+  elements.get('radius').listeners.get('input')();
+  await flushTimers();
+  assert(elements.get('settingsStatus').textContent.includes(warning) && elements.get('settingsStatus').dataset.state === 'warning',
+    '服务端保留旧有效值的提示必须展示');
+  warning = '';
+
+  const map = { rows: 2, cols: 2, path: [{ x: 0, y: 0 }, { x: 1, y: 1 }], baseRegion: [0, 0, 0, 0],
+    meta: { rows: 2, cols: 2, resolution: .2, origin_x: 0, origin_y: 0, vehicle_height: 1.5, headroom: .5 } };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
+  const mapFields = { pcd: '保留地图.pcd', roi: '0,0,2,2', start: '0,0', goal: '1,1', via: '.5,.5', inspect: '.2,.2', pickMode: 'via' };
+  for (const [id, value] of Object.entries(mapFields)) elements.get(id).value = value;
+  await elements.get('btnDefaults').onclick();
+  for (const [id, value] of Object.entries(mapFields)) assert.equal(elements.get(id).value, value, `恢复默认设置必须保留${id}`);
+  assert.equal(elements.get('veh').value, vm.runInContext('settingsDefaults.values.veh', context), '默认车辆参数必须来自HTML初始值');
+  assert.equal(elements.get('radius').value, vm.runInContext('settingsDefaults.values.radius', context), '默认转弯半径必须来自HTML初始值');
+  assert(vm.runInContext('mapNeedsRebuild', context), '恢复不同的建图参数必须标明原地图需要重建');
+  assert(vm.runInContext('navView !== null && navView.path.length === 0', context), '恢复规划相关默认值须清除旧路径且保留地图');
+}
+
+async function testSettingsReadFailure() {
+  const { context, elements, flushTimers } = rendererContext({ value: null });
+  let saves = 0, flush;
+  context.window.pcdnav.getSettings = async () => { throw new Error('配置文件读取被拒绝'); };
+  context.window.pcdnav.saveSettings = async () => { saves++; return { ok: true }; };
+  context.window.pcdnav.onSettingsFlush = callback => { flush = callback; };
+  loadRenderer(context);
+  await vm.runInContext('settingsInitialized', context);
+  assert(!elements.get('veh').disabled && !elements.get('btnPick').disabled, '读取失败仍应允许使用程序');
+  assert(elements.get('settingsStatus').textContent.includes('配置读取失败'), '读取失败必须明确提示');
+  elements.get('radius').value = '7';
+  elements.get('radius').listeners.get('input')();
+  await flushTimers();
+  await flush();
+  assert.equal(saves, 0, '读取失败时不能用当前默认表单覆盖未读原配置');
+}
+
 (async () => {
   const { context } = rendererContext({ value: null });
   loadRenderer(context);
@@ -526,6 +660,8 @@ async function testGroundCompletionEvidence() {
   await testManualMapPicking();
   await testWaypointPrecheck();
   await testGroundCompletionEvidence();
+  await testSettingsPersistence();
+  await testSettingsReadFailure();
   await testMainPickHandler();
   console.log('地图切换状态回归通过');
 })().catch((error) => {

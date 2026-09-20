@@ -1,6 +1,9 @@
 const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pcdnav', {
+  getSettings: () => ipcRenderer.invoke('settings-get'),
+  saveSettings: (snapshot, closeAfterSave = false) => ipcRenderer.invoke('settings-save', snapshot, closeAfterSave),
+  onSettingsFlush: (callback) => ipcRenderer.on('settings-flush-request', () => callback()),
   pickPcd: () => ipcRenderer.invoke('pick-pcd'),
   runPipeline: (options) => ipcRenderer.invoke('run-pipeline', options),
   checkWaypoints: (options) => ipcRenderer.invoke('check-waypoints', options),

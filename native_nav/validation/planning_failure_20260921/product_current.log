@@ -1,0 +1,3 @@
+产品默认 success=1 fallback=0 points=27 Hybrid A* 曲率路径规划成功
+逐1cm验证 safe=1 samples=1156 length=11.183185307179571 max_curvature=0.25000000000000744
+强制参考 success=1 fallback=1 points=17 已返回经过车辆足迹碰撞检查的栅格参考路径；该路径不保证满足最小转弯半径

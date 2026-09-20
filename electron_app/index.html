@@ -17,17 +17,22 @@
     .toolbar { padding:6px 12px; background:#141920; font-size:12px; color:#9ab; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
     canvas { flex:1; width:100%; height:100%; background:#0d1014; display:block; }
     #cvNav { cursor:crosshair; }
+    #cvDbg { flex:1; min-height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
     h1 { font-size:15px; margin:0 0 8px; }
     button { width:100%; margin:4px 0; padding:8px; border:0; border-radius:6px; background:#2a3342; color:#e8eef5; cursor:pointer; font-size:13px; }
     button.primary { background:#2f7fbf; }
     button.ghost { background:transparent; border:1px solid #3a4558; }
-    input, select { width:100%; padding:6px; margin:2px 0 6px; border-radius:4px; border:1px solid #3a4558; background:#0f1319; color:#e8eef5; }
+    input, select, textarea { width:100%; box-sizing:border-box; padding:6px; margin:2px 0 6px; border-radius:4px; border:1px solid #3a4558; background:#0f1319; color:#e8eef5; }
     label { font-size:12px; color:#9ab; }
     #log { height:120px; overflow:auto; font-family:Consolas,monospace; font-size:11px; white-space:pre-wrap; background:#0d1014; padding:6px; margin-top:6px; border-radius:4px; }
     .legend { display:flex; flex-wrap:wrap; gap:6px; font-size:11px; margin-top:6px; }
     .sw { display:inline-block; width:11px; height:11px; border-radius:2px; margin-right:3px; }
     .row { display:flex; gap:6px; }
     .row > div { flex:1; }
+    .toolbar button { width:auto; margin:0; padding:5px 8px; }
+    .vtk-layers { padding:6px 12px; background:#161b24; border-bottom:1px solid #2a3342; display:flex; flex-wrap:wrap; gap:6px 10px; }
+    .vtk-layers label { display:flex; gap:4px; align-items:center; white-space:nowrap; }
+    .vtk-layers input { width:auto; margin:0; }
   </style>
 </head>
 <body>
@@ -36,27 +41,63 @@
     <h1>PCD 车辆导航</h1>
     <label>点云地图</label>
     <input id="pcd" readonly placeholder="选择 .pcd" />
+    <div id="mapName" style="font-size:13px;overflow-wrap:anywhere;margin-bottom:6px">尚未选择地图</div>
     <button id="btnPick">选择 PCD</button>
+    <label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" />
     <div class="row">
       <div><label>分辨率</label><input id="res" value="0.2" /></div>
-      <div><label>体素</label><input id="voxel" value="0.15" /></div>
+      <div><label for="voxel">降采样体素（0为关闭）</label><input id="voxel" value="0" /></div>
     </div>
     <label>车辆 长,宽,高,头碰</label>
     <input id="veh" value="2,1,1.5,0.5" />
     <div class="row">
+      <div><label for="groundVoxel">地面块尺寸（米）</label><input id="groundVoxel" value="6" /></div>
+      <div><label for="groundInlier">拟合容差（米）</label><input id="groundInlier" value="0.12" /></div>
+    </div>
+    <label for="groundClassify">地面点分类容差（米）</label><input id="groundClassify" value="0.06" />
+    <div class="row">
+      <div><label for="noiseRadius">去噪邻域半径（米）</label><input id="noiseRadius" value="0.35" /></div>
+      <div><label for="noiseNeighbors">最少邻居数</label><input id="noiseNeighbors" value="3" /></div>
+    </div>
+    <div style="font-size:12px;color:#9ab;margin-bottom:6px">默认关闭降采样、膨胀和地形超限判定。同一位置可保留低障、致命及高空层；浅灰实体已计入占据，高度待定不等于无地图；高空实体不自动判为致命。障碍高度参考在 3m 内选择最近连续道路地面，不扩展可行地面。</div>
+    <div class="row">
+      <div><label for="supportRadius">地面支持半径（米）</label><input id="supportRadius" value="0.35" /></div>
+      <div><label for="maxStep">地面块一致性阈值（米）</label><input id="maxStep" value="0.2" /></div>
+    </div>
+    <label for="obstacleGroundRadius">障碍地面参考半径（米）</label><input id="obstacleGroundRadius" value="3" />
+    <div class="row">
+      <div><label for="radius">最小转弯半径（米）</label><input id="radius" value="4" /></div>
+      <div><label for="margin">安全余量（米）</label><input id="margin" value="0.2" /></div>
+    </div>
+    <label for="planner">离线规划器</label>
+    <select id="planner"><option value="hybrid">车辆 Hybrid A*</option><option value="grid">栅格 A* 参考路径</option></select>
+    <label><input id="reverse" type="checkbox" style="width:auto" />允许倒车</label>
+    <label><input id="smooth" type="checkbox" style="width:auto" checked />路径平滑</label>
+    <div class="row">
       <div><label>起点</label><input id="start" placeholder="x,y 或点图" /></div>
       <div><label>终点</label><input id="goal" placeholder="x,y 或点图" /></div>
     </div>
-    <button class="primary" id="btnRun">运行全流程</button>
+    <label for="pickMode">地图点选用途</label>
+    <select id="pickMode"><option value="start">起点</option><option value="goal">终点</option><option value="via">追加中间点</option><option value="inspect">VTK 车高检查位置</option></select>
+    <label for="via">中间点（每行 x,y，按顺序经过）</label>
+    <textarea id="via" rows="2" style="width:100%;box-sizing:border-box" aria-label="中间点"></textarea>
+    <div class="row"><button id="btnViaUndo">删除末点</button><button id="btnViaClear">清空中间点</button></div>
+    <label for="inspect">VTK 车高检查位置（可选 x,y）</label><input id="inspect" placeholder="点选地图设置" />
+    <button class="primary" id="btnBuild">生成代价地图</button>
+    <button id="btnRun">运行全流程 / 规划路径</button>
     <button id="btnAuto">自动起终点规划</button>
-    <button class="ghost" id="btnVtk">另开 VTK 弹窗调试</button>
+    <button class="ghost" id="btnVtk">查看内嵌 VTK</button>
+    <button id="btnSave">保存代价地图 PNG</button>
     <div class="legend">
-      <span><i class="sw" style="background:#d2dae4"></i>空闲</span>
-      <span><i class="sw" style="background:#ffc15e"></i>低障</span>
-      <span><i class="sw" style="background:#1e222a"></i>致命</span>
-      <span><i class="sw" style="background:#aa8cc8"></i>高空</span>
-      <span><i class="sw" style="background:#5a6478"></i>膨胀</span>
+      <span><i class="sw" style="background:#46be73"></i>空闲</span>
+      <span><i class="sw" style="background:#f5a336"></i>低障</span>
+      <span><i class="sw" style="background:#ee4e46"></i>致命</span>
+      <span><i class="sw" style="background:#b466eb"></i>高空</span>
+      <span><i class="sw" style="background:#ebcf48"></i>膨胀</span>
       <span><i class="sw" style="background:#ff6b3d"></i>路径</span>
+      <span><i class="sw" style="background:#3e4652"></i>未确定空间</span>
+      <span><i class="sw" style="background:#bcc6d4"></i>已占据·高度待定</span>
+      <span><i class="sw" style="background:#d24bbe"></i>地形超限</span>
     </div>
     <div id="log">就绪</div>
   </div>
@@ -75,13 +116,38 @@
         <select id="stageSel">
           <option value="raw">1 原始点云</option>
           <option value="voxel">2 体素降采样</option>
-          <option value="ground">3 体素地面候选</option>
-          <option value="zeroed">4 地面归零后</option>
-          <option value="band">5 车高带过滤</option>
+          <option value="filtered">2a 去噪对照（红色为剔除点）</option>
+          <option value="rejected">2b 被剔除的孤立点</option>
+          <option value="patches">3 局部候选与平面块</option>
+          <option value="segmentation">4 地面与非地面分离</option>
+          <option value="relative">5 非地面相对高度</option>
+          <option value="ground">地面点</option>
+          <option value="obstacles">非地面点</option>
+          <option value="costmap" selected>6 三维代价地图</option>
+          <option value="top">7 代价地图顶视</option>
         </select>
+        <button id="vtkTop">顶视</button>
+        <button id="vtkReset">重置视角</button>
         <span id="stageInfo">未加载</span>
       </div>
-      <canvas id="cvDbg"></canvas>
+      <div class="vtk-layers" aria-label="VTK 图层">
+        <label><input type="checkbox" data-region="0" checked />空闲</label>
+        <label><input type="checkbox" data-region="1" checked />致命</label>
+        <label><input type="checkbox" data-region="2" checked />低障</label>
+        <label><input type="checkbox" data-region="3" checked />高空</label>
+        <label><input type="checkbox" data-region="4" checked />膨胀</label>
+        <label><input type="checkbox" data-region="5" checked />未确定空间</label>
+        <label><input type="checkbox" data-region="6" checked />地形超限</label>
+        <label><input type="checkbox" data-region="7" checked />已占据·高度待定</label>
+        <label><input type="checkbox" data-overlay="1" checked />地面</label>
+        <label><input type="checkbox" data-overlay="2" checked />非地面</label>
+        <label><input type="checkbox" data-overlay="4" />平面块</label>
+        <label><input type="checkbox" data-overlay="8" checked />路径</label>
+        <label><input type="checkbox" data-overlay="16" checked />车体</label>
+        <label><input type="checkbox" data-overlay="32" />原始点云</label>
+      </div>
+      <div class="toolbar">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维实体保留真实高度；顶视关闭致命层可查看同格高空层。显隐不改变计算结果。</div>
+      <img id="cvDbg" alt="内嵌 VTK 视图" draggable="false" />
     </div>
   </div>
 </div>

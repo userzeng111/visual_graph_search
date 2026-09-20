@@ -1,0 +1,829 @@
+#include "pcdnav/core.hpp"
+
+#include <chrono>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <queue>
+#include <sstream>
+#include <tuple>
+#include <unordered_map>
+
+namespace pcdnav {
+namespace {
+
+constexpr double kPi = 3.14159265358979323846;
+
+double normalizeYaw(double yaw) {
+  if (!std::isfinite(yaw)) return missingHeight;
+  const double wrapped = std::remainder(yaw, 2.0 * kPi);
+  return wrapped <= -kPi ? kPi : wrapped;
+}
+
+double yawDifference(double to, double from) {
+  return normalizeYaw(to - from);
+}
+
+bool hasMapStorage(const Costmap& cm) {
+  const size_t count = static_cast<size_t>(std::max(0, cm.rows)) *
+                       static_cast<size_t>(std::max(0, cm.cols));
+  return cm.rows > 0 && cm.cols > 0 && std::isfinite(cm.origin_x) &&
+         std::isfinite(cm.origin_y) && std::isfinite(cm.resolution) &&
+         cm.resolution > 0.0 &&
+         cm.region.size() == count && cm.lethal.size() == count &&
+         cm.inflated.size() == count && cm.ground_z.size() == count &&
+         cm.ceiling_z.size() == count;
+}
+
+bool worldToCellSafe(const Costmap& cm, double x, double y, int& row, int& col) {
+  if (!hasMapStorage(cm) || !std::isfinite(x) || !std::isfinite(y)) return false;
+  const long double grid_col =
+      (static_cast<long double>(x) - static_cast<long double>(cm.origin_x)) /
+      static_cast<long double>(cm.resolution);
+  const long double grid_row =
+      (static_cast<long double>(y) - static_cast<long double>(cm.origin_y)) /
+      static_cast<long double>(cm.resolution);
+  const long double min_int = static_cast<long double>(std::numeric_limits<int>::min());
+  const long double max_int = static_cast<long double>(std::numeric_limits<int>::max());
+  if (!std::isfinite(grid_col) || !std::isfinite(grid_row) ||
+      grid_col < min_int || grid_col > max_int || grid_row < min_int ||
+      grid_row > max_int) {
+    return false;
+  }
+  col = static_cast<int>(std::floor(grid_col));
+  row = static_cast<int>(std::floor(grid_row));
+  return true;
+}
+
+bool groundAtSafe(const Costmap& cm, double x, double y, double& ground) {
+  int row = 0;
+  int col = 0;
+  if (!worldToCellSafe(cm, x, y, row, col) || !cm.inBounds(row, col)) return false;
+  ground = cm.ground_z[cm.index(row, col)];
+  return std::isfinite(ground);
+}
+
+bool rawCellFree(const Costmap& cm, int row, int col, double vehicle_top) {
+  if (!hasMapStorage(cm) || !cm.inBounds(row, col)) return false;
+  const int index = cm.index(row, col);
+  const uint8_t region = cm.region[index];
+  // 未知、致命、低障和不可通行地形均不可作为车辆足迹的一部分。
+  if (region == 1 || region == 2 || region == 5 || region == 6 ||
+      cm.lethal[index] != 0 || !std::isfinite(cm.ground_z[index])) {
+    return false;
+  }
+  const double ceiling = cm.ceiling_z[index];
+  // NaN 是未知，正无穷是已确认的开阔净空；有限值是最低顶面。
+  if (std::isnan(ceiling) ||
+      (std::isfinite(ceiling) && ceiling < vehicle_top - 1e-9)) {
+    return false;
+  }
+  return true;
+}
+
+bool gridCellFree(const Costmap& cm, int row, int col) {
+  if (!hasMapStorage(cm) || !cm.inBounds(row, col)) return false;
+  const int index = cm.index(row, col);
+  const uint8_t region = cm.region[index];
+  return region != 1 && region != 2 && region != 5 && region != 6 &&
+         cm.lethal[index] == 0 && cm.inflated[index] == 0 &&
+         std::isfinite(cm.ground_z[index]);
+}
+
+PathPoint poseWithGround(const Costmap& cm, PathPoint pose) {
+  if (!groundAtSafe(cm, pose.x, pose.y, pose.z)) pose.z = missingHeight;
+  return pose;
+}
+
+struct PoseKey {
+  int row = 0;
+  int col = 0;
+  int heading = 0;
+
+  bool operator==(const PoseKey& other) const {
+    return row == other.row && col == other.col && heading == other.heading;
+  }
+};
+
+struct PoseKeyHash {
+  size_t operator()(const PoseKey& key) const {
+    const size_t a = std::hash<int>{}(key.row);
+    const size_t b = std::hash<int>{}(key.col);
+    const size_t c = std::hash<int>{}(key.heading);
+    return a ^ (b << 1) ^ (c << 7);
+  }
+};
+
+PoseKey makePoseKey(const Costmap& cm, const PathPoint& pose, int heading_bins) {
+  int row = 0;
+  int col = 0;
+  if (!worldToCellSafe(cm, pose.x, pose.y, row, col)) {
+    return {std::numeric_limits<int>::min(), std::numeric_limits<int>::min(), 0};
+  }
+  const int bins = std::max(1, heading_bins);
+  const double wrapped = normalizeYaw(pose.yaw) + kPi;
+  int heading = static_cast<int>(std::floor(wrapped / (2.0 * kPi) * bins));
+  heading = std::max(0, std::min(bins - 1, heading));
+  return {row, col, heading};
+}
+
+PathPoint advanceCurve(const PathPoint& pose, double signed_length,
+                       double curvature) {
+  PathPoint next = pose;
+  if (std::abs(curvature) < 1e-10) {
+    next.x += signed_length * std::cos(pose.yaw);
+    next.y += signed_length * std::sin(pose.yaw);
+    return next;
+  }
+  const double delta = signed_length * curvature;
+  next.yaw = normalizeYaw(pose.yaw + delta);
+  next.x += (std::sin(next.yaw) - std::sin(pose.yaw)) / curvature;
+  next.y -= (std::cos(next.yaw) - std::cos(pose.yaw)) / curvature;
+  return next;
+}
+
+bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
+                    const PathPoint& pose, double signed_length,
+                    double curvature) {
+  const double spacing = std::max(0.05, cm.resolution * 0.5);
+  const int samples = std::max(1, static_cast<int>(std::ceil(
+      std::abs(signed_length) / spacing)));
+  for (int i = 1; i <= samples; ++i) {
+    PathPoint sample = advanceCurve(
+        pose, signed_length * static_cast<double>(i) / samples, curvature);
+    sample = poseWithGround(cm, sample);
+    if (!std::isfinite(sample.z) || !isPoseFree(cm, vehicle, sample)) return false;
+  }
+  return true;
+}
+
+bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
+                   const PathPoint& from, const PathPoint& to) {
+  const double dx = to.x - from.x;
+  const double dy = to.y - from.y;
+  const double distance = std::hypot(dx, dy);
+  if (distance < 1e-9) return isPoseFree(cm, vehicle, poseWithGround(cm, from));
+  const double yaw = std::atan2(dy, dx);
+  const int samples = std::max(
+      1, static_cast<int>(std::ceil(distance / std::max(0.05, cm.resolution * 0.5))));
+  for (int i = 0; i <= samples; ++i) {
+    const double t = static_cast<double>(i) / samples;
+    PathPoint sample{from.x + dx * t, from.y + dy * t, yaw, 0.0};
+    sample = poseWithGround(cm, sample);
+    if (!std::isfinite(sample.z) || !isPoseFree(cm, vehicle, sample)) return false;
+  }
+  return true;
+}
+
+bool makeConstantCurve(const PathPoint& from, const PathPoint& to,
+                       const Vehicle& vehicle, double& signed_length,
+                       double& curvature) {
+  const double dx = to.x - from.x;
+  const double dy = to.y - from.y;
+  const double chord = std::hypot(dx, dy);
+  if (chord < 1e-8) return false;
+
+  const double delta = yawDifference(to.yaw, from.yaw);
+  if (std::abs(delta) < 1e-5) {
+    const double dot = dx * std::cos(from.yaw) + dy * std::sin(from.yaw);
+    signed_length = dot >= 0.0 ? chord : -chord;
+    curvature = 0.0;
+    return std::abs(yawDifference(to.yaw, from.yaw)) < 1e-4;
+  }
+
+  const double sin_half = std::sin(delta * 0.5);
+  if (std::abs(sin_half) < 1e-8) return false;
+  const double arc_length = chord * std::abs(delta) / (2.0 * std::abs(sin_half));
+  const double middle_heading = from.yaw + delta * 0.5;
+  const double direction_dot = dx * std::cos(middle_heading) +
+                               dy * std::sin(middle_heading);
+  signed_length = direction_dot >= 0.0 ? arc_length : -arc_length;
+  curvature = delta / signed_length;
+  if (std::abs(curvature) > 1.0 / std::max(vehicle.min_turn_radius, 1e-6) +
+                               1e-6) {
+    return false;
+  }
+
+  const PathPoint predicted = advanceCurve(from, signed_length, curvature);
+  return std::hypot(predicted.x - to.x, predicted.y - to.y) < 1e-4 &&
+         std::abs(yawDifference(predicted.yaw, to.yaw)) < 1e-4;
+}
+
+std::vector<PathPoint> smoothCurvaturePath(const Costmap& cm,
+                                            const Vehicle& vehicle,
+                                            const std::vector<PathPoint>& path) {
+  if (path.size() < 3) return path;
+  std::vector<PathPoint> out;
+  out.reserve(path.size());
+  out.push_back(path.front());
+  size_t index = 0;
+  while (index + 1 < path.size()) {
+    size_t selected = index + 1;
+    const size_t last = std::min(path.size() - 1, index + 8);
+    for (size_t candidate = last; candidate > index + 1; --candidate) {
+      double signed_length = 0.0;
+      double curvature = 0.0;
+      if (makeConstantCurve(out.back(), path[candidate], vehicle, signed_length,
+                            curvature) &&
+          sweepCurveFree(cm, vehicle, out.back(), signed_length, curvature)) {
+        selected = candidate;
+        break;
+      }
+    }
+    out.push_back(path[selected]);
+    index = selected;
+  }
+  for (auto& pose : out) pose = poseWithGround(cm, pose);
+  return out;
+}
+
+struct HybridNode {
+  PathPoint pose;
+  double g = 0.0;
+  int parent = -1;
+};
+
+struct HeapNode {
+  double f = 0.0;
+  double g = 0.0;
+  int node = -1;
+
+  bool operator>(const HeapNode& other) const { return f > other.f; }
+};
+
+std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
+                                  PathPoint start, const PathPoint& goal,
+                                  const PlannerOptions& options,
+                                  bool require_goal_yaw) {
+  start = poseWithGround(cm, start);
+  if (!std::isfinite(start.z) || !isPoseFree(cm, vehicle, start)) return {};
+  const int heading_bins = std::max(1, options.heading_bins);
+  const double heading_tolerance = 2.0 * kPi / heading_bins;
+  const auto reachedGoal = [&](const PathPoint& pose) {
+    return std::hypot(goal.x - pose.x, goal.y - pose.y) <= options.goal_tolerance &&
+           (!require_goal_yaw ||
+            std::abs(yawDifference(pose.yaw, goal.yaw)) <= heading_tolerance);
+  };
+  if (reachedGoal(start)) {
+    return {start};
+  }
+
+  const double step = std::max(options.step_size, std::max(0.05, cm.resolution * 0.5));
+  const double radius = std::max(vehicle.min_turn_radius, 1e-6);
+  const auto started = std::chrono::steady_clock::now();
+
+  std::vector<HybridNode> nodes;
+  nodes.push_back({start, 0.0, -1});
+  std::unordered_map<PoseKey, double, PoseKeyHash> best_g;
+  best_g[makePoseKey(cm, start, heading_bins)] = 0.0;
+  std::priority_queue<HeapNode, std::vector<HeapNode>, std::greater<HeapNode>> open;
+  open.push({std::hypot(goal.x - start.x, goal.y - start.y), 0.0, 0});
+
+  int expansions = 0;
+  const std::array<int, 3> steers = {-1, 0, 1};
+  while (!open.empty() && expansions < std::max(0, options.max_expansions)) {
+    if (options.time_limit_s > 0.0 &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
+                .count() > options.time_limit_s) {
+      break;
+    }
+
+    const HeapNode queued = open.top();
+    open.pop();
+    // 后续会向 nodes 追加元素，必须复制当前节点以避免扩容后引用失效。
+    const HybridNode current = nodes[queued.node];
+    const PoseKey current_key = makePoseKey(cm, current.pose, heading_bins);
+    const auto best = best_g.find(current_key);
+    if (best == best_g.end() || queued.g > best->second + 1e-9) continue;
+
+    if (reachedGoal(current.pose)) {
+      std::vector<PathPoint> path;
+      for (int index = queued.node; index >= 0; index = nodes[index].parent) {
+        path.push_back(poseWithGround(cm, nodes[index].pose));
+      }
+      std::reverse(path.begin(), path.end());
+      return path;
+    }
+
+    ++expansions;
+    for (const double direction : {1.0, -1.0}) {
+      if (direction < 0.0 && !options.allow_reverse) continue;
+      for (const int steer : steers) {
+        const double curvature = static_cast<double>(steer) / radius;
+        const double signed_length = direction * step;
+        PathPoint next = advanceCurve(current.pose, signed_length, curvature);
+        next = poseWithGround(cm, next);
+        if (!std::isfinite(next.z) ||
+            !sweepCurveFree(cm, vehicle, current.pose, signed_length, curvature)) {
+          continue;
+        }
+
+        const double turn_penalty = steer == 0 ? 0.0 : 0.03 * step;
+        const double reverse_penalty = direction < 0.0 ? 0.5 * step : 0.0;
+        const double next_g = current.g + step + turn_penalty + reverse_penalty;
+        const PoseKey next_key = makePoseKey(cm, next, heading_bins);
+        const auto old = best_g.find(next_key);
+        if (old != best_g.end() && next_g >= old->second - 1e-9) continue;
+        best_g[next_key] = next_g;
+        nodes.push_back({next, next_g, queued.node});
+        const double heuristic = std::hypot(goal.x - next.x, goal.y - next.y);
+        open.push({next_g + heuristic, next_g,
+                   static_cast<int>(nodes.size() - 1)});
+      }
+    }
+  }
+  return {};
+}
+
+bool findNearestGridCell(const Costmap& cm, double x, double y, double max_distance,
+                         int& out_row, int& out_col) {
+  int row = 0;
+  int col = 0;
+  if (!worldToCellSafe(cm, x, y, row, col) || !std::isfinite(max_distance) ||
+      max_distance < 0.0) {
+    return false;
+  }
+  const int max_radius = std::max(
+      0, static_cast<int>(std::ceil(max_distance / std::max(cm.resolution, 1e-6))));
+  double best_distance = std::numeric_limits<double>::infinity();
+  bool found = false;
+  for (int radius = 0; radius <= max_radius; ++radius) {
+    for (int dr = -radius; dr <= radius; ++dr) {
+      for (int dc = -radius; dc <= radius; ++dc) {
+        if (std::max(std::abs(dr), std::abs(dc)) != radius) continue;
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (!gridCellFree(cm, rr, cc)) continue;
+        double wx = 0.0;
+        double wy = 0.0;
+        cm.cellToWorld(rr, cc, wx, wy);
+        const double distance = std::hypot(wx - x, wy - y);
+        if (distance <= max_distance + 1e-9 && distance < best_distance) {
+          best_distance = distance;
+          out_row = rr;
+          out_col = cc;
+          found = true;
+        }
+      }
+    }
+    if (found) return true;
+  }
+  return false;
+}
+
+bool snapPose(const Costmap& cm, const Vehicle& vehicle, const PathPoint& requested,
+              double max_distance, PathPoint& snapped) {
+  if (!std::isfinite(requested.x) || !std::isfinite(requested.y) ||
+      !std::isfinite(requested.yaw) || max_distance < 0.0) {
+    return false;
+  }
+  PathPoint direct = poseWithGround(cm, requested);
+  if (std::isfinite(direct.z) && isPoseFree(cm, vehicle, direct)) {
+    snapped = direct;
+    return true;
+  }
+
+  int row = 0;
+  int col = 0;
+  if (!worldToCellSafe(cm, requested.x, requested.y, row, col)) return false;
+  const int max_radius = static_cast<int>(std::ceil(
+      max_distance / std::max(cm.resolution, 1e-6)));
+  bool found = false;
+  double best_distance = std::numeric_limits<double>::infinity();
+  for (int radius = 0; radius <= max_radius; ++radius) {
+    for (int dr = -radius; dr <= radius; ++dr) {
+      for (int dc = -radius; dc <= radius; ++dc) {
+        if (std::max(std::abs(dr), std::abs(dc)) != radius) continue;
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (!cm.inBounds(rr, cc)) continue;
+        double x = 0.0;
+        double y = 0.0;
+        cm.cellToWorld(rr, cc, x, y);
+        const double distance = std::hypot(x - requested.x, y - requested.y);
+        if (distance > max_distance + 1e-9 || distance >= best_distance) continue;
+        PathPoint candidate{x, y, requested.yaw, 0.0};
+        candidate = poseWithGround(cm, candidate);
+        if (!std::isfinite(candidate.z) || !isPoseFree(cm, vehicle, candidate)) {
+          continue;
+        }
+        snapped = candidate;
+        best_distance = distance;
+        found = true;
+      }
+    }
+    if (found) return true;
+  }
+  return false;
+}
+
+bool referencePathSafe(const Costmap& cm, const Vehicle& vehicle,
+                       const std::vector<PathPoint>& path) {
+  if (path.empty()) return false;
+  for (const auto& pose : path) {
+    const PathPoint projected = poseWithGround(cm, pose);
+    if (!std::isfinite(projected.z) || !isPoseFree(cm, vehicle, projected)) {
+      return false;
+    }
+  }
+  for (size_t i = 1; i < path.size(); ++i) {
+    if (!sweepLineFree(cm, vehicle, path[i - 1], path[i])) return false;
+  }
+  return true;
+}
+
+}  // namespace
+
+bool isPoseFree(const Costmap& cm, const Vehicle& vehicle, const PathPoint& pose) {
+  if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+      !std::isfinite(pose.yaw) || !std::isfinite(vehicle.length) ||
+      !std::isfinite(vehicle.width) || !std::isfinite(vehicle.height) ||
+      !std::isfinite(vehicle.headroom) || !std::isfinite(vehicle.safety_margin) ||
+      vehicle.length <= 0.0 || vehicle.width <= 0.0 || vehicle.height <= 0.0 ||
+      vehicle.headroom < 0.0 || vehicle.safety_margin < 0.0) {
+    return false;
+  }
+
+  // 安全余度通过足迹扩张一次实现，故这里特意不读取 inflated，避免二次膨胀。
+  const double half_length = vehicle.length * 0.5 + vehicle.safety_margin;
+  const double half_width = vehicle.width * 0.5 + vehicle.safety_margin;
+  const double cosine = std::cos(pose.yaw);
+  const double sine = std::sin(pose.yaw);
+  const double extent_x = std::abs(cosine) * half_length + std::abs(sine) * half_width;
+  const double extent_y = std::abs(sine) * half_length + std::abs(cosine) * half_width;
+  if (!std::isfinite(half_length) || !std::isfinite(half_width) ||
+      !std::isfinite(cosine) || !std::isfinite(sine) || !std::isfinite(extent_x) ||
+      !std::isfinite(extent_y)) {
+    return false;
+  }
+  int center_row = 0;
+  int center_col = 0;
+  if (!worldToCellSafe(cm, pose.x, pose.y, center_row, center_col) ||
+      !cm.inBounds(center_row, center_col)) {
+    return false;
+  }
+  const double center_ground = cm.ground_z[cm.index(center_row, center_col)];
+  if (!std::isfinite(center_ground)) return false;
+  // 车辆姿态以中心地面为参考，整块足迹均以同一车顶高度检查净空。
+  const double vehicle_top = center_ground + vehicle.lethalHeight();
+  if (!std::isfinite(vehicle_top)) return false;
+
+  // 先扫描旋转矩形包围盒，再用分离轴定理只保留真实相交格，避免稀疏采样漏过角落。
+  int first_row = 0;
+  int first_col = 0;
+  int last_row = 0;
+  int last_col = 0;
+  const double min_x = std::nextafter(pose.x - extent_x,
+                                      -std::numeric_limits<double>::infinity());
+  const double min_y = std::nextafter(pose.y - extent_y,
+                                      -std::numeric_limits<double>::infinity());
+  const double max_x = std::nextafter(pose.x + extent_x,
+                                      std::numeric_limits<double>::infinity());
+  const double max_y = std::nextafter(pose.y + extent_y,
+                                      std::numeric_limits<double>::infinity());
+  if (!worldToCellSafe(cm, min_x, min_y, first_row, first_col) ||
+      !worldToCellSafe(cm, max_x, max_y, last_row, last_col) ||
+      first_row < 0 || first_col < 0 || last_row >= cm.rows || last_col >= cm.cols) {
+    return false;
+  }
+
+  const double cell_half = cm.resolution * 0.5;
+  const double cell_on_obb_axis = cell_half * (std::abs(cosine) + std::abs(sine));
+  for (int row = first_row; row <= last_row; ++row) {
+    for (int col = first_col; col <= last_col; ++col) {
+      double cell_x = 0.0;
+      double cell_y = 0.0;
+      cm.cellToWorld(row, col, cell_x, cell_y);
+      const double dx = cell_x - pose.x;
+      const double dy = cell_y - pose.y;
+      const bool overlaps =
+          std::abs(dx) <= extent_x + cell_half &&
+          std::abs(dy) <= extent_y + cell_half &&
+          std::abs(dx * cosine + dy * sine) <= half_length + cell_on_obb_axis &&
+          std::abs(-dx * sine + dy * cosine) <= half_width + cell_on_obb_axis;
+      if (overlaps && !rawCellFree(cm, row, col, vehicle_top)) return false;
+    }
+  }
+  return true;
+}
+
+static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx,
+                                                    double sy, double gx, double gy,
+                                                    double max_snap_distance) {
+  if (!hasMapStorage(cm) || !std::isfinite(sx) || !std::isfinite(sy) ||
+      !std::isfinite(gx) || !std::isfinite(gy) ||
+      !std::isfinite(max_snap_distance) || max_snap_distance < 0.0) {
+    return {};
+  }
+
+  int start_row = 0;
+  int start_col = 0;
+  int goal_row = 0;
+  int goal_col = 0;
+  if (!findNearestGridCell(cm, sx, sy, max_snap_distance, start_row, start_col) ||
+      !findNearestGridCell(cm, gx, gy, max_snap_distance, goal_row, goal_col)) {
+    return {};
+  }
+
+  const int count = cm.rows * cm.cols;
+  const float infinity = std::numeric_limits<float>::infinity();
+  std::vector<float> g_cost(count, infinity);
+  std::vector<int> parent(count, -1);
+  std::vector<uint8_t> closed(count, 0);
+  using QueueNode = std::tuple<float, float, int, int>;
+  std::priority_queue<QueueNode, std::vector<QueueNode>, std::greater<QueueNode>> open;
+  const auto index = [&cm](int row, int col) { return cm.index(row, col); };
+  const auto heuristic = [goal_row, goal_col](int row, int col) {
+    return static_cast<float>(std::hypot(row - goal_row, col - goal_col));
+  };
+
+  const int start_index = index(start_row, start_col);
+  g_cost[start_index] = 0.0F;
+  open.emplace(heuristic(start_row, start_col), 0.0F, start_row, start_col);
+  const std::array<int, 8> dr = {-1, -1, -1, 0, 0, 1, 1, 1};
+  const std::array<int, 8> dc = {-1, 0, 1, -1, 1, -1, 0, 1};
+
+  while (!open.empty()) {
+    const auto [f_score, current_g, row, col] = open.top();
+    (void)f_score;
+    open.pop();
+    const int current_index = index(row, col);
+    if (closed[current_index] != 0 || current_g > g_cost[current_index] + 1e-6F) {
+      continue;
+    }
+    closed[current_index] = 1;
+    if (row == goal_row && col == goal_col) {
+      std::vector<std::pair<int, int>> cells;
+      for (int cursor = current_index; cursor >= 0; cursor = parent[cursor]) {
+        cells.emplace_back(cursor / cm.cols, cursor % cm.cols);
+      }
+      std::reverse(cells.begin(), cells.end());
+      std::vector<PathPoint> path;
+      path.reserve(cells.size());
+      for (size_t i = 0; i < cells.size(); ++i) {
+        double x = 0.0;
+        double y = 0.0;
+        cm.cellToWorld(cells[i].first, cells[i].second, x, y);
+        double yaw = 0.0;
+        if (i + 1 < cells.size()) {
+          double nx = 0.0;
+          double ny = 0.0;
+          cm.cellToWorld(cells[i + 1].first, cells[i + 1].second, nx, ny);
+          yaw = std::atan2(ny - y, nx - x);
+        } else if (i > 0) {
+          yaw = path.back().yaw;
+        } else {
+          yaw = std::atan2(gy - sy, gx - sx);
+        }
+        path.push_back(poseWithGround(cm, {x, y, normalizeYaw(yaw), 0.0}));
+      }
+      return path;
+    }
+
+    for (size_t neighbor = 0; neighbor < dr.size(); ++neighbor) {
+      const int next_row = row + dr[neighbor];
+      const int next_col = col + dc[neighbor];
+      if (!gridCellFree(cm, next_row, next_col)) continue;
+      if (dr[neighbor] != 0 && dc[neighbor] != 0 &&
+          (!gridCellFree(cm, row + dr[neighbor], col) ||
+           !gridCellFree(cm, row, col + dc[neighbor]))) {
+        continue;
+      }
+      const int next_index = index(next_row, next_col);
+      const float distance = dr[neighbor] != 0 && dc[neighbor] != 0 ? 1.41421356F : 1.0F;
+      const double extra_cost =
+          cm.cost.size() == static_cast<size_t>(count) &&
+                  std::isfinite(cm.cost[next_index])
+              ? std::max(0.0, std::min(100.0, cm.cost[next_index])) / 100.0
+              : 0.0;
+      const float next_g = current_g + distance * static_cast<float>(1.0 + extra_cost);
+      if (next_g >= g_cost[next_index] - 1e-6F) continue;
+      g_cost[next_index] = next_g;
+      parent[next_index] = current_index;
+      open.emplace(next_g + heuristic(next_row, next_col), next_g, next_row,
+                   next_col);
+    }
+  }
+  return {};
+}
+
+std::vector<PathPoint> planGridAStar(const Costmap& cm, double sx, double sy,
+                                     double gx, double gy) {
+  // 独立栅格接口保持固定 2m 上限；正式路径接口按 PlannerOptions::snap_distance。
+  return planGridAStarWithSnap(cm, sx, sy, gx, gy, 2.0);
+}
+
+bool autoGoals(const Costmap& cm, PathPoint& start, PathPoint& goal) {
+  if (!hasMapStorage(cm)) return false;
+  const int count = cm.rows * cm.cols;
+  std::vector<uint8_t> visited(count, 0);
+  std::vector<int> largest;
+  const std::array<int, 8> dr = {-1, -1, -1, 0, 0, 1, 1, 1};
+  const std::array<int, 8> dc = {-1, 0, 1, -1, 1, -1, 0, 1};
+
+  for (int row = 0; row < cm.rows; ++row) {
+    for (int col = 0; col < cm.cols; ++col) {
+      const int first = cm.index(row, col);
+      if (visited[first] != 0 || !gridCellFree(cm, row, col)) continue;
+      std::vector<int> component;
+      std::queue<int> queue;
+      queue.push(first);
+      visited[first] = 1;
+      while (!queue.empty()) {
+        const int current = queue.front();
+        queue.pop();
+        component.push_back(current);
+        const int cr = current / cm.cols;
+        const int cc = current % cm.cols;
+        for (size_t direction = 0; direction < dr.size(); ++direction) {
+          const int nr = cr + dr[direction];
+          const int nc = cc + dc[direction];
+          if (!gridCellFree(cm, nr, nc)) continue;
+          if (dr[direction] != 0 && dc[direction] != 0 &&
+              (!gridCellFree(cm, cr + dr[direction], cc) ||
+               !gridCellFree(cm, cr, cc + dc[direction]))) {
+            continue;
+          }
+          const int next = cm.index(nr, nc);
+          if (visited[next] != 0) continue;
+          visited[next] = 1;
+          queue.push(next);
+        }
+      }
+      if (component.size() > largest.size()) largest.swap(component);
+    }
+  }
+  if (largest.size() < 2) return false;
+
+  std::vector<uint8_t> member(count, 0);
+  for (const int index : largest) member[index] = 1;
+  const auto farthest = [&](int seed) {
+    std::vector<int> distance(count, -1);
+    std::queue<int> queue;
+    queue.push(seed);
+    distance[seed] = 0;
+    int result = seed;
+    while (!queue.empty()) {
+      const int current = queue.front();
+      queue.pop();
+      if (distance[current] > distance[result]) result = current;
+      const int cr = current / cm.cols;
+      const int cc = current % cm.cols;
+      for (size_t direction = 0; direction < dr.size(); ++direction) {
+        const int nr = cr + dr[direction];
+        const int nc = cc + dc[direction];
+        if (!cm.inBounds(nr, nc)) continue;
+        if (dr[direction] != 0 && dc[direction] != 0 &&
+            (!gridCellFree(cm, cr + dr[direction], cc) ||
+             !gridCellFree(cm, cr, cc + dc[direction]))) {
+          continue;
+        }
+        const int next = cm.index(nr, nc);
+        if (member[next] == 0 || distance[next] >= 0) continue;
+        distance[next] = distance[current] + 1;
+        queue.push(next);
+      }
+    }
+    return result;
+  };
+
+  const int first = farthest(largest.front());
+  const int second = farthest(first);
+  if (first == second) return false;
+  double sx = 0.0;
+  double sy = 0.0;
+  double gx = 0.0;
+  double gy = 0.0;
+  cm.cellToWorld(first / cm.cols, first % cm.cols, sx, sy);
+  cm.cellToWorld(second / cm.cols, second % cm.cols, gx, gy);
+  // NaN 表示调用方应按相邻目标自动推导航向，避免把自动点伪装成已有车辆朝向。
+  start = poseWithGround(cm, {sx, sy, missingHeight, 0.0});
+  goal = poseWithGround(cm, {gx, gy, missingHeight, 0.0});
+  return std::isfinite(start.z) && std::isfinite(goal.z);
+}
+
+PlanResult planWaypoints(const Costmap& cm, const Vehicle& vehicle,
+                         const std::vector<PathPoint>& waypoints,
+                         const PlannerOptions& options) {
+  PlanResult result;
+  if (!hasMapStorage(cm)) {
+    result.message = "代价地图数据不完整，无法规划";
+    return result;
+  }
+  if (waypoints.size() < 2) {
+    result.message = "至少需要起点和终点";
+    return result;
+  }
+  if (options.planner != "hybrid" && options.planner != "grid") {
+    result.message = "未知规划器：" + options.planner;
+    return result;
+  }
+
+  std::vector<PathPoint> snapped;
+  snapped.reserve(waypoints.size());
+  std::vector<bool> explicit_yaw;
+  explicit_yaw.reserve(waypoints.size());
+  for (size_t i = 0; i < waypoints.size(); ++i) {
+    PathPoint pose = waypoints[i];
+    const bool has_explicit_yaw = std::isfinite(pose.yaw);
+    explicit_yaw.push_back(has_explicit_yaw);
+    if (!has_explicit_yaw) {
+      if (i + 1 < waypoints.size()) {
+        pose.yaw = std::atan2(waypoints[i + 1].y - pose.y,
+                              waypoints[i + 1].x - pose.x);
+      } else if (i > 0) {
+        pose.yaw = std::atan2(pose.y - waypoints[i - 1].y,
+                              pose.x - waypoints[i - 1].x);
+      } else {
+        pose.yaw = 0.0;
+      }
+    }
+    PathPoint accepted;
+    if (!snapPose(cm, vehicle, pose, options.snap_distance, accepted)) {
+      std::ostringstream stream;
+      stream << "第 " << (i + 1) << " 个路径点无法在 " << options.snap_distance
+             << " 米范围内吸附到有效车辆位姿";
+      result.message = stream.str();
+      result.waypoints = snapped;
+      return result;
+    }
+    snapped.push_back(accepted);
+  }
+  result.waypoints = snapped;
+
+  PathPoint current = snapped.front();
+  bool used_reference = options.planner == "grid";
+  std::vector<PathPoint> full_path;
+  for (size_t segment = 0; segment + 1 < snapped.size(); ++segment) {
+    const PathPoint& target = snapped[segment + 1];
+    std::vector<PathPoint> section;
+    bool section_reference = options.planner == "grid";
+    if (!section_reference) {
+      section = planHybrid(cm, vehicle, current, target, options,
+                           explicit_yaw[segment + 1]);
+    }
+    if (section.empty()) {
+      section = planGridAStarWithSnap(cm, current.x, current.y, target.x, target.y,
+                                      options.snap_distance);
+      section_reference = true;
+      if (!section.empty() &&
+          (std::hypot(section.front().x - current.x, section.front().y - current.y) >
+               options.snap_distance + 1e-9 ||
+           std::hypot(section.back().x - target.x, section.back().y - target.y) >
+               options.snap_distance + 1e-9)) {
+        section.clear();
+      }
+      if (!section.empty() && !sweepLineFree(cm, vehicle, current, section.front())) {
+        section.clear();
+      }
+      if (!section.empty() && !referencePathSafe(cm, vehicle, section)) {
+        section.clear();
+      }
+    }
+    if (section.empty()) {
+      std::ostringstream stream;
+      stream << "第 " << (segment + 1) << "/" << (snapped.size() - 1)
+             << " 段规划失败：没有可用的曲率路径或栅格参考路径";
+      result.message = stream.str();
+      result.failed_segment = static_cast<int>(segment);
+      result.path.clear();
+      return result;
+    }
+
+    for (auto& pose : section) pose = poseWithGround(cm, pose);
+    if (options.smooth) {
+      const auto smoothed = smoothCurvaturePath(cm, vehicle, section);
+      if (referencePathSafe(cm, vehicle, smoothed)) section = smoothed;
+    }
+    if (full_path.empty()) {
+      full_path.insert(full_path.end(), section.begin(), section.end());
+    } else {
+      const size_t begin =
+          std::hypot(full_path.back().x - section.front().x,
+                     full_path.back().y - section.front().y) < 1e-6
+              ? 1
+              : 0;
+      full_path.insert(full_path.end(), section.begin() + begin, section.end());
+    }
+    current = section.back();
+    used_reference = used_reference || section_reference;
+  }
+
+  if (full_path.empty()) {
+    result.message = "规划结果为空";
+    return result;
+  }
+  for (auto& pose : full_path) pose = poseWithGround(cm, pose);
+  result.success = true;
+  result.fallback = used_reference;
+  result.path = std::move(full_path);
+  if (used_reference) {
+    result.message =
+        "已返回经过车辆足迹碰撞检查的栅格参考路径；该路径不保证满足最小转弯半径";
+  } else {
+    result.message = "Hybrid A* 曲率路径规划成功";
+  }
+  return result;
+}
+
+}  // namespace pcdnav

@@ -96,3 +96,12 @@ doc/
 examples/
 .agents/
 test/
+
+# 本地构建、工作树和大体积中间数据；验收截图单独保留。
+/.worktrees/
+/native_nav/build*/
+/native_nav/validation/*
+!/native_nav/validation/accepted_20260920/
+/electron_app/node_modules/
+/electron_app/%SystemDrive%/
+/out_preview/

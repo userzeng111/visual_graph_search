@@ -5,113 +5,164 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
-
 namespace pcdnav {
-
-using PointT = pcl::PointXYZ;
-using CloudT = pcl::PointCloud<PointT>;
-using CloudPtr = CloudT::Ptr;
-
+using PointT=pcl::PointXYZ;
+using CloudT=pcl::PointCloud<PointT>;
+using CloudPtr=CloudT::Ptr;
+constexpr double missingHeight=std::numeric_limits<double>::quiet_NaN();
 struct Plane {
-  double a = 0.0, b = 0.0, c = 0.0;  // z = a x + b y + c
-  double inlier_ratio = 0.0;
+  double a=0,b=0,c=0; // 地图坐标中的 z=ax+by+c
+  double inlier_ratio=0,rms=0;
+  bool valid=false;
+  double height(double x,double y) const { return a*x+b*y+c; }
 };
-
+struct LocalSurface {
+  Plane plane;
+  int support=0;
+};
+struct LocalPlane {
+  double x=0,y=0,size=0;
+  Plane plane;
+  int points=0,inliers=0;
+  // 仅在初次拟合失败后，由更低分位候选并连接到原有锚点时置位。
+  bool recovered=false;
+  // 只在本6m粗块内生长的同层局部面；无效细格不产生新的地面支撑，也不跨块合面。
+  // height() 的粗面回退服务于受支撑局部面或严格粗RANSAC种子的外推参考，
+  // 调用方不得据此放行无效细格。
+  double surface_resolution=0;
+  int surface_cols=0,surface_rows=0;
+  std::vector<LocalSurface> local_surfaces;
+  int surfaceIndexAt(double px,double py) const {
+    if (surface_resolution<=0 || surface_cols<=0 || surface_rows<=0 ||
+        local_surfaces.size()!=static_cast<std::size_t>(surface_cols)*surface_rows ||
+        px<x-1e-9 || py<y-1e-9 || px>x+size+1e-9 || py>y+size+1e-9) {
+      return -1;
+    }
+    int col=static_cast<int>(std::floor((px-x)/surface_resolution));
+    int row=static_cast<int>(std::floor((py-y)/surface_resolution));
+    // VTK边框会精确取右/上边界，归入最后一格。
+    if (col==surface_cols && std::fabs(px-(x+size))<=1e-9) col=surface_cols-1;
+    if (row==surface_rows && std::fabs(py-(y+size))<=1e-9) row=surface_rows-1;
+    if (col<0 || row<0 || col>=surface_cols || row>=surface_rows) return -1;
+    const int index=row*surface_cols+col;
+    return local_surfaces[static_cast<std::size_t>(index)].plane.valid?index:-1;
+  }
+  double height(double px,double py,int fallback_surface=-1) const {
+    const int local=surfaceIndexAt(px,py);
+    if (local>=0) return local_surfaces[static_cast<std::size_t>(local)].plane.height(px,py);
+    if (fallback_surface>=0 &&
+        static_cast<std::size_t>(fallback_surface)<local_surfaces.size() &&
+        local_surfaces[static_cast<std::size_t>(fallback_surface)].plane.valid) {
+      return local_surfaces[static_cast<std::size_t>(fallback_surface)].plane.height(px,py);
+    }
+    return plane.height(px,py);
+  }
+  // 按已选中的受支撑细格外推，供道路连续性和墙边障碍参考使用；不让查询点
+  // 恰好落入另一细格而替换该参考面。
+  double heightFromSurface(double px,double py,int surface) const {
+    if (surface>=0 && static_cast<std::size_t>(surface)<local_surfaces.size() &&
+        local_surfaces[static_cast<std::size_t>(surface)].plane.valid) {
+      return local_surfaces[static_cast<std::size_t>(surface)].plane.height(px,py);
+    }
+    return plane.height(px,py);
+  }
+};
+struct GroundResult {
+  std::vector<LocalPlane> patches;
+  CloudPtr candidates{new CloudT},ground{new CloudT},obstacles{new CloudT};
+  CloudPtr relative{new CloudT}; // 非地面点，Z 为相对局部地面的高度
+};
+// 区域摘要：0 可通行，1 致命，2 低障，3 高空，4 膨胀，5 未知，6 地形超限，7 已占据高度待定。
+// layer_mask 的第 n 位对应区域 n；bit5 仅表示空的未知空间，bit7 表示已观测实体但高度待定。
 struct Costmap {
-  int rows = 0, cols = 0;
-  double origin_x = 0.0, origin_y = 0.0;
-  double resolution = 0.2;
-  // 0 free, 1 lethal, 2 low, 3 high-only, 4 inflation
-  std::vector<uint8_t> region;
-  std::vector<uint8_t> lethal;  // 0/1
-
-  bool inBounds(int r, int c) const {
-    return r >= 0 && r < rows && c >= 0 && c < cols;
+  int rows=0,cols=0;
+  double origin_x=0,origin_y=0,resolution=.2;
+  std::vector<uint8_t> region,base_region,lethal,inflated,layer_mask,unclassified,occupied;
+  // ground_z 仅代表可通行支撑；reference_ground_z 仅供障碍相对高度分类，不能放行未知格。
+  std::vector<double> ground_z,reference_ground_z,ceiling_z,cost;
+  // 有限 ground_z 的实际来源。ground_surface=-1 表示严格粗RANSAC种子；两者为-1表示无支撑。
+  std::vector<int> ground_patch,ground_surface;
+  CloudPtr low_points{new CloudT},body_points{new CloudT},high_points{new CloudT};
+  CloudPtr unclassified_points{new CloudT};
+  // 原始点坐标不变；仅记录由小型近地待定分量恢复为可靠地面背景的观测。
+  CloudPtr normalized_ground_points{new CloudT};
+  // 原始点坐标不变；仅记录被严格小分量规则判为残影并从代价图移除的观测。
+  CloudPtr removed_ghost_points{new CloudT};
+  bool inBounds(int r,int c) const { return r>=0 && c>=0 && r<rows && c<cols; }
+  int index(int r,int c) const { return r*cols+c; }
+  bool isLethal(int r,int c) const { return !inBounds(r,c)||lethal[index(r,c)]!=0; }
+  bool isFree(int r,int c,bool use_inflated=true) const {
+    if (!inBounds(r,c)) return false;
+    auto i=index(r,c);
+    return !lethal[i]&&(!use_inflated||!inflated[i])&&std::isfinite(ground_z[i]);
   }
-  int index(int r, int c) const { return r * cols + c; }
-  bool isLethal(int r, int c) const {
-    return !inBounds(r, c) || lethal[index(r, c)] != 0;
+  void worldToCell(double x,double y,int& r,int& c) const {
+    c=static_cast<int>(std::floor((x-origin_x)/resolution));
+    r=static_cast<int>(std::floor((y-origin_y)/resolution));
   }
-  void worldToCell(double x, double y, int& r, int& c) const {
-    c = static_cast<int>(std::floor((x - origin_x) / resolution));
-    r = static_cast<int>(std::floor((y - origin_y) / resolution));
+  void cellToWorld(int r,int c,double& x,double& y) const {
+    x=origin_x+(c+.5)*resolution;y=origin_y+(r+.5)*resolution;
   }
-  void cellToWorld(int r, int c, double& x, double& y) const {
-    x = origin_x + (c + 0.5) * resolution;
-    y = origin_y + (r + 0.5) * resolution;
+  double groundAt(double x,double y) const {
+    int r,c;worldToCell(x,y,r,c);
+    return inBounds(r,c)?ground_z[index(r,c)]:missingHeight;
   }
 };
-
 struct Vehicle {
-  double length = 2.0;
-  double width = 1.0;
-  double height = 1.5;
-  double headroom = 0.5;
-  double safety_margin = 0.2;
-  double inflationRadius() const {
-    return 0.5 * std::max(length, width) + safety_margin;
-  }
-  double lethalHeight() const { return height + headroom; }
+  double length=2,width=1,height=1.5,headroom=.5,safety_margin=.2;
+  double wheelbase=1.5,min_turn_radius=4;
+  double inflationRadius() const { return .5*std::hypot(length,width)+safety_margin; }
+  double lethalHeight() const { return height+headroom; }
 };
-
 struct GroundOptions {
-  double voxel_xy = 2.0;
-  double low_percentile = 15.0;
-  double inlier_threshold = 0.15;
-  double min_normal_z = 0.92;
+  double voxel_xy=6,low_percentile=30,inlier_threshold=.12,classification_threshold=.06,min_normal_z=.92;
+  int iterations=150,min_inliers=6;
+  double max_rms=.08,max_step=.20,support_radius=.35,min_inlier_ratio=.5,min_coverage_ratio=.2,cluster_tolerance=.4;
 };
-
 struct PipelineOptions {
-  double voxel_size = 0.15;
-  double resolution = 0.20;
-  double z_min = 0.25;
-  double z_max = 2.00;
-  int min_points_per_cell = 1;
-  bool use_ground_plane = true;
-  bool debug = false;
+  // 障碍高度参照可跨越墙边遮挡，但始终受有限半径约束；不用于填充可通行地面。
+  double voxel_size=0,resolution=.2,noise_radius=.35,obstacle_ground_radius=3.0;
+  int min_points_per_cell=1,noise_min_neighbors=3;
+  bool enable_inflation=false,enable_terrain_limits=false;
   GroundOptions ground;
   Vehicle vehicle;
 };
-
-// 点云 IO / 预处理
+struct PathPoint { double x=0,y=0,yaw=0,z=0; };
+struct PlannerOptions {
+  std::string planner="hybrid";
+  bool allow_reverse=false,smooth=true;
+  int heading_bins=48,max_expansions=150000;
+  double step_size=.35,time_limit_s=6,goal_tolerance=.3,snap_distance=2;
+};
+struct PlanResult {
+  bool success=false,fallback=false;
+  std::string message;
+  int failed_segment=-1;
+  std::vector<PathPoint> path,waypoints;
+};
 CloudPtr loadPcd(const std::string& path);
-CloudPtr voxelDownsample(const CloudPtr& in, double leaf);
-Plane estimateLocalGroundPlane(const CloudPtr& in, const GroundOptions& opt,
-                               CloudPtr* candidates_out = nullptr);
-CloudPtr normalizeGroundToZero(const CloudPtr& in, const Plane& plane,
-                               bool local_min = true, double cell = 1.0);
-CloudPtr heightBandFilter(const CloudPtr& in, double z_min, double z_max);
-
-// 代价地图
-Costmap buildRegionalCostmap(const CloudPtr& ground_zero_pts,
-                             const Vehicle& veh, double resolution,
-                             int min_points);
-
-// 规划：膨胀图上 8 连通 A*
-struct PathPoint {
-  double x, y, yaw;
+CloudPtr voxelDownsample(const CloudPtr& in,double leaf);
+CloudPtr removeIsolatedPoints(const CloudPtr& in,double radius,int min_neighbors,CloudPtr& rejected);
+GroundResult fitLocalGround(const CloudPtr& cloud,const GroundOptions& options);
+Costmap buildLocalCostmap(const CloudPtr& cloud,const GroundResult& ground,const PipelineOptions& options);
+bool isPoseFree(const Costmap& cm,const Vehicle& vehicle,const PathPoint& pose);
+std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,double gx,double gy);
+bool autoGoals(const Costmap& cm,PathPoint& start,PathPoint& goal);
+PlanResult planWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
+struct DebugStages { CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative; };
+// 各阶段保留地图坐标，支持离屏截图。
+struct VtkScene {
+  CloudPtr cloud,highlight,rejected;
+  const std::vector<LocalPlane>* patches=nullptr;
+  const Costmap* costmap=nullptr;
+  const std::vector<PathPoint>* path=nullptr;
+  const Vehicle* vehicle=nullptr;
+  bool top_view=false;
 };
-std::vector<PathPoint> planGridAStar(const Costmap& cm, double sx, double sy,
-                                     double gx, double gy);
-
-// 调试可视化（VTK 弹窗，仅 CLI --debug-vtk）
-void showCloudVtk(const CloudPtr& cloud, const std::string& title,
-                  const Plane* plane = nullptr, bool block = true);
-
-// 导出给 Electron：代价图 PGM + 路径/元数据 JSON + 可选点云 XYZ
-struct DebugStages {
-  CloudPtr raw;
-  CloudPtr voxel;
-  CloudPtr ground_cands;
-  CloudPtr zeroed;
-  CloudPtr height_band;
-};
-
-bool exportForUi(const Costmap& cm, const std::vector<PathPoint>& path,
-                 const Plane& plane, const CloudPtr& filtered_pts,
-                 const std::string& export_dir, double sx, double sy, double gx,
-                 double gy, const DebugStages* stages = nullptr);
-
-}  // namespace pcdnav
+void showVtk(const VtkScene& scene,const std::string& title,const std::string& screenshot="",bool interactive=true);
+void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const Vehicle& vehicle,const std::string& title,const std::string& frame_path);
+bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& ground,const DebugStages& stages,const PipelineOptions& options,const std::string& directory,std::string& error);
+} // namespace pcdnav

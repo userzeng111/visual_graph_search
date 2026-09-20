@@ -1,340 +1,1872 @@
 #include "pcdnav/core.hpp"
 
-#include <pcl/common/centroid.h>
+#include <pcl/filters/filter.h>
+#include <pcl/filters/radius_outlier_removal.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
+#include <pcl/search/kdtree.h>
+#include <pcl/segmentation/extract_clusters.h>
+
+#include <Eigen/Dense>
 
 #include <algorithm>
 #include <cmath>
-#include <iostream>
+#include <cstdint>
 #include <limits>
-#include <numeric>
-#include <queue>
 #include <random>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace pcdnav {
+namespace {
 
-static CloudPtr makeCloud() { return CloudPtr(new CloudT()); }
+using BucketKey = std::uint64_t;
+
+constexpr std::uint8_t layerBit(std::uint8_t region) {
+  return static_cast<std::uint8_t>(std::uint8_t{1} << region);
+}
+
+CloudPtr makeCloud() { return CloudPtr(new CloudT()); }
+
+BucketKey bucketKey(int x, int y) {
+  return (static_cast<BucketKey>(static_cast<std::uint32_t>(y)) << 32U) |
+         static_cast<std::uint32_t>(x);
+}
+
+struct Bounds {
+  double min_x = 0.0, max_x = 0.0, min_y = 0.0, max_y = 0.0;
+  bool valid = false;
+};
+
+Bounds cloudBounds(const CloudPtr& cloud) {
+  Bounds out;
+  if (!cloud) return out;
+  for (const auto& point : cloud->points) {
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.z)) {
+      continue;
+    }
+    if (!out.valid) {
+      out.min_x = out.max_x = point.x;
+      out.min_y = out.max_y = point.y;
+      out.valid = true;
+      continue;
+    }
+    out.min_x = std::min(out.min_x, static_cast<double>(point.x));
+    out.max_x = std::max(out.max_x, static_cast<double>(point.x));
+    out.min_y = std::min(out.min_y, static_cast<double>(point.y));
+    out.max_y = std::max(out.max_y, static_cast<double>(point.y));
+  }
+  return out;
+}
+
+bool normalAccepted(const Plane& plane, double min_normal_z) {
+  const double nz = 1.0 / std::sqrt(1.0 + plane.a * plane.a + plane.b * plane.b);
+  return std::isfinite(nz) && nz >= min_normal_z;
+}
+
+bool refinePlane(const CloudT& cloud, const std::vector<int>& ids, Plane& plane) {
+  if (ids.size() < 3) return false;
+
+  Eigen::Vector3d mean = Eigen::Vector3d::Zero();
+  for (int id : ids) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    mean += Eigen::Vector3d(point.x, point.y, point.z);
+  }
+  mean /= static_cast<double>(ids.size());
+
+  Eigen::Matrix2d normal = Eigen::Matrix2d::Zero();
+  Eigen::Vector2d rhs = Eigen::Vector2d::Zero();
+  for (int id : ids) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    const Eigen::Vector2d xy(point.x - mean.x(), point.y - mean.y());
+    normal += xy * xy.transpose();
+    rhs += xy * (point.z - mean.z());
+  }
+  if (std::fabs(normal.determinant()) < 1e-10) return false;
+
+  const Eigen::Vector2d slope = normal.ldlt().solve(rhs);
+  if (!slope.allFinite()) return false;
+  plane.a = slope.x();
+  plane.b = slope.y();
+  plane.c = mean.z() - plane.a * mean.x() - plane.b * mean.y();
+  return std::isfinite(plane.c);
+}
+
+std::vector<std::vector<int>> connectedCandidateClusters(
+    const CloudT& cloud, const std::vector<int>& candidates, double tolerance,
+    int min_inliers) {
+  if (candidates.size() < static_cast<std::size_t>(min_inliers)) return {};
+  auto candidate_cloud = makeCloud();
+  candidate_cloud->reserve(candidates.size());
+  for (int id : candidates) candidate_cloud->push_back(cloud.points[static_cast<std::size_t>(id)]);
+  pcl::search::KdTree<PointT>::Ptr tree(new pcl::search::KdTree<PointT>);
+  tree->setInputCloud(candidate_cloud);
+  pcl::EuclideanClusterExtraction<PointT> extraction;
+  extraction.setClusterTolerance(tolerance);
+  extraction.setMinClusterSize(min_inliers);
+  extraction.setMaxClusterSize(static_cast<int>(candidates.size()));
+  extraction.setSearchMethod(tree);
+  extraction.setInputCloud(candidate_cloud);
+  std::vector<pcl::PointIndices> point_clusters;
+  extraction.extract(point_clusters);
+
+  std::vector<std::vector<int>> clusters;
+  clusters.reserve(point_clusters.size());
+  for (const auto& cluster : point_clusters) {
+    std::vector<int> ids;
+    ids.reserve(cluster.indices.size());
+    for (int local : cluster.indices) {
+      if (local >= 0 && static_cast<std::size_t>(local) < candidates.size()) {
+        ids.push_back(candidates[static_cast<std::size_t>(local)]);
+      }
+    }
+    if (ids.size() >= static_cast<std::size_t>(min_inliers)) clusters.push_back(std::move(ids));
+  }
+  return clusters;
+}
+
+double xyCoverageRatio(const CloudT& cloud, const std::vector<int>& inliers,
+                       double patch_x, double patch_y, double patch_size,
+                       double tolerance) {
+  if (inliers.empty()) return 0.0;
+  const int bins = std::max(1, static_cast<int>(std::ceil(patch_size / tolerance)));
+  std::unordered_map<BucketKey, std::uint8_t> occupied;
+  occupied.reserve(inliers.size());
+  for (int id : inliers) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    const int x = std::max(0, std::min(bins - 1, static_cast<int>(
+        std::floor((point.x - patch_x) / tolerance))));
+    const int y = std::max(0, std::min(bins - 1, static_cast<int>(
+        std::floor((point.y - patch_y) / tolerance))));
+    occupied.emplace(bucketKey(x, y), 0);
+  }
+  return static_cast<double>(occupied.size()) /
+         (static_cast<double>(bins) * static_cast<double>(bins));
+}
+
+using PatchIndex = std::unordered_map<BucketKey, std::size_t>;
+
+PatchIndex makePatchIndex(const std::vector<LocalPlane>& patches,
+                          const Bounds& bounds, double voxel_xy) {
+  PatchIndex index;
+  index.reserve(patches.size());
+  for (std::size_t i = 0; i < patches.size(); ++i) {
+    const auto& patch = patches[i];
+    const int bx = static_cast<int>(std::llround((patch.x - bounds.min_x) / voxel_xy));
+    const int by = static_cast<int>(std::llround((patch.y - bounds.min_y) / voxel_xy));
+    index[bucketKey(bx, by)] = i;
+  }
+  return index;
+}
+
+bool planesMeetAtSharedBoundary(const LocalPlane& patch,
+                                const LocalPlane& neighbour, int dx, int dy,
+                                double max_step) {
+  const double x = dx == 0
+                       ? 0.5 * (std::max(patch.x, neighbour.x) +
+                                std::min(patch.x + patch.size,
+                                         neighbour.x + neighbour.size))
+                       : 0.5 * (patch.x + patch.size + neighbour.x);
+  const double y = dy == 0
+                       ? 0.5 * (std::max(patch.y, neighbour.y) +
+                                std::min(patch.y + patch.size,
+                                         neighbour.y + neighbour.size))
+                       : 0.5 * (patch.y + patch.size + neighbour.y);
+  // 锚点与回收验收保持初始粗平面语义；细格局部面只供最终高程和碰撞参考。
+  const double patch_height = patch.plane.height(x, y);
+  const double neighbour_height = neighbour.plane.height(x, y);
+  return std::isfinite(patch_height) && std::isfinite(neighbour_height) &&
+         std::fabs(patch_height - neighbour_height) <= max_step;
+}
+
+bool mapPlanesMeetAtSharedBoundary(const LocalPlane& patch,
+                                   const LocalPlane& neighbour, int dx, int dy,
+                                   double max_step);
+
+std::vector<std::uint8_t> usableAnchorPatches(
+    const std::vector<LocalPlane>& patches, const PatchIndex& patch_index,
+    const Bounds& bounds, const GroundOptions& options, bool use_local_boundary = false) {
+  std::vector<std::uint8_t> usable(patches.size(), 0);
+  for (std::size_t i = 0; i < patches.size(); ++i) {
+    const auto& patch = patches[i];
+    if (!patch.plane.valid || patch.recovered) continue;
+    const int bx = static_cast<int>(std::llround(
+        (patch.x - bounds.min_x) / options.voxel_xy));
+    const int by = static_cast<int>(std::llround(
+        (patch.y - bounds.min_y) / options.voxel_xy));
+    int neighbours = 0;
+    int consistent = 0;
+    for (const auto& offset : {std::pair<int, int>{-1, 0},
+                               std::pair<int, int>{1, 0},
+                               std::pair<int, int>{0, -1},
+                               std::pair<int, int>{0, 1}}) {
+      const auto found = patch_index.find(bucketKey(bx + offset.first, by + offset.second));
+      if (found == patch_index.end()) continue;
+      const auto& neighbour = patches[found->second];
+      if (!neighbour.plane.valid || neighbour.recovered) continue;
+      ++neighbours;
+      const bool continuous = use_local_boundary
+          ? mapPlanesMeetAtSharedBoundary(patch, neighbour, offset.first, offset.second,
+                                          options.max_step)
+          : planesMeetAtSharedBoundary(patch, neighbour, offset.first, offset.second,
+                                       options.max_step);
+      if (continuous) {
+        ++consistent;
+      }
+    }
+    usable[i] = neighbours < 2 || consistent * 2 >= neighbours;
+  }
+  return usable;
+}
+
+bool hasContinuousAnchor(const LocalPlane& patch, const PatchIndex& patch_index,
+                          const std::vector<LocalPlane>& patches,
+                          const std::vector<std::uint8_t>& usable_anchor,
+                          const Bounds& bounds, const GroundOptions& options) {
+  const int bx = static_cast<int>(std::llround(
+      (patch.x - bounds.min_x) / options.voxel_xy));
+  const int by = static_cast<int>(std::llround(
+      (patch.y - bounds.min_y) / options.voxel_xy));
+  for (const auto& offset : {std::pair<int, int>{-1, 0},
+                             std::pair<int, int>{1, 0},
+                             std::pair<int, int>{0, -1},
+                             std::pair<int, int>{0, 1}}) {
+    const auto found = patch_index.find(bucketKey(bx + offset.first, by + offset.second));
+    if (found == patch_index.end() || !usable_anchor[found->second]) continue;
+    const auto& anchor = patches[found->second];
+    if (!anchor.plane.valid || anchor.recovered) continue;
+    if (planesMeetAtSharedBoundary(patch, anchor, offset.first, offset.second,
+                                   options.max_step)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hasFineFootprint(const CloudT& cloud, const std::vector<int>& ids,
+                      const GroundOptions& options, int minimum_points) {
+  if (ids.size() < static_cast<std::size_t>(minimum_points)) return false;
+  double min_x = std::numeric_limits<double>::infinity();
+  double max_x = -std::numeric_limits<double>::infinity();
+  double min_y = std::numeric_limits<double>::infinity();
+  double max_y = -std::numeric_limits<double>::infinity();
+  for (int id : ids) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    min_x = std::min(min_x, static_cast<double>(point.x));
+    max_x = std::max(max_x, static_cast<double>(point.x));
+    min_y = std::min(min_y, static_cast<double>(point.y));
+    max_y = std::max(max_y, static_cast<double>(point.y));
+  }
+  // 必须覆盖细格的一小块二维面积；单条墙线、同XY叠点和极小飞点团不能外推整格。
+  const double minimum_span = std::max(1e-4, options.cluster_tolerance * 0.1);
+  return std::isfinite(min_x) && std::isfinite(min_y) &&
+         max_x - min_x >= minimum_span && max_y - min_y >= minimum_span;
+}
+
+bool fitLocalSurfacePlane(const CloudT& cloud, const std::vector<int>& ids,
+                          const GroundOptions& options, Plane& surface) {
+  if (ids.size() < static_cast<std::size_t>(options.min_inliers) ||
+      !hasFineFootprint(cloud, ids, options, options.min_inliers) ||
+      !refinePlane(cloud, ids, surface)) {
+    return false;
+  }
+  double squared_error = 0.0;
+  for (int id : ids) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    const double residual = point.z - surface.height(point.x, point.y);
+    squared_error += residual * residual;
+  }
+  surface.inlier_ratio = 1.0;
+  surface.rms = std::sqrt(squared_error / static_cast<double>(ids.size()));
+  surface.valid = normalAccepted(surface, options.min_normal_z) &&
+                  std::isfinite(surface.rms) && surface.rms <= options.max_rms;
+  return surface.valid;
+}
+
+double planeNormalDot(const Plane& first, const Plane& second) {
+  const double first_norm = std::sqrt(1.0 + first.a * first.a + first.b * first.b);
+  const double second_norm = std::sqrt(1.0 + second.a * second.a + second.b * second.b);
+  return (1.0 + first.a * second.a + first.b * second.b) /
+         (first_norm * second_norm);
+}
+
+bool planeExplainsPoints(const CloudT& cloud, const Plane& plane,
+                         const std::vector<int>& ids, double threshold) {
+  if (!plane.valid || ids.empty()) return false;
+  for (int id : ids) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    const double residual = point.z - plane.height(point.x, point.y);
+    if (!std::isfinite(residual) || std::fabs(residual) > threshold) return false;
+  }
+  return true;
+}
+
+void buildLocalSurfaceRegion(LocalPlane& patch, const CloudT& cloud,
+                             const std::vector<int>& ids,
+                             const std::vector<int>& ransac_inliers,
+                             const GroundOptions& options) {
+  patch.surface_resolution = options.cluster_tolerance;
+  patch.surface_cols = std::max(1, static_cast<int>(
+      std::ceil(patch.size / patch.surface_resolution)));
+  patch.surface_rows = patch.surface_cols;
+  const std::size_t cell_count = static_cast<std::size_t>(patch.surface_cols) *
+                                 patch.surface_rows;
+  patch.local_surfaces.assign(cell_count, LocalSurface{});
+  if (!patch.plane.valid || ransac_inliers.empty()) return;
+
+  struct FineLayer {
+    std::vector<int> ids;
+    Plane plane;
+    int seed_support = 0;
+    // 严格层只保存粗RANSAC种子；常规层则是细格内完整的原始高度层。
+    bool strict_only = false;
+  };
+  struct FineCell {
+    std::vector<int> ids;
+    std::vector<FineLayer> layers;
+    // 即使本格严格点不足以独立拟合细面，也保留它作为同XY低层实测锚点。
+    // 它不能单独放行地图，只用于阻断另一高度层沿邻格逐步爬入。
+    std::vector<int> strict_ids;
+  };
+  std::vector<FineCell> cells(cell_count);
+  const auto cellFor = [&](const PointT& point) {
+    int col = static_cast<int>(std::floor((point.x - patch.x) /
+                                          patch.surface_resolution));
+    int row = static_cast<int>(std::floor((point.y - patch.y) /
+                                          patch.surface_resolution));
+    col = std::clamp(col, 0, patch.surface_cols - 1);
+    row = std::clamp(row, 0, patch.surface_rows - 1);
+    return static_cast<std::size_t>(row) * patch.surface_cols + col;
+  };
+  for (int id : ids) cells[cellFor(cloud.points[static_cast<std::size_t>(id)])].ids.push_back(id);
+
+  std::unordered_map<int, std::uint8_t> strict_seed_ids;
+  strict_seed_ids.reserve(ransac_inliers.size());
+  for (int id : ransac_inliers) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    if (std::fabs(point.z - patch.plane.height(point.x, point.y)) <=
+        options.classification_threshold) {
+      strict_seed_ids.emplace(id, 0);
+    }
+  }
+  const int minimum = options.min_inliers;
+  for (auto& cell : cells) {
+    std::sort(cell.ids.begin(), cell.ids.end(), [&](int left, int right) {
+      const auto& left_point = cloud.points[static_cast<std::size_t>(left)];
+      const auto& right_point = cloud.points[static_cast<std::size_t>(right)];
+      return left_point.z - patch.plane.height(left_point.x, left_point.y) <
+             right_point.z - patch.plane.height(right_point.x, right_point.y);
+    });
+    std::size_t begin = 0;
+    while (begin < cell.ids.size()) {
+      std::size_t end = begin + 1;
+      while (end < cell.ids.size()) {
+        const auto& current = cloud.points[static_cast<std::size_t>(cell.ids[end])];
+        const auto& previous = cloud.points[static_cast<std::size_t>(cell.ids[end - 1])];
+        const double current_residual = current.z - patch.plane.height(current.x, current.y);
+        const double previous_residual = previous.z - patch.plane.height(previous.x, previous.y);
+        if (current_residual - previous_residual > options.classification_threshold) break;
+        ++end;
+      }
+      if (end - begin >= 3U) {
+        FineLayer layer;
+        layer.ids.assign(cell.ids.begin() + static_cast<std::ptrdiff_t>(begin),
+                         cell.ids.begin() + static_cast<std::ptrdiff_t>(end));
+        for (int id : layer.ids) {
+          if (strict_seed_ids.find(id) != strict_seed_ids.end()) ++layer.seed_support;
+        }
+        // 低采样层先保留原始二维证据，只有与相邻已验证面逐点连续时才会生长。
+        if (hasFineFootprint(cloud, layer.ids, options, 3)) {
+          fitLocalSurfacePlane(cloud, layer.ids, options, layer.plane);
+          cell.layers.push_back(std::move(layer));
+        }
+      }
+      begin = end;
+    }
+  }
+
+  // 种子只由严格RANSAC内点组成。墙脚与地面在同一细格且高度连续时，不能因
+  // 整格最小二乘混入墙点而失去地面种子。
+  for (auto& cell : cells) {
+    FineLayer strict;
+    strict.strict_only = true;
+    for (int id : cell.ids) {
+      if (strict_seed_ids.find(id) != strict_seed_ids.end()) {
+        strict.ids.push_back(id);
+        cell.strict_ids.push_back(id);
+      }
+    }
+    strict.seed_support = static_cast<int>(strict.ids.size());
+    if (fitLocalSurfacePlane(cloud, strict.ids, options, strict.plane)) {
+      cell.layers.push_back(std::move(strict));
+    }
+  }
+
+  // 先记录种子，再逐个未访问种子展开。不能在扫描时预占所有种子：否则同一
+  // 连续地面会被拆成彼此独立的分量，3x3 局部拟合便只剩一个细格。
+  std::vector<int> seed_layer(cell_count, -1);
+  for (std::size_t cell_id = 0; cell_id < cell_count; ++cell_id) {
+    const int row = static_cast<int>(cell_id / patch.surface_cols);
+    const int col = static_cast<int>(cell_id % patch.surface_cols);
+    const double center_x = patch.x + (col + .5) * patch.surface_resolution;
+    const double center_y = patch.y + (row + .5) * patch.surface_resolution;
+    int seed = -1;
+    double lowest = std::numeric_limits<double>::infinity();
+    for (std::size_t layer_id = 0; layer_id < cells[cell_id].layers.size(); ++layer_id) {
+      const auto& layer = cells[cell_id].layers[layer_id];
+      const double height = layer.plane.height(center_x, center_y);
+      const double coarse = patch.plane.height(center_x, center_y);
+      const bool strict_seed = layer.seed_support >= minimum &&
+                               std::fabs(height - coarse) <=
+                                   options.classification_threshold;
+      if (!layer.plane.valid || !strict_seed ||
+          !planeExplainsPoints(cloud, layer.plane, layer.ids,
+                               options.classification_threshold) ||
+          !std::isfinite(height) || height >= lowest) {
+        continue;
+      }
+      seed = static_cast<int>(layer_id);
+      lowest = height;
+    }
+    if (seed >= 0) {
+      seed_layer[cell_id] = seed;
+    }
+  }
+
+  const auto completeLayerForPlane = [&](std::size_t cell_id,
+                                         const Plane& candidate) -> const FineLayer* {
+    // 细面写入前必须由目标格完整同层原始点支撑。候选的初始窄条只用于
+    // 从父面过渡到折坡；不能单独成为最终局部面依据。
+    for (const auto& layer : cells[cell_id].layers) {
+      if (layer.strict_only || layer.ids.empty()) continue;
+      if (planeExplainsPoints(cloud, candidate, layer.ids,
+                              options.classification_threshold)) {
+        return &layer;
+      }
+    }
+    return nullptr;
+  };
+
+  const auto conflictsWithAdjacentStrictAnchor = [&](std::size_t target,
+                                                       const Plane& candidate) {
+    const auto& target_strict = cells[target].strict_ids;
+    if (target_strict.empty() || !candidate.valid ||
+        planeExplainsPoints(cloud, candidate, target_strict,
+                            options.classification_threshold)) {
+      return false;
+    }
+    const int row = static_cast<int>(target / patch.surface_cols);
+    const int col = static_cast<int>(target % patch.surface_cols);
+    for (const auto& offset : {std::pair<int, int>{-1, 0},
+                               std::pair<int, int>{1, 0},
+                               std::pair<int, int>{0, -1},
+                               std::pair<int, int>{0, 1}}) {
+      const int neighbour_col = col + offset.first;
+      const int neighbour_row = row + offset.second;
+      if (neighbour_col < 0 || neighbour_row < 0 ||
+          neighbour_col >= patch.surface_cols || neighbour_row >= patch.surface_rows) {
+        continue;
+      }
+      const std::size_t neighbour =
+          static_cast<std::size_t>(neighbour_row) * patch.surface_cols + neighbour_col;
+      const int anchor = seed_layer[neighbour];
+      if (anchor < 0) continue;
+      const auto& anchor_plane =
+          cells[neighbour].layers[static_cast<std::size_t>(anchor)].plane;
+      // 相邻面和本格实际严格点属于同一低层，候选却不能解释该点时，
+      // 候选只能是另一高度层，不能让区域生长覆盖低层证据。
+      if (planeExplainsPoints(cloud, anchor_plane, target_strict,
+                              options.classification_threshold)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  std::vector<int> chosen(cell_count, -1);
+  std::vector<int> component(cell_count, -1);
+  std::vector<std::vector<int>> accepted_ids(cell_count);
+  std::vector<Plane> accepted_planes(cell_count);
+  int next_component = 0;
+
+  const auto verifiedPlane = [&](std::size_t center, int target_component,
+                                 Plane& plane, int& support) {
+    const int row = static_cast<int>(center / patch.surface_cols);
+    const int col = static_cast<int>(center % patch.surface_cols);
+    std::vector<int> support_ids;
+    for (int dr = -1; dr <= 1; ++dr) {
+      for (int dc = -1; dc <= 1; ++dc) {
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (rr < 0 || cc < 0 || rr >= patch.surface_rows || cc >= patch.surface_cols) continue;
+        const std::size_t other = static_cast<std::size_t>(rr) * patch.surface_cols + cc;
+        if (component[other] != target_component || chosen[other] < 0) continue;
+        const auto& accepted = accepted_ids[other];
+        support_ids.insert(support_ids.end(), accepted.begin(), accepted.end());
+      }
+    }
+    support = static_cast<int>(support_ids.size());
+    return fitLocalSurfacePlane(cloud, support_ids, options, plane);
+  };
+  for (std::size_t root = 0; root < cell_count; ++root) {
+    if (seed_layer[root] < 0 || chosen[root] >= 0) continue;
+    const int current_component = next_component++;
+    chosen[root] = seed_layer[root];
+    component[root] = current_component;
+    accepted_ids[root] =
+        cells[root].layers[static_cast<std::size_t>(seed_layer[root])].ids;
+    const Plane& seed_plane =
+        cells[root].layers[static_cast<std::size_t>(seed_layer[root])].plane;
+    if (const FineLayer* complete = completeLayerForPlane(root, seed_plane)) {
+      accepted_ids[root] = complete->ids;
+    }
+    accepted_planes[root] = planeExplainsPoints(
+        cloud, seed_plane, accepted_ids[root], options.classification_threshold)
+                                ? seed_plane
+                                : patch.plane;
+    std::vector<std::size_t> queue{root};
+    queue.reserve(cell_count);
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+      const std::size_t current = queue[head];
+      Plane current_plane;
+      int current_support = 0;
+      if (!verifiedPlane(current, current_component, current_plane, current_support) ||
+          !planeExplainsPoints(cloud, current_plane, accepted_ids[current],
+                               options.classification_threshold)) {
+        current_plane = accepted_planes[current];
+      }
+      const int row = static_cast<int>(current / patch.surface_cols);
+      const int col = static_cast<int>(current % patch.surface_cols);
+      for (const auto& offset : {std::pair<int, int>{-1, 0},
+                                 std::pair<int, int>{1, 0},
+                                 std::pair<int, int>{0, -1},
+                                 std::pair<int, int>{0, 1}}) {
+        const int next_col = col + offset.first;
+        const int next_row = row + offset.second;
+        if (next_col < 0 || next_row < 0 || next_col >= patch.surface_cols ||
+            next_row >= patch.surface_rows) {
+          continue;
+        }
+        const std::size_t next = static_cast<std::size_t>(next_row) * patch.surface_cols + next_col;
+        if (chosen[next] >= 0) continue;
+        const double center_x = patch.x + (next_col + .5) * patch.surface_resolution;
+        const double center_y = patch.y + (next_row + .5) * patch.surface_resolution;
+        const double boundary_x = offset.first == 0
+                                      ? center_x
+                                      : patch.x + (std::max(col, next_col) * patch.surface_resolution);
+        const double boundary_y = offset.second == 0
+                                      ? center_y
+                                      : patch.y + (std::max(row, next_row) * patch.surface_resolution);
+        int best = -1;
+        double best_residual = std::numeric_limits<double>::infinity();
+        std::vector<int> candidate_ids;
+        // 目标格已有严格低层种子时，必须沿该同层种子接续，不能由另一条高层
+        // 路径从混层原云里挑出不同高度带并覆盖它。
+        const std::vector<int>& source_ids = seed_layer[next] >= 0
+            ? cells[next].layers[static_cast<std::size_t>(seed_layer[next])].ids
+            : cells[next].ids;
+        candidate_ids.reserve(source_ids.size());
+        double maximum_residual = 0.0;
+        for (int point_id : source_ids) {
+          const auto& candidate_point = cloud.points[static_cast<std::size_t>(point_id)];
+          const double residual = std::fabs(
+              candidate_point.z - current_plane.height(candidate_point.x, candidate_point.y));
+          if (!std::isfinite(residual) || residual > options.classification_threshold) continue;
+          candidate_ids.push_back(point_id);
+          maximum_residual = std::max(maximum_residual, residual);
+        }
+        // 每个接纳细格都需要自己的二维观测；仅靠邻面外推不能填出自由区域。
+        if (!hasFineFootprint(cloud, candidate_ids, options, 3)) continue;
+        Plane candidate_plane;
+        bool candidate_valid = fitLocalSurfacePlane(cloud, candidate_ids, options,
+                                                     candidate_plane);
+        if (candidate_valid && !planeExplainsPoints(
+                                   cloud, candidate_plane, candidate_ids,
+                                   options.classification_threshold)) {
+          candidate_valid = false;
+        }
+        if (candidate_valid) {
+          const FineLayer* complete = completeLayerForPlane(next, candidate_plane);
+          if (complete) {
+            candidate_ids = complete->ids;
+            if (!fitLocalSurfacePlane(cloud, candidate_ids, options, candidate_plane) ||
+                !planeExplainsPoints(cloud, candidate_plane, candidate_ids,
+                                    options.classification_threshold)) {
+              // 完整层重拟合失败时，父面未必能解释层内远侧点；直接拒绝，
+              // 避免把完整层与窄条回退状态混用。
+              continue;
+            }
+          }
+        }
+        if (candidate_valid) {
+          const double boundary_residual = std::fabs(
+              candidate_plane.height(boundary_x, boundary_y) -
+              current_plane.height(boundary_x, boundary_y));
+          if (planeNormalDot(current_plane, candidate_plane) < options.min_normal_z ||
+              boundary_residual > options.classification_threshold) {
+            continue;
+          }
+          maximum_residual = std::max(maximum_residual, boundary_residual);
+        }
+        const Plane& proposed_plane = candidate_valid ? candidate_plane : current_plane;
+        if (conflictsWithAdjacentStrictAnchor(next, proposed_plane)) continue;
+        if (maximum_residual < best_residual) {
+          best = 0;
+          best_residual = maximum_residual;
+          accepted_ids[next] = std::move(candidate_ids);
+          accepted_planes[next] = candidate_valid ? candidate_plane : current_plane;
+        }
+        if (best >= 0) {
+          chosen[next] = best;
+          component[next] = current_component;
+          queue.push_back(next);
+        }
+      }
+    }
+  }
+  for (std::size_t cell = 0; cell < cell_count; ++cell) {
+    if (chosen[cell] < 0) continue;
+    Plane local_plane;
+    int support = 0;
+    if (!verifiedPlane(cell, component[cell], local_plane, support) ||
+        !planeExplainsPoints(cloud, local_plane, accepted_ids[cell],
+                             options.classification_threshold)) {
+      local_plane = accepted_planes[cell];
+      support = static_cast<int>(accepted_ids[cell].size());
+    }
+    patch.local_surfaces[cell] = {local_plane, support};
+  }
+}
+
+bool hasLocalSurfaces(const LocalPlane& patch) {
+  return std::any_of(patch.local_surfaces.begin(), patch.local_surfaces.end(),
+                     [](const LocalSurface& surface) {
+                       return surface.plane.valid;
+                     });
+}
+
+bool mapPlanesMeetAtSharedBoundary(const LocalPlane& patch,
+                                   const LocalPlane& neighbour, int dx, int dy,
+                                   double max_step) {
+  // 仅建图阶段用实际细面校验共享边；粗面锚点及其回收流程仍保持原有语义。
+  if (!hasLocalSurfaces(patch) || !hasLocalSurfaces(neighbour)) {
+    return planesMeetAtSharedBoundary(patch, neighbour, dx, dy, max_step);
+  }
+  const bool horizontal = dx != 0;
+  const double start = horizontal ? std::max(patch.y, neighbour.y)
+                                  : std::max(patch.x, neighbour.x);
+  const double end = horizontal ? std::min(patch.y + patch.size, neighbour.y + neighbour.size)
+                                : std::min(patch.x + patch.size, neighbour.x + neighbour.size);
+  if (!(end > start)) return false;
+  const double fine = std::max(1e-6, std::min(patch.surface_resolution,
+                                               neighbour.surface_resolution));
+  // 细面边界最多采样15处，避免粗块门禁按细格数量线性放大。
+  const int samples = std::clamp(static_cast<int>(std::ceil((end - start) / fine)), 3, 15);
+  const double patch_offset = std::min(.25 * patch.surface_resolution, .25 * patch.size);
+  const double neighbour_offset = std::min(.25 * neighbour.surface_resolution,
+                                            .25 * neighbour.size);
+  int compared = 0;
+  int continuous = 0;
+  for (int sample = 0; sample < samples; ++sample) {
+    const double along = start + (static_cast<double>(sample) + .5) * (end - start) / samples;
+    double boundary_x = 0.0;
+    double boundary_y = 0.0;
+    double patch_x = 0.0;
+    double patch_y = 0.0;
+    double neighbour_x = 0.0;
+    double neighbour_y = 0.0;
+    if (horizontal) {
+      boundary_x = dx > 0 ? patch.x + patch.size : patch.x;
+      boundary_y = along;
+      patch_x = boundary_x + (dx > 0 ? -patch_offset : patch_offset);
+      neighbour_x = boundary_x + (dx > 0 ? neighbour_offset : -neighbour_offset);
+      patch_y = neighbour_y = along;
+    } else {
+      boundary_x = along;
+      boundary_y = dy > 0 ? patch.y + patch.size : patch.y;
+      patch_y = boundary_y + (dy > 0 ? -patch_offset : patch_offset);
+      neighbour_y = boundary_y + (dy > 0 ? neighbour_offset : -neighbour_offset);
+      patch_x = neighbour_x = along;
+    }
+    const int patch_surface = patch.surfaceIndexAt(patch_x, patch_y);
+    const int neighbour_surface = neighbour.surfaceIndexAt(neighbour_x, neighbour_y);
+    if (patch_surface < 0 || neighbour_surface < 0) continue;
+    const double patch_height = patch.heightFromSurface(boundary_x, boundary_y, patch_surface);
+    const double neighbour_height = neighbour.heightFromSurface(
+        boundary_x, boundary_y, neighbour_surface);
+    if (!std::isfinite(patch_height) || !std::isfinite(neighbour_height)) continue;
+    ++compared;
+    if (std::fabs(patch_height - neighbour_height) <= max_step) ++continuous;
+  }
+  // 边界上没有足够的细面配对时，继续使用原始粗面门禁，不能凭局部单点放行。
+  if (compared < 2) return planesMeetAtSharedBoundary(patch, neighbour, dx, dy, max_step);
+  return continuous * 2 >= compared;
+}
+
+Plane fitPatchPlane(const CloudT& cloud, const std::vector<int>& candidates,
+                    const GroundOptions& options, std::uint32_t seed,
+                    std::vector<int>& final_inliers) {
+  Plane best;
+  if (candidates.size() < static_cast<std::size_t>(options.min_inliers)) {
+    return best;
+  }
+
+  std::mt19937 rng(seed);
+  std::uniform_int_distribution<int> pick(0,
+                                          static_cast<int>(candidates.size()) - 1);
+  std::vector<int> best_inliers;
+  const int rounds = std::max(1, options.iterations);
+  for (int iteration = 0; iteration < rounds; ++iteration) {
+    const int i = pick(rng);
+    const int j = pick(rng);
+    const int k = pick(rng);
+    if (i == j || i == k || j == k) continue;
+
+    const auto& p0 = cloud.points[static_cast<std::size_t>(candidates[i])];
+    const auto& p1 = cloud.points[static_cast<std::size_t>(candidates[j])];
+    const auto& p2 = cloud.points[static_cast<std::size_t>(candidates[k])];
+    const double v1x = p1.x - p0.x;
+    const double v1y = p1.y - p0.y;
+    const double v1z = p1.z - p0.z;
+    const double v2x = p2.x - p0.x;
+    const double v2y = p2.y - p0.y;
+    const double v2z = p2.z - p0.z;
+    const double nx = v1y * v2z - v1z * v2y;
+    const double ny = v1z * v2x - v1x * v2z;
+    const double nz = v1x * v2y - v1y * v2x;
+    if (std::fabs(nz) < 1e-12) continue;
+
+    Plane sample;
+    sample.a = -nx / nz;
+    sample.b = -ny / nz;
+    sample.c = p0.z - sample.a * p0.x - sample.b * p0.y;
+    if (!normalAccepted(sample, options.min_normal_z)) continue;
+
+    std::vector<int> inliers;
+    inliers.reserve(candidates.size());
+    for (int id : candidates) {
+      const auto& point = cloud.points[static_cast<std::size_t>(id)];
+      if (std::fabs(point.z - sample.height(point.x, point.y)) <=
+          options.inlier_threshold) {
+        inliers.push_back(id);
+      }
+    }
+    if (inliers.size() > best_inliers.size()) {
+      best = sample;
+      best_inliers = std::move(inliers);
+    }
+  }
+
+  if (best_inliers.size() < static_cast<std::size_t>(options.min_inliers) ||
+      !refinePlane(cloud, best_inliers, best)) {
+    return Plane{};
+  }
+
+  final_inliers.clear();
+  final_inliers.reserve(candidates.size());
+  for (int id : candidates) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    if (std::fabs(point.z - best.height(point.x, point.y)) <=
+        options.inlier_threshold) {
+      final_inliers.push_back(id);
+    }
+  }
+  if (final_inliers.size() < static_cast<std::size_t>(options.min_inliers) ||
+      !refinePlane(cloud, final_inliers, best)) {
+    return Plane{};
+  }
+
+  double squared_error = 0.0;
+  for (int id : final_inliers) {
+    const auto& point = cloud.points[static_cast<std::size_t>(id)];
+    const double residual = point.z - best.height(point.x, point.y);
+    squared_error += residual * residual;
+  }
+  best.inlier_ratio = static_cast<double>(final_inliers.size()) /
+                      static_cast<double>(candidates.size());
+  best.rms = std::sqrt(squared_error / static_cast<double>(final_inliers.size()));
+  best.valid = normalAccepted(best, options.min_normal_z) &&
+               std::isfinite(best.rms) && best.rms <= options.max_rms &&
+               best.inlier_ratio >= options.min_inlier_ratio;
+  return best;
+}
+
+void makeUnknownCostmap(Costmap& map) {
+  map.rows = 1;
+  map.cols = 1;
+  map.region.assign(1, 5);
+  map.lethal.assign(1, 1);
+  map.inflated.assign(1, 0);
+  map.base_region.assign(1, 5);
+  map.layer_mask.assign(1, layerBit(5));
+  map.unclassified.assign(1, 0);
+  map.occupied.assign(1, 0);
+  map.ground_z.assign(1, missingHeight);
+  map.reference_ground_z.assign(1, missingHeight);
+  map.ceiling_z.assign(1, missingHeight);
+  map.cost.assign(1, 100.0);
+  map.ground_patch.assign(1, -1);
+  map.ground_surface.assign(1, -1);
+  map.low_points = makeCloud();
+  map.body_points = makeCloud();
+  map.high_points = makeCloud();
+  map.unclassified_points = makeCloud();
+  map.normalized_ground_points = makeCloud();
+  map.removed_ghost_points = makeCloud();
+}
+
+int firstCellInside(double start, double origin, double resolution) {
+  return static_cast<int>(std::ceil((start - origin) / resolution - 0.5));
+}
+
+int lastCellInside(double end, double origin, double resolution) {
+  return static_cast<int>(std::ceil((end - origin) / resolution - 0.5)) - 1;
+}
+
+}  // namespace
 
 CloudPtr loadPcd(const std::string& path) {
-  auto cloud = makeCloud();
-  if (pcl::io::loadPCDFile<PointT>(path, *cloud) < 0 || cloud->empty()) {
+  auto loaded = makeCloud();
+  if (pcl::io::loadPCDFile<PointT>(path, *loaded) < 0) {
     throw std::runtime_error("无法读取 PCD: " + path);
   }
+  auto cloud = makeCloud();
+  std::vector<int> kept;
+  pcl::removeNaNFromPointCloud(*loaded, *cloud, kept);
+  if (cloud->empty()) throw std::runtime_error("PCD 不包含有效点: " + path);
   return cloud;
 }
 
 CloudPtr voxelDownsample(const CloudPtr& in, double leaf) {
-  if (!in || leaf <= 0.0) return in;
+  if (!in) return makeCloud();
+  if (!std::isfinite(leaf) || leaf <= 0.0) return in;
   auto out = makeCloud();
-  pcl::VoxelGrid<PointT> vg;
-  vg.setInputCloud(in);
-  vg.setLeafSize(static_cast<float>(leaf), static_cast<float>(leaf),
-                 static_cast<float>(leaf));
-  vg.filter(*out);
+  pcl::VoxelGrid<PointT> filter;
+  filter.setInputCloud(in);
+  filter.setLeafSize(static_cast<float>(leaf), static_cast<float>(leaf),
+                     static_cast<float>(leaf));
+  filter.filter(*out);
   return out;
 }
 
-CloudPtr heightBandFilter(const CloudPtr& in, double z_min, double z_max) {
-  auto out = makeCloud();
-  out->reserve(in->size());
-  for (const auto& p : in->points) {
-    if (p.z >= z_min && p.z <= z_max) out->push_back(p);
+CloudPtr removeIsolatedPoints(const CloudPtr& in, double radius, int min_neighbors,
+                              CloudPtr& rejected) {
+  if (!std::isfinite(radius) || radius <= 0.0 || min_neighbors < 1) {
+    throw std::invalid_argument("孤立点滤波参数无效");
   }
-  return out;
-}
-
-// 体素切块取低分位地面候选
-static CloudPtr extractVoxelGroundCandidates(const CloudPtr& in, double voxel_xy,
-                                             double low_percentile,
-                                             int min_pts) {
+  rejected = makeCloud();
   if (!in || in->empty()) return makeCloud();
-  double ox = std::numeric_limits<double>::max();
-  double oy = std::numeric_limits<double>::max();
-  for (const auto& p : in->points) {
-    ox = std::min(ox, static_cast<double>(p.x));
-    oy = std::min(oy, static_cast<double>(p.y));
-  }
-  std::unordered_map<long long, std::vector<int>> buckets;
-  buckets.reserve(in->size() / 4 + 1);
-  for (int i = 0; i < static_cast<int>(in->size()); ++i) {
-    const auto& p = in->points[i];
-    long long cx = static_cast<long long>(std::floor((p.x - ox) / voxel_xy));
-    long long cy = static_cast<long long>(std::floor((p.y - oy) / voxel_xy));
-    buckets[(cy << 32) ^ (cx & 0xffffffffLL)].push_back(i);
-  }
-  auto cand = makeCloud();
-  for (auto& kv : buckets) {
-    auto& ids = kv.second;
-    if (static_cast<int>(ids.size()) < min_pts) continue;
-    std::vector<float> zs;
-    zs.reserve(ids.size());
-    for (int id : ids) zs.push_back(in->points[id].z);
-    std::sort(zs.begin(), zs.end());
-    size_t k = static_cast<size_t>(zs.size() * low_percentile / 100.0);
-    if (k >= zs.size()) k = zs.size() - 1;
-    float zthr = zs[k] + 0.05f;
-    for (int id : ids) {
-      if (in->points[id].z <= zthr) cand->push_back(in->points[id]);
-    }
-  }
-  return cand;
-}
-
-Plane estimateLocalGroundPlane(const CloudPtr& in, const GroundOptions& opt,
-                               CloudPtr* candidates_out) {
-  auto cand =
-      extractVoxelGroundCandidates(in, opt.voxel_xy, opt.low_percentile, 5);
-  if (candidates_out) *candidates_out = cand;
-  if (cand->size() < 3) {
-    Plane pl;
-    pl.c = 0.0;
-    return pl;
-  }
-  std::mt19937 rng(0);
-  std::uniform_int_distribution<int> dist(0, static_cast<int>(cand->size()) - 1);
-  int best_count = -1;
-  Plane best;
-  best.c = cand->points[cand->size() / 2].z;
-  const int iters = 300;
-  for (int it = 0; it < iters; ++it) {
-    int i = dist(rng), j = dist(rng), k = dist(rng);
-    if (i == j || j == k || i == k) continue;
-    const auto& p0 = cand->points[i];
-    const auto& p1 = cand->points[j];
-    const auto& p2 = cand->points[k];
-    double v1x = p1.x - p0.x, v1y = p1.y - p0.y, v1z = p1.z - p0.z;
-    double v2x = p2.x - p0.x, v2y = p2.y - p0.y, v2z = p2.z - p0.z;
-    double nx = v1y * v2z - v1z * v2y;
-    double ny = v1z * v2x - v1x * v2z;
-    double nz = v1x * v2y - v1y * v2x;
-    double nn = std::sqrt(nx * nx + ny * ny + nz * nz);
-    if (nn < 1e-12) continue;
-    if (std::fabs(nz) / nn < opt.min_normal_z) continue;
-    double a = -nx / nz, b = -ny / nz;
-    double c = p0.z - a * p0.x - b * p0.y;
-    int count = 0;
-    for (const auto& p : cand->points) {
-      if (std::fabs(a * p.x + b * p.y + c - p.z) < opt.inlier_threshold)
-        ++count;
-    }
-    if (count > best_count) {
-      best_count = count;
-      best.a = a;
-      best.b = b;
-      best.c = c;
-      best.inlier_ratio = static_cast<double>(count) / cand->size();
-    }
-  }
-  return best;
-}
-
-CloudPtr normalizeGroundToZero(const CloudPtr& in, const Plane& plane,
-                               bool local_min, double cell) {
-  auto out = makeCloud();
-  out->reserve(in->size());
-  std::unordered_map<long long, float> cell_min;
-  if (local_min && cell > 0) {
-    double ox = 0, oy = 0;
-    bool first = true;
-    for (const auto& p : in->points) {
-      if (first) {
-        ox = p.x;
-        oy = p.y;
-        first = false;
-      } else {
-        ox = std::min(ox, static_cast<double>(p.x));
-        oy = std::min(oy, static_cast<double>(p.y));
+  auto filtered = makeCloud();
+  pcl::RadiusOutlierRemoval<PointT> filter(true);
+  filter.setInputCloud(in);
+  filter.setRadiusSearch(radius);
+  filter.setMinNeighborsInRadius(min_neighbors);
+  filter.filter(*filtered);
+  const auto removed = filter.getRemovedIndices();
+  rejected->reserve(removed ? removed->size() : 0U);
+  if (removed) {
+    for (int index : *removed) {
+      if (index >= 0 && static_cast<std::size_t>(index) < in->size()) {
+        rejected->push_back(in->points[static_cast<std::size_t>(index)]);
       }
     }
-    for (const auto& p : in->points) {
-      long long cx = static_cast<long long>(std::floor((p.x - ox) / cell));
-      long long cy = static_cast<long long>(std::floor((p.y - oy) / cell));
-      long long key = (cy << 32) ^ (cx & 0xffffffffLL);
-      auto it = cell_min.find(key);
-      if (it == cell_min.end() || p.z < it->second) cell_min[key] = p.z;
-    }
-    for (const auto& p : in->points) {
-      long long cx = static_cast<long long>(std::floor((p.x - ox) / cell));
-      long long cy = static_cast<long long>(std::floor((p.y - oy) / cell));
-      long long key = (cy << 32) ^ (cx & 0xffffffffLL);
-      double g = plane.a * p.x + plane.b * p.y + plane.c;
-      float lm = cell_min[key];
-      if (lm < g) g = lm;
-      PointT q = p;
-      q.z = static_cast<float>(p.z - g);
-      out->push_back(q);
-    }
-    return out;
   }
-  for (const auto& p : in->points) {
-    double g = plane.a * p.x + plane.b * p.y + plane.c;
-    PointT q = p;
-    q.z = static_cast<float>(p.z - g);
-    out->push_back(q);
-  }
-  return out;
+  return filtered;
 }
 
-Costmap buildRegionalCostmap(const CloudPtr& pts, const Vehicle& veh,
-                             double resolution, int min_points) {
-  Costmap cm;
-  cm.resolution = resolution;
-  if (!pts || pts->empty()) return cm;
-  double minx = pts->points[0].x, maxx = minx;
-  double miny = pts->points[0].y, maxy = miny;
-  for (const auto& p : pts->points) {
-    minx = std::min(minx, static_cast<double>(p.x));
-    maxx = std::max(maxx, static_cast<double>(p.x));
-    miny = std::min(miny, static_cast<double>(p.y));
-    maxy = std::max(maxy, static_cast<double>(p.y));
+GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options) {
+  if (!std::isfinite(options.voxel_xy) || options.voxel_xy <= 0.0 ||
+      !std::isfinite(options.inlier_threshold) || options.inlier_threshold <= 0.0 ||
+      !std::isfinite(options.classification_threshold) ||
+      options.classification_threshold <= 0.0 ||
+      options.classification_threshold > options.inlier_threshold ||
+      !std::isfinite(options.min_inlier_ratio) || options.min_inlier_ratio <= 0.0 ||
+      options.min_inlier_ratio > 1.0 || !std::isfinite(options.min_coverage_ratio) ||
+      options.min_coverage_ratio <= 0.0 || options.min_coverage_ratio > 1.0 ||
+      !std::isfinite(options.cluster_tolerance) || options.cluster_tolerance <= 0.0 ||
+      options.min_inliers < 3 || !std::isfinite(options.max_rms) ||
+      options.max_rms < 0.0 || options.min_normal_z <= 0.0 ||
+      options.min_normal_z > 1.0) {
+    throw std::invalid_argument("局部地面参数无效");
   }
-  cm.origin_x = minx - resolution;
-  cm.origin_y = miny - resolution;
-  cm.cols = std::max(1, static_cast<int>(std::ceil((maxx - cm.origin_x) / resolution)) + 1);
-  cm.rows = std::max(1, static_cast<int>(std::ceil((maxy - cm.origin_y) / resolution)) + 1);
-  cm.region.assign(static_cast<size_t>(cm.rows) * cm.cols, 0);
-  cm.lethal.assign(cm.region.size(), 0);
 
-  const double low_h = 0.30;
-  const double lethal_h = veh.lethalHeight();
-  std::vector<int> c_low(cm.region.size(), 0), c_mid(cm.region.size(), 0),
-      c_high(cm.region.size(), 0);
-  for (const auto& p : pts->points) {
-    int r, c;
-    cm.worldToCell(p.x, p.y, r, c);
-    if (!cm.inBounds(r, c)) continue;
-    int id = cm.index(r, c);
-    if (p.z >= -0.05 && p.z < low_h) ++c_low[id];
-    else if (p.z >= low_h && p.z <= lethal_h) ++c_mid[id];
-    else if (p.z > lethal_h && p.z <= lethal_h + 1.5) ++c_high[id];
+  GroundResult result;
+  if (!cloud || cloud->empty()) return result;
+  const Bounds bounds = cloudBounds(cloud);
+  if (!bounds.valid) return result;
+
+  std::unordered_map<BucketKey, std::vector<int>> buckets;
+  buckets.reserve(cloud->size() / 32U + 1U);
+  for (std::size_t i = 0; i < cloud->size(); ++i) {
+    const auto& point = cloud->points[i];
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.z)) {
+      continue;
+    }
+    const int x = static_cast<int>(
+        std::floor((static_cast<double>(point.x) - bounds.min_x) / options.voxel_xy));
+    const int y = static_cast<int>(
+        std::floor((static_cast<double>(point.y) - bounds.min_y) / options.voxel_xy));
+    buckets[bucketKey(x, y)].push_back(static_cast<int>(i));
   }
-  for (int i = 0; i < static_cast<int>(cm.region.size()); ++i) {
-    bool has_near = (c_low[i] + c_mid[i]) >= min_points;
-    bool mid = c_mid[i] >= min_points;
-    bool low = c_low[i] >= min_points;
-    bool high = c_high[i] >= min_points;
-    if (mid || (low && high) || (low && has_near)) {
-      cm.lethal[i] = 1;
-      cm.region[i] = 2;
-    } else if (low) {
-      cm.lethal[i] = 1;
-      cm.region[i] = 1;
-    } else if (high && !has_near) {
-      cm.region[i] = 3;  // 可穿越高空
+
+  std::vector<BucketKey> keys;
+  keys.reserve(buckets.size());
+  for (const auto& bucket : buckets) keys.push_back(bucket.first);
+  std::sort(keys.begin(), keys.end());
+
+  result.candidates->reserve(cloud->size() / 3U);
+  result.ground->reserve(cloud->size() / 2U);
+  result.obstacles->reserve(cloud->size() / 4U);
+  result.relative->reserve(cloud->size() / 4U);
+  const double percentile = std::clamp(options.low_percentile, 0.0, 100.0);
+  const float candidate_band = static_cast<float>(
+      std::min(0.05, std::max(0.01, options.inlier_threshold * 0.5)));
+  const auto selectPlane = [&](const LocalPlane& patch, const std::vector<int>& ids,
+                               BucketKey key, double attempt_percentile,
+                               const CloudPtr& candidate_output,
+                               std::vector<int>& selected_inliers) {
+    std::vector<float> heights;
+    heights.reserve(ids.size());
+    for (int id : ids) heights.push_back(cloud->points[static_cast<std::size_t>(id)].z);
+    std::sort(heights.begin(), heights.end());
+    const double clamped_percentile = std::clamp(attempt_percentile, 0.0, 100.0);
+    const std::size_t q = static_cast<std::size_t>(std::floor(
+        clamped_percentile * static_cast<double>(heights.size() - 1) / 100.0));
+    const float threshold = heights[q] + candidate_band;
+    std::vector<int> low_candidates;
+    low_candidates.reserve(ids.size() / 3U + 1U);
+    for (int id : ids) {
+      const auto& point = cloud->points[static_cast<std::size_t>(id)];
+      if (point.z <= threshold) low_candidates.push_back(id);
+    }
+    if (candidate_output) {
+      for (int id : low_candidates) {
+        candidate_output->push_back(cloud->points[static_cast<std::size_t>(id)]);
+      }
+    }
+    Plane selected;
+    selected_inliers.clear();
+    const auto clusters = connectedCandidateClusters(
+        *cloud, low_candidates, options.cluster_tolerance, options.min_inliers);
+    double selected_height = std::numeric_limits<double>::infinity();
+    for (std::size_t cluster_id = 0; cluster_id < clusters.size(); ++cluster_id) {
+      std::vector<int> trial_inliers;
+      Plane trial = fitPatchPlane(
+          *cloud, clusters[cluster_id], options,
+          static_cast<std::uint32_t>(key ^ (key >> 32U) ^
+                                     (0x9e3779b9U + static_cast<std::uint32_t>(cluster_id))),
+          trial_inliers);
+      if (!trial.valid || xyCoverageRatio(*cloud, trial_inliers, patch.x, patch.y,
+                                          patch.size, options.cluster_tolerance) <
+                              options.min_coverage_ratio) {
+        continue;
+      }
+      const double height = trial.height(patch.x + patch.size * 0.5,
+                                         patch.y + patch.size * 0.5);
+      if (!selected.valid || height < selected_height - 1e-9 ||
+          (std::fabs(height - selected_height) <= 1e-9 &&
+           trial_inliers.size() > selected_inliers.size())) {
+        selected = trial;
+        selected_inliers = std::move(trial_inliers);
+        selected_height = height;
+      }
+    }
+    return selected;
+  };
+
+  std::vector<const std::vector<int>*> ids_by_patch;
+  ids_by_patch.reserve(keys.size());
+  std::vector<std::vector<int>> inliers_by_patch;
+  inliers_by_patch.reserve(keys.size());
+
+  for (BucketKey key : keys) {
+    const auto bucket_it = buckets.find(key);
+    const auto& ids = bucket_it->second;
+    const int bx = static_cast<int>(static_cast<std::uint32_t>(key));
+    const int by = static_cast<int>(key >> 32U);
+    LocalPlane patch;
+    patch.x = bounds.min_x + static_cast<double>(bx) * options.voxel_xy;
+    patch.y = bounds.min_y + static_cast<double>(by) * options.voxel_xy;
+    patch.size = options.voxel_xy;
+    patch.points = static_cast<int>(ids.size());
+    std::vector<int> inliers;
+    // 调试阶段保留首次（用户配置）低位候选；初次成功块的处理完全不变。
+    patch.plane = selectPlane(patch, ids, key, percentile, result.candidates, inliers);
+    patch.inliers = static_cast<int>(inliers.size());
+    result.patches.push_back(patch);
+    ids_by_patch.push_back(&ids);
+    inliers_by_patch.push_back(std::move(inliers));
+  }
+
+  // 先固定首次拟合得到的锚点。回收面永远不会参与锚点的可用性判断。
+  const PatchIndex patch_index = makePatchIndex(result.patches, bounds, options.voxel_xy);
+  const std::vector<std::uint8_t> usable_anchor = usableAnchorPatches(
+      result.patches, patch_index, bounds, options);
+  for (std::size_t patch_id = 0; patch_id < result.patches.size(); ++patch_id) {
+    auto& patch = result.patches[patch_id];
+    if (patch.plane.valid) continue;
+    const auto& ids = *ids_by_patch[patch_id];
+    for (double recovery_percentile : {percentile / 3.0, percentile / 6.0}) {
+      if (recovery_percentile <= 0.0) continue;
+      std::vector<int> recovered_inliers;
+      const Plane recovered_plane = selectPlane(
+          patch, ids, keys[patch_id], recovery_percentile, CloudPtr{}, recovered_inliers);
+      if (!recovered_plane.valid) continue;
+      LocalPlane recovered = patch;
+      recovered.plane = recovered_plane;
+      recovered.inliers = static_cast<int>(recovered_inliers.size());
+      recovered.recovered = true;
+      if (!hasContinuousAnchor(recovered, patch_index, result.patches, usable_anchor,
+                               bounds, options)) {
+        continue;
+      }
+      patch = std::move(recovered);
+      inliers_by_patch[patch_id] = std::move(recovered_inliers);
+      break;
     }
   }
-  // 膨胀
-  double infl = veh.inflationRadius();
-  int rad = static_cast<int>(std::ceil(infl / resolution));
-  if (rad > 0) {
-    std::vector<uint8_t> infl_mask(cm.region.size(), 0);
-    for (int r = 0; r < cm.rows; ++r) {
-      for (int c = 0; c < cm.cols; ++c) {
-        if (!cm.lethal[cm.index(r, c)]) continue;
-        for (int dr = -rad; dr <= rad; ++dr) {
-          for (int dc = -rad; dc <= rad; ++dc) {
-            if (dr * dr + dc * dc > rad * rad) continue;
-            int rr = r + dr, cc = c + dc;
-            if (cm.inBounds(rr, cc)) infl_mask[cm.index(rr, cc)] = 1;
+
+  // 局部面只读初次严格种子和这一次 RANSAC 支持内点，后续分类不会反向扩张它。
+  for (std::size_t patch_id = 0; patch_id < result.patches.size(); ++patch_id) {
+    auto& patch = result.patches[patch_id];
+    if (!patch.plane.valid) continue;
+    buildLocalSurfaceRegion(patch, *cloud, *ids_by_patch[patch_id],
+                            inliers_by_patch[patch_id], options);
+  }
+
+  // 回收验收完成后才分割原始点；未连接锚点的块仍完整保留为障碍/待定实体。
+  for (std::size_t patch_id = 0; patch_id < result.patches.size(); ++patch_id) {
+    const auto& patch = result.patches[patch_id];
+    const auto& ids = *ids_by_patch[patch_id];
+    if (!patch.plane.valid) {
+      // 无法验证的局部块不能悄悄消失；保留原始点供调试窗口标红。
+      for (int id : ids) {
+        const auto& point = cloud->points[static_cast<std::size_t>(id)];
+        result.obstacles->push_back(point);
+        PointT rejected = point;
+        rejected.z = std::numeric_limits<float>::quiet_NaN();
+        result.relative->push_back(rejected);
+      }
+      continue;
+    }
+    std::unordered_map<int, std::uint8_t> strict_seeds;
+    strict_seeds.reserve(inliers_by_patch[patch_id].size());
+    for (int inlier : inliers_by_patch[patch_id]) {
+      const auto& point = cloud->points[static_cast<std::size_t>(inlier)];
+      if (std::fabs(point.z - patch.plane.height(point.x, point.y)) <=
+          options.classification_threshold) {
+        strict_seeds.emplace(inlier, 0);
+      }
+    }
+    for (int id : ids) {
+      const auto& point = cloud->points[static_cast<std::size_t>(id)];
+      const int surface = patch.surfaceIndexAt(point.x, point.y);
+      const bool strict_seed = strict_seeds.find(id) != strict_seeds.end();
+      // 无有效细面时只保留已验证的严格粗RANSAC种子；它是实际观测点，不会
+      // 将无点细格填成自由地面。其余点仍走障碍/待定链路。
+      const double relative = surface >= 0
+                                  ? point.z - patch.height(point.x, point.y, surface)
+                                  : strict_seed
+                                        ? point.z - patch.plane.height(point.x, point.y)
+                                        : missingHeight;
+      if (std::isfinite(relative) &&
+          std::fabs(relative) <= options.classification_threshold) {
+        result.ground->push_back(point);
+      } else {
+        result.obstacles->push_back(point);
+        PointT relative_point = point;
+        relative_point.z = static_cast<float>(relative);
+        result.relative->push_back(relative_point);
+      }
+    }
+  }
+  return result;
+}
+
+Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
+                          const PipelineOptions& options) {
+  if (!std::isfinite(options.resolution) || options.resolution <= 0.0 ||
+      !std::isfinite(options.ground.voxel_xy) || options.ground.voxel_xy <= 0.0 ||
+      !std::isfinite(options.ground.classification_threshold) ||
+      options.ground.classification_threshold <= 0.0 ||
+      options.ground.classification_threshold > options.ground.inlier_threshold ||
+      !std::isfinite(options.ground.support_radius) ||
+      options.ground.support_radius <= 0.0 ||
+      !std::isfinite(options.ground.max_step) || options.ground.max_step < 0.0 ||
+      !std::isfinite(options.obstacle_ground_radius) ||
+      options.obstacle_ground_radius < 0.0 ||
+      options.min_points_per_cell <= 0 || options.min_points_per_cell > 65535 || options.vehicle.length <= 0.0 ||
+      options.vehicle.width <= 0.0 || options.vehicle.height <= 0.0 ||
+      options.vehicle.headroom < 0.0 || options.vehicle.safety_margin < 0.0) {
+    throw std::invalid_argument("代价地图参数无效");
+  }
+
+  Costmap map;
+  map.resolution = options.resolution;
+  const Bounds bounds = cloudBounds(cloud);
+  if (!bounds.valid) {
+    makeUnknownCostmap(map);
+    return map;
+  }
+
+  map.origin_x = bounds.min_x - map.resolution;
+  map.origin_y = bounds.min_y - map.resolution;
+  map.cols = std::max(1, static_cast<int>(
+      std::ceil((bounds.max_x - map.origin_x) / map.resolution)) + 1);
+  map.rows = std::max(1, static_cast<int>(
+      std::ceil((bounds.max_y - map.origin_y) / map.resolution)) + 1);
+  const std::size_t count = static_cast<std::size_t>(map.rows) *
+                            static_cast<std::size_t>(map.cols);
+  if (count > 100000000U) {
+    throw std::runtime_error("代价地图范围过大，请增大分辨率");
+  }
+
+  map.region.assign(count, 5);
+  map.lethal.assign(count, 1);
+  map.inflated.assign(count, 0);
+  map.ground_z.assign(count, missingHeight);
+  map.reference_ground_z.assign(count, missingHeight);
+  map.ceiling_z.assign(count, missingHeight);
+  map.cost.assign(count, 100.0);
+  map.ground_patch.assign(count, -1);
+  map.ground_surface.assign(count, -1);
+  map.layer_mask.assign(count, layerBit(5));
+  map.unclassified.assign(count, 0);
+  map.occupied.assign(count, 0);
+  map.low_points = makeCloud();
+  map.body_points = makeCloud();
+  map.high_points = makeCloud();
+  map.unclassified_points = makeCloud();
+  map.normalized_ground_points = makeCloud();
+  map.removed_ghost_points = makeCloud();
+
+  std::vector<std::uint8_t> supported(count, 0);
+  // 每格高程来自距离最近的真实地面点的模型；绝不由无观测目标格自行补面。
+  std::vector<int>& support_patch = map.ground_patch;
+  std::vector<int>& support_surface = map.ground_surface;
+  std::vector<double> support_distance(count, std::numeric_limits<double>::infinity());
+  const int support_cells = static_cast<int>(
+      std::ceil(options.ground.support_radius / map.resolution));
+  const PatchIndex patch_index = makePatchIndex(
+      ground.patches, bounds, options.ground.voxel_xy);
+  const auto sourcePatchAt = [&](const PointT& point) {
+    const int bx = static_cast<int>(std::floor(
+        (static_cast<double>(point.x) - bounds.min_x) / options.ground.voxel_xy));
+    const int by = static_cast<int>(std::floor(
+        (static_cast<double>(point.y) - bounds.min_y) / options.ground.voxel_xy));
+    // 常规路径直接命中。边界点或外部构造的GroundResult再检查相邻索引，
+    // 仍只在常数个粗块内查找，避免对百万地面点线性扫描所有平面。
+    for (const auto& offset : {std::pair<int, int>{0, 0},
+                               std::pair<int, int>{-1, 0},
+                               std::pair<int, int>{1, 0},
+                               std::pair<int, int>{0, -1},
+                               std::pair<int, int>{0, 1},
+                               std::pair<int, int>{-1, -1},
+                               std::pair<int, int>{-1, 1},
+                               std::pair<int, int>{1, -1},
+                               std::pair<int, int>{1, 1}}) {
+      const auto found = patch_index.find(bucketKey(bx + offset.first, by + offset.second));
+      if (found == patch_index.end()) continue;
+      const auto& patch = ground.patches[found->second];
+      if (point.x >= patch.x - 1e-6F && point.x <= patch.x + patch.size + 1e-6F &&
+          point.y >= patch.y - 1e-6F && point.y <= patch.y + patch.size + 1e-6F) {
+        return static_cast<int>(found->second);
+      }
+    }
+    return -1;
+  };
+  // 建图支撑优先验证两侧已有细面的实际共享边；锚点与回收仍只看原始粗面。
+  const std::vector<std::uint8_t> usable_anchor = usableAnchorPatches(
+      ground.patches, patch_index, bounds, options.ground);
+  std::vector<std::uint8_t> usable_patch = usableAnchorPatches(
+      ground.patches, patch_index, bounds, options.ground, true);
+  for (std::size_t patch_id = 0; patch_id < ground.patches.size(); ++patch_id) {
+    const auto& patch = ground.patches[patch_id];
+    if (!patch.plane.valid || !patch.recovered) continue;
+    if (hasContinuousAnchor(patch, patch_index, ground.patches, usable_anchor,
+                            bounds, options.ground)) {
+      usable_patch[patch_id] = 1;
+    }
+  }
+
+  if (ground.ground) {
+    for (const auto& point : ground.ground->points) {
+      const int source_patch = sourcePatchAt(point);
+      if (source_patch < 0 || !usable_patch[static_cast<std::size_t>(source_patch)]) {
+        continue;
+      }
+      const auto& source_plane = ground.patches[static_cast<std::size_t>(source_patch)];
+      const int source_surface = source_plane.surfaceIndexAt(point.x, point.y);
+      int row = 0;
+      int col = 0;
+      map.worldToCell(point.x, point.y, row, col);
+      for (int dr = -support_cells; dr <= support_cells; ++dr) {
+        for (int dc = -support_cells; dc <= support_cells; ++dc) {
+          const int rr = row + dr;
+          const int cc = col + dc;
+          if (!map.inBounds(rr, cc)) continue;
+          double x = 0.0;
+          double y = 0.0;
+          map.cellToWorld(rr, cc, x, y);
+          const double distance = std::hypot(x - point.x, y - point.y);
+          const std::size_t id = static_cast<std::size_t>(map.index(rr, cc));
+          if (distance <= options.ground.support_radius &&
+              distance < support_distance[id]) {
+            supported[id] = 1;
+            support_distance[id] = distance;
+            support_patch[id] = source_patch;
+            support_surface[id] = source_surface;
           }
         }
       }
     }
-    for (int i = 0; i < static_cast<int>(cm.region.size()); ++i) {
-      if (infl_mask[i] && cm.region[i] == 0) cm.region[i] = 4;
-    }
   }
-  return cm;
-}
 
-std::vector<PathPoint> planGridAStar(const Costmap& cm, double sx, double sy,
-                                     double gx, double gy) {
-  std::vector<PathPoint> path;
-  if (cm.rows <= 0) return path;
-  auto freeCell = [&](int r, int c) {
-    if (!cm.inBounds(r, c)) return false;
-    uint8_t v = cm.region[cm.index(r, c)];
-    return v == 0 || v == 3;
-  };
-  int sr, sc, gr, gc;
-  cm.worldToCell(sx, sy, sr, sc);
-  cm.worldToCell(gx, gy, gr, gc);
-  auto snap = [&](int r, int c) {
-    if (freeCell(r, c)) return std::make_pair(r, c);
-    for (int rad = 1; rad < 30; ++rad) {
-      for (int dr = -rad; dr <= rad; ++dr)
-        for (int dc = -rad; dc <= rad; ++dc) {
-          int rr = r + dr, cc = c + dc;
-          if (freeCell(rr, cc)) return std::make_pair(rr, cc);
-        }
+  for (std::size_t id = 0; id < count; ++id) {
+    const int patch_id = support_patch[id];
+    if (!supported[id] || patch_id < 0 ||
+        static_cast<std::size_t>(patch_id) >= ground.patches.size()) {
+      continue;
     }
-    return std::make_pair(-1, -1);
-  };
-  auto s = snap(sr, sc);
-  auto g = snap(gr, gc);
-  if (s.first < 0 || g.first < 0) return path;
-  const int N = cm.rows * cm.cols;
-  std::vector<float> gcost(N, 1e30f);
-  std::vector<int> parent(N, -1);
-  std::vector<uint8_t> closed(N, 0);
-  auto idx = [&](int r, int c) { return cm.index(r, c); };
-  using Node = std::tuple<float, int, int>;
-  std::priority_queue<Node, std::vector<Node>, std::greater<Node>> open;
-  auto heur = [&](int r, int c) {
-    return static_cast<float>(std::hypot(r - g.first, c - g.second));
-  };
-  gcost[idx(s.first, s.second)] = 0.f;
-  open.emplace(heur(s.first, s.second), s.first, s.second);
-  const int dr8[] = {-1, -1, -1, 0, 0, 1, 1, 1};
-  const int dc8[] = {-1, 0, 1, -1, 1, -1, 0, 1};
-  const float w8[] = {1.414f, 1.f, 1.414f, 1.f, 1.f, 1.414f, 1.f, 1.414f};
-  while (!open.empty()) {
-    auto [f, r, c] = open.top();
-    open.pop();
-    int id = idx(r, c);
-    if (closed[id]) continue;
-    closed[id] = 1;
-    if (r == g.first && c == g.second) {
-      std::vector<std::pair<int, int>> cells;
-      int cur = id;
-      while (cur >= 0) {
-        cells.emplace_back(cur / cm.cols, cur % cm.cols);
-        cur = parent[cur];
-      }
-      std::reverse(cells.begin(), cells.end());
-      for (size_t i = 0; i < cells.size(); ++i) {
-        double x, y;
-        cm.cellToWorld(cells[i].first, cells[i].second, x, y);
-        double yaw = 0.0;
-        if (i + 1 < cells.size()) {
-          double x2, y2;
-          cm.cellToWorld(cells[i + 1].first, cells[i + 1].second, x2, y2);
-          yaw = std::atan2(y2 - y, x2 - x);
-        }
-        path.push_back({x, y, yaw});
-      }
-      return path;
+    const auto& patch = ground.patches[static_cast<std::size_t>(patch_id)];
+    double x = 0.0;
+    double y = 0.0;
+    const int row = static_cast<int>(id / static_cast<std::size_t>(map.cols));
+    const int col = static_cast<int>(id % static_cast<std::size_t>(map.cols));
+    map.cellToWorld(row, col, x, y);
+    // 使用源地面点所属细面（或严格粗种子）外推，不能被目标空细格替换或清除。
+    map.ground_z[id] = patch.heightFromSurface(x, y, support_surface[id]);
+    map.reference_ground_z[id] = map.ground_z[id];
+    map.ceiling_z[id] = std::numeric_limits<double>::infinity();
+    map.region[id] = 0;
+    map.lethal[id] = 0;
+    map.cost[id] = 0.0;
+    map.layer_mask[id] = layerBit(0);
+  }
+
+  // 道路分量只由实际受支撑的地面格组成。相邻局部面只在公共边界高程连续时
+  // 连通；这里不拟合、合并或平滑任何局部平面。
+  std::vector<int> road_component(count, -1);
+  for (std::size_t id = 0; id < count; ++id) {
+    if (support_patch[id] >= 0 && std::isfinite(map.ground_z[id])) {
+      road_component[id] = static_cast<int>(id);
     }
-    for (int k = 0; k < 8; ++k) {
-      int nr = r + dr8[k], nc = c + dc8[k];
-      if (!freeCell(nr, nc)) continue;
-      if (dr8[k] && dc8[k]) {
-        if (!freeCell(r + dr8[k], c) || !freeCell(r, c + dc8[k])) continue;
+  }
+  const auto findRoadRoot = [&](int id) {
+    int root = id;
+    while (road_component[static_cast<std::size_t>(root)] != root) {
+      root = road_component[static_cast<std::size_t>(root)];
+    }
+    while (id != root) {
+      const int parent = road_component[static_cast<std::size_t>(id)];
+      road_component[static_cast<std::size_t>(id)] = root;
+      id = parent;
+    }
+    return root;
+  };
+  const auto connectRoadCells = [&](int first, int second, double boundary_x,
+                                   double boundary_y) {
+    if (road_component[static_cast<std::size_t>(first)] < 0 ||
+        road_component[static_cast<std::size_t>(second)] < 0) {
+      return;
+    }
+    const int first_patch = support_patch[static_cast<std::size_t>(first)];
+    const int second_patch = support_patch[static_cast<std::size_t>(second)];
+    if (first_patch < 0 || second_patch < 0 ||
+        static_cast<std::size_t>(first_patch) >= ground.patches.size() ||
+        static_cast<std::size_t>(second_patch) >= ground.patches.size()) {
+      return;
+    }
+    const auto& first_plane = ground.patches[static_cast<std::size_t>(first_patch)];
+    const auto& second_plane = ground.patches[static_cast<std::size_t>(second_patch)];
+    const double first_height = first_plane.heightFromSurface(
+        boundary_x, boundary_y, support_surface[static_cast<std::size_t>(first)]);
+    const double second_height = second_plane.heightFromSurface(
+        boundary_x, boundary_y, support_surface[static_cast<std::size_t>(second)]);
+    if (!first_plane.plane.valid || !second_plane.plane.valid || !std::isfinite(first_height) ||
+        !std::isfinite(second_height) ||
+        std::fabs(first_height - second_height) > options.ground.max_step) {
+      return;
+    }
+    const int first_root = findRoadRoot(first);
+    const int second_root = findRoadRoot(second);
+    if (first_root != second_root) {
+      road_component[static_cast<std::size_t>(second_root)] = first_root;
+    }
+  };
+  for (int row = 0; row < map.rows; ++row) {
+    for (int col = 0; col < map.cols; ++col) {
+      const int id = map.index(row, col);
+      if (col + 1 < map.cols) {
+        const double boundary_x = map.origin_x + (col + 1) * map.resolution;
+        const double boundary_y = map.origin_y + (row + .5) * map.resolution;
+        connectRoadCells(id, map.index(row, col + 1), boundary_x, boundary_y);
       }
-      float ng = gcost[id] + w8[k];
-      int nid = idx(nr, nc);
-      if (ng < gcost[nid]) {
-        gcost[nid] = ng;
-        parent[nid] = id;
-        open.emplace(ng + heur(nr, nc), nr, nc);
+      if (row + 1 < map.rows) {
+        const double boundary_x = map.origin_x + (col + .5) * map.resolution;
+        const double boundary_y = map.origin_y + (row + 1) * map.resolution;
+        connectRoadCells(id, map.index(row + 1, col), boundary_x, boundary_y);
       }
     }
   }
-  return path;
+  for (std::size_t id = 0; id < count; ++id) {
+    if (road_component[id] >= 0) road_component[id] = findRoadRoot(static_cast<int>(id));
+  }
+
+  const int minimum_points = std::max(1, options.min_points_per_cell);
+  std::vector<std::uint16_t> low(count, 0);
+  std::vector<std::uint16_t> body(count, 0);
+  std::vector<std::uint16_t> high(count, 0);
+  const auto add = [minimum_points](std::uint16_t& value) {
+    if (value < static_cast<std::uint16_t>(std::min(minimum_points, 65535))) {
+      ++value;
+    }
+  };
+  const double low_height = 0.30;
+  const double clearance = options.vehicle.lethalHeight();
+  const double reference_padding = .5 * std::hypot(map.resolution, map.resolution);
+  const auto localPatchAt = [&](const PointT& point) {
+    const int bx = static_cast<int>(std::floor(
+        (static_cast<double>(point.x) - bounds.min_x) / options.ground.voxel_xy));
+    const int by = static_cast<int>(std::floor(
+        (static_cast<double>(point.y) - bounds.min_y) / options.ground.voxel_xy));
+    const auto found = patch_index.find(bucketKey(bx, by));
+    if (found == patch_index.end() || !usable_patch[found->second]) return -1;
+    return static_cast<int>(found->second);
+  };
+  struct ReferenceCandidate {
+    int component = -1;
+    int patch = -1;
+    int support = -1;
+    int surface = -1;
+    double distance = std::numeric_limits<double>::infinity();
+  };
+  struct ReferenceChoice {
+    bool has_candidate = false;
+    bool valid = false;
+    bool needs_point_check = false;
+    int patch = -1;
+    int support = -1;
+    int surface = -1;
+    double distance = std::numeric_limits<double>::infinity();
+  };
+  std::unordered_map<BucketKey, ReferenceChoice> reference_cache;
+  reference_cache.reserve(std::min<std::size_t>(count / 16U + 1U, 1048576U));
+  const auto referenceCacheKey = [](int id, int local_patch) {
+    return (static_cast<BucketKey>(static_cast<std::uint32_t>(id)) << 32U) |
+           static_cast<std::uint32_t>(local_patch + 1);
+  };
+  const auto selectReference = [&](double query_x, double query_y, int row, int col,
+                                   double radius) {
+    ReferenceChoice choice;
+    const int cells = static_cast<int>(std::ceil(radius / map.resolution));
+    std::vector<ReferenceCandidate> candidates;
+    for (int dr = -cells; dr <= cells; ++dr) {
+      for (int dc = -cells; dc <= cells; ++dc) {
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (!map.inBounds(rr, cc)) continue;
+        const int support = map.index(rr, cc);
+        const int component = road_component[static_cast<std::size_t>(support)];
+        const int patch = support_patch[static_cast<std::size_t>(support)];
+        const int surface_id = support_surface[static_cast<std::size_t>(support)];
+        if (component < 0 || patch < 0 ||
+            static_cast<std::size_t>(patch) >= ground.patches.size()) {
+          continue;
+        }
+        double support_x = 0.0;
+        double support_y = 0.0;
+        map.cellToWorld(rr, cc, support_x, support_y);
+        const double candidate_distance = std::hypot(support_x - query_x, support_y - query_y);
+        if (candidate_distance > radius) continue;
+        const auto& surface = ground.patches[static_cast<std::size_t>(patch)];
+        const double candidate_height = surface.heightFromSurface(query_x, query_y, surface_id);
+        if (!surface.plane.valid ||
+            !std::isfinite(candidate_height)) continue;
+        auto found = std::find_if(candidates.begin(), candidates.end(),
+                                  [component](const ReferenceCandidate& candidate) {
+                                    return candidate.component == component;
+                                  });
+        if (found == candidates.end()) {
+          candidates.push_back({component, patch, support, surface_id, candidate_distance});
+        } else if (candidate_distance < found->distance) {
+          *found = {component, patch, support, surface_id, candidate_distance};
+        }
+      }
+    }
+    if (candidates.empty()) return choice;
+    choice.has_candidate = true;
+    const auto best = std::min_element(candidates.begin(), candidates.end(),
+                                       [](const ReferenceCandidate& left,
+                                          const ReferenceCandidate& right) {
+                                         return left.distance < right.distance;
+                                       });
+    const auto& best_plane = ground.patches[static_cast<std::size_t>(best->patch)];
+    const double best_height = best_plane.heightFromSurface(
+        query_x, query_y, best->surface);
+    const double tie_distance = std::max(map.resolution, 1e-6);
+    const double cache_distance_uncertainty = std::hypot(map.resolution, map.resolution);
+    for (const auto& candidate : candidates) {
+      if (candidate.component == best->component) continue;
+      if (candidate.distance <= best->distance + tie_distance +
+                                    cache_distance_uncertainty) {
+        // 格心到任意点最多相差半格对角线；近边界格按真实点位复核。
+        choice.needs_point_check = true;
+      }
+      if (candidate.distance > best->distance + tie_distance) continue;
+      const auto& plane = ground.patches[static_cast<std::size_t>(candidate.patch)];
+      const double height = plane.heightFromSurface(query_x, query_y, candidate.surface);
+      if (!std::isfinite(height) || !std::isfinite(best_height) ||
+          std::fabs(height - best_height) > options.ground.max_step) {
+        return choice;
+      }
+    }
+    choice.valid = std::isfinite(best_height);
+    choice.patch = best->patch;
+    choice.support = best->support;
+    choice.surface = best->surface;
+    choice.distance = best->distance;
+    return choice;
+  };
+  const auto findReferenceGround = [&](const PointT& point, int row, int col,
+                                        double& reference, double& distance) {
+    const int local_patch = localPatchAt(point);
+    const int id = map.index(row, col);
+    const int direct_patch = support_patch[static_cast<std::size_t>(id)];
+    if (local_patch >= 0 && direct_patch == local_patch &&
+        std::isfinite(map.ground_z[static_cast<std::size_t>(id)])) {
+      const auto& plane = ground.patches[static_cast<std::size_t>(direct_patch)];
+      reference = plane.heightFromSurface(
+          point.x, point.y, support_surface[static_cast<std::size_t>(id)]);
+      distance = 0.0;
+      return plane.plane.valid && std::isfinite(reference);
+    }
+    const BucketKey key = referenceCacheKey(id, local_patch);
+    auto cached = reference_cache.find(key);
+    if (cached == reference_cache.end()) {
+      double center_x = 0.0;
+      double center_y = 0.0;
+      map.cellToWorld(row, col, center_x, center_y);
+      cached = reference_cache.emplace(
+          key, selectReference(center_x, center_y, row, col,
+                               options.obstacle_ground_radius + reference_padding)).first;
+    }
+    ReferenceChoice choice = cached->second;
+    if (!choice.has_candidate) return false;
+    if (!choice.valid || choice.needs_point_check) {
+      // 格心恰在双道路边界时，按真实点位复核，避免缓存把一整格误判为歧义。
+      choice = selectReference(point.x, point.y, row, col, options.obstacle_ground_radius);
+    } else {
+      double support_x = 0.0;
+      double support_y = 0.0;
+      const int support_row = choice.support / map.cols;
+      const int support_col = choice.support % map.cols;
+      map.cellToWorld(support_row, support_col, support_x, support_y);
+      const double exact_distance = std::hypot(support_x - point.x, support_y - point.y);
+      if (exact_distance > options.obstacle_ground_radius) {
+        // 格心的扩展半径只用于缓存；真实障碍点始终严格受公开半径限制。
+        choice = selectReference(point.x, point.y, row, col, options.obstacle_ground_radius);
+      } else {
+        choice.distance = exact_distance;
+      }
+    }
+    if (!choice.valid || choice.patch < 0 ||
+        static_cast<std::size_t>(choice.patch) >= ground.patches.size()) {
+      return false;
+    }
+    const auto& plane = ground.patches[static_cast<std::size_t>(choice.patch)];
+    reference = plane.heightFromSurface(point.x, point.y, choice.surface);
+    distance = choice.distance;
+    return plane.plane.valid && std::isfinite(reference) &&
+           distance <= options.obstacle_ground_radius;
+  };
+
+  enum class ObstacleBand { outside, residual, pending, low, body, high };
+  struct PendingObservation {
+    PointT point;
+    // 必须按该格实际地面来源在点位重新求高程，不能拿格心或墙体参考代替。
+    double relative = missingHeight;
+  };
+  std::unordered_map<int, std::vector<PendingObservation>> pending_by_cell;
+  pending_by_cell.reserve(std::min<std::size_t>(count / 32U + 1U, 1048576U));
+  std::vector<double> reference_distance(count,
+                                         std::numeric_limits<double>::infinity());
+  for (std::size_t id = 0; id < count; ++id) {
+    if (std::isfinite(map.ground_z[id])) reference_distance[id] = 0.0;
+  }
+  const auto classifyObstacle = [&](const PointT& point, int& id,
+                                    double& reference, double& distance) {
+    int row = 0;
+    int col = 0;
+    map.worldToCell(point.x, point.y, row, col);
+    if (!map.inBounds(row, col)) return ObstacleBand::outside;
+    id = map.index(row, col);
+    reference = missingHeight;
+    distance = std::numeric_limits<double>::infinity();
+    if (!findReferenceGround(point, row, col, reference, distance)) {
+      return ObstacleBand::pending;
+    }
+    const double relative_height = point.z - reference;
+    if (!std::isfinite(relative_height)) return ObstacleBand::pending;
+    // 只有紧贴可信局部面的残差才回归地面，不构成已观测实体。
+    if (std::fabs(relative_height) <= options.ground.classification_threshold) {
+      return ObstacleBand::residual;
+    }
+    if (relative_height < 0.0) return ObstacleBand::pending;
+    if (relative_height < low_height) return ObstacleBand::low;
+    if (relative_height <= clearance) return ObstacleBand::body;
+    return ObstacleBand::high;
+  };
+  const auto markPending = [&](int id, const PointT& point) {
+    const std::size_t index = static_cast<std::size_t>(id);
+    double relative = missingHeight;
+    const int patch_id = support_patch[index];
+    const int surface_id = support_surface[index];
+    if (patch_id >= 0 && static_cast<std::size_t>(patch_id) < ground.patches.size()) {
+      const auto& patch = ground.patches[static_cast<std::size_t>(patch_id)];
+      const double ground_height = patch.heightFromSurface(point.x, point.y, surface_id);
+      if (patch.plane.valid && std::isfinite(ground_height)) {
+        relative = point.z - ground_height;
+      }
+    }
+    pending_by_cell[id].push_back({point, relative});
+    map.occupied[index] = 1;
+    map.unclassified[index] = 1;
+  };
+  if (ground.obstacles) {
+    for (const auto& point : ground.obstacles->points) {
+      int id = -1;
+      double reference = missingHeight;
+      double distance = std::numeric_limits<double>::infinity();
+      const ObstacleBand band = classifyObstacle(point, id, reference, distance);
+      if (band == ObstacleBand::outside) continue;
+      if (std::isfinite(reference) &&
+          distance < reference_distance[static_cast<std::size_t>(id)]) {
+        map.reference_ground_z[static_cast<std::size_t>(id)] = reference;
+        reference_distance[static_cast<std::size_t>(id)] = distance;
+      }
+      if (band == ObstacleBand::residual) continue;
+      if (band == ObstacleBand::pending) {
+        markPending(id, point);
+        continue;
+      }
+      map.occupied[static_cast<std::size_t>(id)] = 1;
+      if (band == ObstacleBand::low) {
+        add(low[static_cast<std::size_t>(id)]);
+      } else if (band == ObstacleBand::body) {
+        add(body[static_cast<std::size_t>(id)]);
+      } else {
+        add(high[static_cast<std::size_t>(id)]);
+      }
+    }
+  }
+
+  for (std::size_t id = 0; id < count; ++id) {
+    if (low[id] >= minimum_points) map.layer_mask[id] |= layerBit(2);
+    if (body[id] >= minimum_points) map.layer_mask[id] |= layerBit(1);
+    if (high[id] >= minimum_points) map.layer_mask[id] |= layerBit(3);
+  }
+
+  if (ground.obstacles) {
+    for (const auto& point : ground.obstacles->points) {
+      int id = -1;
+      double reference = missingHeight;
+      double distance = std::numeric_limits<double>::infinity();
+      const ObstacleBand band = classifyObstacle(point, id, reference, distance);
+      if (band == ObstacleBand::outside || band == ObstacleBand::residual ||
+          band == ObstacleBand::pending) {
+        continue;
+      }
+      const std::size_t index = static_cast<std::size_t>(id);
+      const bool accepted =
+          (band == ObstacleBand::low && low[index] >= minimum_points) ||
+          (band == ObstacleBand::body && body[index] >= minimum_points) ||
+          (band == ObstacleBand::high && high[index] >= minimum_points);
+      if (!accepted) {
+        markPending(id, point);
+      } else {
+        double& ceiling = map.ceiling_z[index];
+        if (!std::isfinite(ceiling) || point.z < ceiling) ceiling = point.z;
+        if (band == ObstacleBand::low) {
+          map.low_points->push_back(point);
+        } else if (band == ObstacleBand::body) {
+          map.body_points->push_back(point);
+        } else {
+          map.high_points->push_back(point);
+        }
+      }
+    }
+  }
+
+  for (std::size_t id = 0; id < count; ++id) {
+    if (map.occupied[id] != 0) map.layer_mask[id] &= static_cast<std::uint8_t>(~layerBit(5));
+    if (map.unclassified[id] != 0) map.layer_mask[id] |= layerBit(7);
+  }
+
+  if (options.enable_terrain_limits) {
+    for (int row = 0; row < map.rows; ++row) {
+      for (int col = 0; col < map.cols; ++col) {
+        const int id = map.index(row, col);
+        const double z = map.ground_z[static_cast<std::size_t>(id)];
+        if (!std::isfinite(z)) continue;
+        for (const auto& offset : {std::pair<int, int>{0, 1},
+                                   std::pair<int, int>{1, 0}}) {
+          const int rr = row + offset.first;
+          const int cc = col + offset.second;
+          if (!map.inBounds(rr, cc)) continue;
+          const int other = map.index(rr, cc);
+          const double other_z = map.ground_z[static_cast<std::size_t>(other)];
+          if (std::isfinite(other_z) &&
+              std::fabs(z - other_z) > options.ground.max_step) {
+            map.layer_mask[static_cast<std::size_t>(id)] |= layerBit(6);
+            map.layer_mask[static_cast<std::size_t>(other)] |= layerBit(6);
+          }
+        }
+      }
+    }
+  }
+
+  // 仅规范已有真实地面支撑格上的少量近地待定观测。这里不拟合新面、不改
+  // ground_z/来源、不向相邻无支撑格传播；待定格先按完整连通分量审核，避免
+  // 从大面积灰区中挑出少量点绕过保守判定。
+  const double normalize_depth = std::min(options.ground.inlier_threshold, 0.12);
+  const double ghost_depth = std::min({options.ground.max_step,
+                                       options.ground.inlier_threshold +
+                                           options.ground.classification_threshold,
+                                       0.18});
+  std::unordered_set<int> visited_pending;
+  std::unordered_set<int> normalized_cells;
+  std::unordered_set<int> removed_ghost_cells;
+  visited_pending.reserve(pending_by_cell.size());
+  normalized_cells.reserve(pending_by_cell.size());
+  removed_ghost_cells.reserve(pending_by_cell.size());
+  const auto reliableRoadNeighbourCount = [&](int id, int component_id) {
+    const int row = id / map.cols;
+    const int col = id % map.cols;
+    int reliable = 0;
+    for (int dr = -1; dr <= 1; ++dr) {
+      for (int dc = -1; dc <= 1; ++dc) {
+        if (dr == 0 && dc == 0) continue;
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (!map.inBounds(rr, cc)) continue;
+        const std::size_t neighbour = static_cast<std::size_t>(map.index(rr, cc));
+        if (map.unclassified[neighbour] != 0 || !std::isfinite(map.ground_z[neighbour]) ||
+            map.ground_patch[neighbour] < 0 || road_component[neighbour] != component_id ||
+            low[neighbour] != 0 || body[neighbour] != 0 ||
+            (map.layer_mask[neighbour] & layerBit(6)) != 0) {
+          continue;
+        }
+        ++reliable;
+      }
+    }
+    return reliable;
+  };
+  for (const auto& entry : pending_by_cell) {
+    const int start = entry.first;
+    if (visited_pending.find(start) != visited_pending.end()) continue;
+    std::vector<int> component_cells;
+    std::vector<int> queue{start};
+    visited_pending.emplace(start);
+    for (std::size_t head = 0; head < queue.size(); ++head) {
+      const int current = queue[head];
+      component_cells.push_back(current);
+      const int row = current / map.cols;
+      const int col = current % map.cols;
+      for (int dr = -1; dr <= 1; ++dr) {
+        for (int dc = -1; dc <= 1; ++dc) {
+          if (dr == 0 && dc == 0) continue;
+          const int rr = row + dr;
+          const int cc = col + dc;
+          if (!map.inBounds(rr, cc)) continue;
+          const int next = map.index(rr, cc);
+          if (pending_by_cell.find(next) == pending_by_cell.end() ||
+              !visited_pending.emplace(next).second) {
+            continue;
+          }
+          queue.push_back(next);
+        }
+      }
+    }
+
+    bool normalize = component_cells.size() <= 4U;
+    std::size_t point_count = 0;
+    int road_id = -1;
+    for (int id : component_cells) {
+      const std::size_t index = static_cast<std::size_t>(id);
+      const auto observations = pending_by_cell.find(id);
+      point_count += observations->second.size();
+      if (!std::isfinite(map.ground_z[index]) || map.ground_patch[index] < 0 ||
+          low[index] != 0 || body[index] != 0 || road_component[index] < 0) {
+        normalize = false;
+        continue;
+      }
+      if (road_id < 0) {
+        road_id = road_component[index];
+      } else if (road_id != road_component[index]) {
+        normalize = false;
+      }
+      for (const auto& observation : observations->second) {
+        if (!std::isfinite(observation.relative) ||
+            observation.relative < -normalize_depth ||
+            observation.relative >= -options.ground.classification_threshold) {
+          normalize = false;
+          break;
+        }
+      }
+    }
+    if (point_count > 12U || road_id < 0) normalize = false;
+    if (normalize) {
+      for (int id : component_cells) {
+        if (reliableRoadNeighbourCount(id, road_id) < 5) {
+          normalize = false;
+          break;
+        }
+      }
+    }
+    if (normalize) {
+      normalized_cells.insert(component_cells.begin(), component_cells.end());
+      continue;
+    }
+
+    // 规范失败后才检查残影：仍必须是完整小分量、同一路面已有真实支撑，且每点
+    // 都是靠近地面的负残差。它不会写成地面，目的是移除离散残影诊断而非填补洞。
+    bool remove_ghost = component_cells.size() <= 4U && point_count <= 12U &&
+                        road_id >= 0;
+    int reliable_sum = 0;
+    for (int id : component_cells) {
+      const std::size_t index = static_cast<std::size_t>(id);
+      const auto observations = pending_by_cell.find(id);
+      if (!std::isfinite(map.ground_z[index]) || map.ground_patch[index] < 0 ||
+          low[index] != 0 || body[index] != 0 ||
+          (map.layer_mask[index] & layerBit(6)) != 0 ||
+          road_component[index] != road_id) {
+        remove_ghost = false;
+        break;
+      }
+      for (const auto& observation : observations->second) {
+        if (!std::isfinite(observation.relative) || observation.relative >= 0.0 ||
+            -observation.relative > ghost_depth) {
+          remove_ghost = false;
+          break;
+        }
+      }
+      if (!remove_ghost) break;
+      const int reliable = reliableRoadNeighbourCount(id, road_id);
+      if (reliable < 4) {
+        remove_ghost = false;
+        break;
+      }
+      reliable_sum += reliable;
+    }
+    if (remove_ghost && reliable_sum >= 5 * static_cast<int>(component_cells.size())) {
+      removed_ghost_cells.insert(component_cells.begin(), component_cells.end());
+    }
+  }
+  for (int id : normalized_cells) {
+    const std::size_t index = static_cast<std::size_t>(id);
+    // low/body 已在审核阶段否决；高空实体可以和同XY的近地观测共存。
+    map.unclassified[index] = 0;
+    map.occupied[index] = high[index] != 0 ? 1 : 0;
+    map.layer_mask[index] &= static_cast<std::uint8_t>(~layerBit(7));
+  }
+  for (int id : removed_ghost_cells) {
+    const std::size_t index = static_cast<std::size_t>(id);
+    // 残影没有改变地面来源；高空实体仍按原有层保留占据和可视化。
+    map.unclassified[index] = 0;
+    map.occupied[index] = high[index] != 0 ? 1 : 0;
+    map.layer_mask[index] &= static_cast<std::uint8_t>(~layerBit(7));
+  }
+  for (const auto& entry : pending_by_cell) {
+    const bool normalized = normalized_cells.find(entry.first) != normalized_cells.end();
+    const bool removed_ghost = removed_ghost_cells.find(entry.first) !=
+                               removed_ghost_cells.end();
+    for (const auto& observation : entry.second) {
+      if (normalized) {
+        map.normalized_ground_points->push_back(observation.point);
+      } else if (removed_ghost) {
+        map.removed_ghost_points->push_back(observation.point);
+      } else {
+        map.unclassified_points->push_back(observation.point);
+      }
+    }
+  }
+
+  for (std::size_t id = 0; id < count; ++id) {
+    const std::uint8_t layers = map.layer_mask[id];
+    const bool known_ground = std::isfinite(map.ground_z[id]);
+    const bool pending = (layers & layerBit(7)) != 0;
+    const bool trusted_ground = known_ground && !pending;
+    const bool terrain = (layers & layerBit(6)) != 0;
+    if (layers & layerBit(1)) {
+      map.region[id] = 1;
+      map.lethal[id] = 1;
+      map.cost[id] = 100.0;
+    } else if (layers & layerBit(2)) {
+      map.region[id] = 2;
+      map.lethal[id] = 1;
+      map.cost[id] = 100.0;
+    } else if (pending) {
+      map.region[id] = 7;
+      map.lethal[id] = 1;
+      map.cost[id] = 100.0;
+    } else if (layers & layerBit(3)) {
+      map.region[id] = 3;
+      map.lethal[id] = terrain || !trusted_ground;
+      map.cost[id] = map.lethal[id] ? 100.0 : 15.0;
+    } else if (terrain) {
+      map.region[id] = 6;
+      map.lethal[id] = 1;
+      map.cost[id] = 100.0;
+    } else if (trusted_ground) {
+      map.region[id] = 0;
+      map.lethal[id] = 0;
+      map.cost[id] = 0.0;
+    } else {
+      map.region[id] = 5;
+      map.lethal[id] = 1;
+      map.cost[id] = 100.0;
+    }
+    // bit0 只表达经过验证且可通行的地面；致命、未知或地形限制不能同时伪装为自由层。
+    if (map.lethal[id] != 0) map.layer_mask[id] &= static_cast<std::uint8_t>(~layerBit(0));
+  }
+
+  map.base_region = map.region;
+  if (!options.enable_inflation) return map;
+  const int inflate_cells = static_cast<int>(
+      std::ceil(options.vehicle.inflationRadius() / map.resolution));
+  if (inflate_cells > 0) {
+    for (int row = 0; row < map.rows; ++row) {
+      for (int col = 0; col < map.cols; ++col) {
+        if (!map.lethal[static_cast<std::size_t>(map.index(row, col))]) continue;
+        for (int dr = -inflate_cells; dr <= inflate_cells; ++dr) {
+          for (int dc = -inflate_cells; dc <= inflate_cells; ++dc) {
+            if (dr * dr + dc * dc > inflate_cells * inflate_cells) continue;
+            const int rr = row + dr;
+            const int cc = col + dc;
+            if (!map.inBounds(rr, cc)) continue;
+            const int id = map.index(rr, cc);
+            if (!std::isfinite(map.ground_z[static_cast<std::size_t>(id)]) ||
+                map.lethal[static_cast<std::size_t>(id)]) {
+              continue;
+            }
+            map.inflated[static_cast<std::size_t>(id)] = 1;
+            if (map.region[static_cast<std::size_t>(id)] == 0 ||
+                map.region[static_cast<std::size_t>(id)] == 3) {
+              map.region[static_cast<std::size_t>(id)] = 4;
+              map.cost[static_cast<std::size_t>(id)] = 35.0;
+            }
+          }
+        }
+      }
+    }
+  }
+  return map;
 }
 
 }  // namespace pcdnav
-

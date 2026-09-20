@@ -4,6 +4,21 @@
 
 界面为中文，窗口固定 1180×760。英文版见 [README_en.md](README_en.md)。
 
+## SLAM 离线点云地图主程序
+
+点云功能已整合到主目录：`electron_app/` 为主窗口，`native_nav/` 为 C++/PCL/VTK 核心。原 PyGame 二维演示仍由 `runner.py` 启动。
+
+```powershell
+.\start_pcd_nav.ps1 -Build -Check  # 构建原生程序并验证主窗口接口
+.\start_pcd_nav.ps1                # 启动 Electron 与内嵌 VTK
+```
+
+本机默认依赖 PCL `D:/DevTools/PCL 1.12.1`、Electron `D:/DevTools/electron/node_modules/electron/dist/electron.exe`；可用 `PCDNAV_PCL_ROOT`、`PCDNAV_ELECTRON` 指定安装位置。真实地图置于 `PCD/maps`，程序中选择 PCD 文件运行。
+
+默认6m局部块、0.2m栅格，不降采样、不膨胀；地面保留实际起伏，车辆高度叠加在局部地面上。低障、车体、高空层可共存；小型近地灰点按有限邻域证据归一或作为疑似残影剔除，原始坐标仍可复查。支持主窗口旋转、平移、缩放、阶段切换和类别显隐。连续灰区与车辆路径可执行性仍有后续验证任务。
+
+详见 [原生构建与功能说明](native_nav/README.md)。本阶段同ROI验收截图保存在 `native_nav/validation/accepted_20260920/`，打开其中的 `ROI阶段截图索引.html` 可查看11阶段。
+
 ![](images/demo.gif)
 
 ## 项目文件结构
@@ -17,37 +32,43 @@
 | `frenet_planner.py` | Frenet-Lattice 局部规划器 |
 | `hybrid_astar.py` | 简化 Hybrid A\* 恢复规划器 |
 | `ui_metrics.py` | 算法运行耗时统计 |
-| `pcd_nav/` | PCD 点云 → 代价地图 → 车辆 Footprint Hybrid A\*（独立包） |
-| `pcd_nav_runner.py` | 点云导航独立 CLI 入口（与 2D 演示解耦） |
-| `pcd_nav_ui.py` | 点云导航交互 UI（点选起终点/调车辆参数） |
-| `tests/` | 单元测试，覆盖原规划器与 pcd_nav |
+| `native_nav/` | 当前离线 PCD 导航核心：C++17、PCL、VTK、局部地面与车辆规划 CLI |
+| `electron_app/` | 当前点云导航 UI：调用 `native_nav` CLI，显示代价图与分步点云 |
+| `tests/` | 原 2D 演示的单元测试 |
 
-### PCD 车辆导航（独立入口）
+### PCD 车辆导航（当前 C++ 离线入口）
 
-原 2D 栅格演示不受影响。点云地图走独立管线：
+原 2D 栅格演示不受影响。点云地图由 `native_nav` 处理；真实 PCD 位于主仓的 `PCD/maps`，从当前工作树根目录访问时路径为 `../../PCD/maps`。
 
-```bash
-# 依赖：open3d numpy scipy matplotlib（见 requirements.txt）
-python pcd_nav_runner.py --pcd PCD/maps/lio_park_GlobalMap.pcd --no-show
-python pcd_nav_runner.py --maps-dir <主仓>/PCD/maps --map-name lio_garden_GlobalMap.pcd \
-    --resolution 0.2 --voxel 0.2 --save-png out/nav.png --no-show
+流程保留每个局部地面块的地图坐标高程 `g(x,y)`：可选体素降采样（默认关闭）→ 去噪 → XY 局部块独立拟合地面 → 分离地面与非地面 → 建立带 `ground_z` 的局部代价图 → 车辆/路径使用实际 Z。每个 6m 粗 RANSAC 面由严格地面种子启动区域生长的细格局部面，可跟随连续的上坡和下坡，折坡以共享边界连续性判断；`ground_z` 只由真实地面点在观测半径内的来源局部面提供，空细格不会自行生成地面支撑。车辆体积从 `g` 到 `g + H`，顶部净空检查到 `g + H + headroom`。
 
-# 交互 UI（点选起终点、调安全裕度、看 footprint）
-python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.pcd --resolution 0.2 --voxel 0.2
-# 或
-python pcd_nav_runner.py --pcd <path.pcd> --ui --length 2.5 --width 1.2 --min-turn-radius 5 --safety-margin 0.3
+先按 [native_nav README](native_nav/README.md) 构建，再在 PowerShell 中运行。含逗号的值必须加引号，避免 PowerShell 将它拆成多个参数：
+
+```powershell
+# 从当前工作树根目录调用；真实 PCD 位于 ../../PCD/maps
+
+# full：全流程但不弹 VTK 窗口；默认只建图，指定起终点才规划
+.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode full --costmap-only
+# 下行仅说明参数格式；起终点和车高必须按已确认的地图、ROI 与可通行区域填写
+.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode full `
+  --start "<起点X>,<起点Y>,<起点朝向>" --goal "<终点X>,<终点Y>,<终点朝向>" `
+  --vehicle "<车长>,<车宽>,<车高>,<顶部余量>" --planner hybrid
+
+# 截图模式写出各阶段 PNG（含去噪对照），但不弹窗；ROI 可按确认的局部区域附加为 --roi "xmin,ymin,xmax,ymax"
+.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" `
+  --mode full --costmap-only --screenshots "native_nav\validation\real"
+
+# debug：VTK 阶段窗口，关闭当前窗口后继续下一步
+.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode debug --costmap-only
 ```
 
-流程：体素切块取地面候选 → 拟合**贴近 XY 的单一局部平面** → 车高相对该平面归零 → 分层区域代价图 → Hybrid/栅格规划 → 多中间点分段。
+处理阶段依次为：原始点云、体素降采样、孤立点去噪、局部候选与平面块、地面内点与非地面点、非地面相对高度、三维代价地图与固定车高、代价地图俯视与离线路径。
 
-```bash
-# 全流程（无弹窗）
-python pcd_nav_runner.py --pcd <path.pcd> --no-show
-# 调试：VTK 分步看 原始→体素地面候选→平面→归零→分层图
-python pcd_nav_runner.py --pcd <path.pcd> --debug --no-show --save-png out/nav.png
-# UI：Open3D 点云 →「生成代价地图」或「VTK调试步骤」
-python pcd_nav_ui.py --maps-dir <主仓>/PCD/maps --map-name lio_park_GlobalMap.pcd
-```
+Electron UI 也使用这套 C++ CLI：选择 PCD 后可建图、输入或点选起终点/中间点、选择 Hybrid 或栅格参考路径，并在主窗口内操作 VTK 三维视图。阶段、类别显隐和旋转/平移/缩放复用已有结果，不另开窗口。默认地面拟合块6m、代价栅格0.2m，建图不计算膨胀；去噪对照和剔除点可单独查看，拟合容差与地面点分类容差分开配置。Electron 依赖已安装时，可在 `electron_app` 目录执行 `npm run start`。
+
+Hybrid 是默认车辆规划器。若 Hybrid 无法找到满足曲率的路径，程序可返回经过车辆足迹碰撞检查的栅格参考路径；该结果会标明回退，**不保证最小转弯半径**，不能直接当作车辆控制轨迹。显式 `--planner grid` 也具有同一限制。
+
+> 已直接处理主仓 park/garden 两份真实 PCD，并保存七阶段截图至 `native_nav/validation/real_*_20260916/`。park 已完成 Electron 建图、局部地面/车高识图和自动选点规划；本次规划回退到栅格参考路径，不保证最小转弯半径。地面语义及通行效果仍需按使用区域复核。
 
 ## 当前功能
 
@@ -123,7 +144,7 @@ $ python runner.py
 
 ```bash
 $ python -m unittest discover -s tests -v
-# 14 项测试，覆盖解算器、局部规划器、Frenet、Hybrid A*、UI 统计与地图生成
+# 15 项测试，覆盖原 2D 解算器、局部规划器、Frenet、Hybrid A*、UI 统计与地图生成
 ```
 
 ## 界面操作指南
@@ -191,3 +212,17 @@ frontier = (
 ## 致谢
 
 本项目灵感来源于 [CS50 课程 "Introduction to Artificial Intelligence with Python"](https://cs50.harvard.edu/ai/2020/)。
+
+实体占据与高度分类分开保存：`occupied.raw` 保留非地面实体投影，`layer_mask.raw` 的第7位表示已占据但高度待定，第5位表示未确定空间。两者在主窗口独立勾选；高空实体不自动等同致命，待定高度仍保守阻挡规划。
+
+墙体分类参考附近连续道路的局部高程，障碍地面参考半径默认3米，可在主窗口调整；该范围仅用于高度分类，不扩展可行驶地面，不合并局部平面。
+
+局部地面拟合失败时，依次用原低分位的1/3、1/6重试（默认30%→10%→5%）；保留原有效平面，恢复面仍须通过原质量门槛及邻接可靠地面的连续性检查。导出中的 `recovered_ground_patches` 记录恢复块数。
+
+代价地图的邻块连续性优先核对已验证局部细面共享边界，避免粗平面拟合偏差排除真实连续地面。剩余混层待定区域仍在验证，不能视为已全部修复；见 native_nav/README.md。
+
+已加入少量近地灰点归一：仅处理有可靠邻域地面的小待定分量，保留原始XYZ及低障/车体/高空层；两张真实地图验证见 native_nav/validation/sparse_ground_20260917。
+
+剩余独立近地灰点已追加有界残影剔除，原始坐标在主窗口剔除点视图中以橙色复查，数据保存为 layer_removed_ghost.xyz；不会修改原始PCD或地面高度。
+
+同一区域的各阶段对照截图：运行 node native_nav/tests/capture_roi_stages.js，仅聚焦反馈ROI，不裁剪完整地图重新拟合；输出 ghost_cleanup_20260920/park_roi_stages/ROI阶段截图索引.html。

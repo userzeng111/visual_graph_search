@@ -1,42 +1,155 @@
-# native_nav — C++/PCL/VTK 车辆导航核心
+# native_nav：离线 PCD 局部地面与车辆导航
 
-对齐 BoxSegement 的 PCL 1.12.1 + VTK 9.1 环境。
+`native_nav` 是当前的 C++17/PCL/VTK 离线点云导航入口。它从 PCD 读取地图，在指定的离线局部区域内独立拟合地面块，保留每个位置的真实地面高程，而不是将整张地图投影或归零。
 
-## 构建
+## 构建与运行环境
 
-```bat
+默认使用 PCL 1.12.1 及随附的 VTK 9.1、Boost。可通过环境变量 `PCDNAV_PCL_ROOT` 覆盖默认 PCL 根目录 `D:\DevTools\PCL 1.12.1`。
+
+从仓库根目录构建：
+
+```powershell
 cmake -S native_nav -B native_nav/build -G "Visual Studio 17 2022" -A x64
 cmake --build native_nav/build --config Release -j 8
 ```
 
-产物：`native_nav/build/bin/Release/pcdnav_cli.exe`
+产物为 `native_nav/build/bin/Release/pcdnav_cli.exe`。`run.ps1` 会自动把 PCL、VTK 和 Boost 的运行时目录加入 `PATH`：
 
-运行时 PATH 需包含：
-- `D:\DevTools\PCL 1.12.1\bin`
-- `D:\DevTools\PCL 1.12.1\3rdParty\VTK\bin`
-- `D:\DevTools\PCL 1.12.1\3rdParty\Boost\bin`
+```powershell
+# 从当前工作树根目录运行
+.\native_nav\run.ps1 -Check
+```
+
+`-Check` 运行 CTest 中的合成场景与 CLI 回归检查。它们只验证程序行为，不能证明真实 SLAM 地图正确。
+
+## 地图与高度语义
+
+真实 PCD 在主仓目录 `PCD/maps`。以下命令均从主项目根目录运行，使用 `PCD/maps`：
+
+```powershell
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode full --costmap-only
+```
+
+管线按以下顺序工作：
+
+1. 读取原始离线点云，并可用 `--roi "xmin,ymin,xmax,ymax"` 限制当前离线局部区域。
+2. 默认关闭体素降采样（`--voxel 0`），可按需启用；按邻域点数过滤孤立点，剔除点仅供调试，不参与拟合、地图范围和净空计算。
+3. 在 XY 地面块内选择低处连通候选并独立拟合局部地面，检查内点比例与空间覆盖；无有效支撑的区域保持未知。
+4. 每个块保留粗 RANSAC 严格地面种子，并从原始点区域生长同层局部面，允许连续上下坡。局部面须通过原始点支持和连续性验证；无细面处保留通过严格容差的原始种子。代价格高度只取支撑半径内真实地面点的来源面（细面或粗种子面），空细格不自行生成支撑。重新分类不会把新分类点反复作为证据。
+5. 分离地面内点与非地面点，地面点不作为实体障碍投影到代价图。
+6. 为每个有地面支撑的地图格保存实际 `ground_z = g(x,y)`；相对高度图只用于调试，不替换地图坐标 Z。
+7. 非地面点按高度独立写入低障、致命、高空层，同一栅格可同时含多层。障碍高度参考最多从3m内最近的连续受支撑道路区域取得；无参考、近似等距但高度冲突，或低于参考的实体保留为待判定，不因缺少同格地面而丢弃。障碍参考高度不代表可通行支撑，也不会扩展未知区域为可行地面。默认关闭膨胀及地形超限判定。
+8. 若请求规划，生成带实际 Z 的路径并检查车辆姿态。
+
+区域生长按共享边界高度与法向检查折坡连续性，不将正常坡面中心的高差作为台阶；有完整同层点时用完整层约束局部拟合，保留墙脚混层的同层子集。已通过20度上下折坡、低台阶/墙体检查、两份真实地图来源高度核验和内嵌 VTK 交互检查；这不代表全图地面语义已验收。无支撑实体及实际上下重叠回波仍可能待定；最新验证数据及截图保存在 `native_nav/validation/slope_pending_20260916/`。
+
+车辆的底部位于当前位置地面 `g`，车体范围为 `g` 到 `g + H`，顶部净空检查至 `g + H + headroom`。`--inspect "x,y"` 可在三维调试图中显示该位置的固定尺寸车辆及这些高度。
 
 ## CLI
 
-```bat
-pcdnav_cli --pcd <map.pcd> --resolution 0.2 --voxel 0.15
-pcdnav_cli --pcd <map.pcd> --debug          :: VTK 分步弹窗
-pcdnav_cli --pcd <map.pcd> --start x,y --goal x,y --vehicle 2,1,1.5,0.5
+默认只建图；提供起点和终点、经由点，或使用 `--auto-goals` 时才执行规划。常用参数：
+
+| 参数 | 含义 |
+|---|---|
+| `--mode full\|debug` | `full` 无 VTK 弹窗；`debug` 逐步弹窗。`--debug-vtk` 等同于 `--mode debug`。 |
+| `--pcd 路径` | PCD 文件路径。 |
+| `--roi "xmin,ymin,xmax,ymax"` | 从全局离线地图中选择当前局部区域。 |
+| `--resolution`、`--voxel` | 代价图分辨率和降采样体素边长。 |
+| `--ground-voxel`、`--ground-inlier`、`--support-radius`、`--max-step` | 局部地面块、平面内点、地面支撑和地形落差阈值。 |
+| `--vehicle "L,W,H,headroom"` | 车辆长、宽、高和顶部余量。 |
+| `--start "x,y[,yaw]"`、`--goal "x,y[,yaw]"`、`--via "x,y"` | 规划点；`--via` 可重复。 |
+| `--planner hybrid\|grid` | 默认 `hybrid`；`grid` 仅输出栅格参考路径。 |
+| `--allow-reverse`、`--min-turn-radius`、`--safety-margin` | 倒车、转弯半径和安全余量。 |
+| `--screenshots 目录` | 保存各个 VTK 阶段 PNG（含去噪对照），不弹窗。 |
+| `--noise-radius`、`--noise-min-neighbors` | 去噪邻域半径及最少邻居数，默认0.35m、3；稀疏地图需按点距调整。 |
+| `--ground-classify` | 地面点分类容差，默认0.06m，与拟合容差0.12m分开。 |
+| `--inflate` | 显式启用膨胀；默认关闭，主程序构建基础代价地图。 |
+| `--terrain-limits` | 显式启用拟合高差的地形超限启发式；默认关闭，避免把块间拟合误差直接判为真实台阶。 |
+| `--obstacle-ground-radius` | 障碍高度参考的邻域搜索半径，默认3m；仅选择最近连续道路地面，不会填充未知可通行空间。 |
+| `--save-png 路径` | 保存代价图顶视 PNG。 |
+| `--export-dir 目录` | 导出 UI 所需的地图、路径、地面高度和分步点云。 |
+
+PowerShell 会将未加引号的逗号表达式拆成数组，因此所有含逗号的 CLI 值都要加引号：
+
+```powershell
+# full：无弹窗，指定起终点和车辆
+# 下行仅说明参数格式；起终点、车辆参数和 ROI 必须按已确认的地图与可通行区域填写
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode full `
+  --start "<起点X>,<起点Y>,<起点朝向>" --goal "<终点X>,<终点Y>,<终点朝向>" `
+  --vehicle "<车长>,<车宽>,<车高>,<顶部余量>" `
+  --planner hybrid --export-dir "native_nav\out\park"
+
+# 只构建离线代价图并保存调试截图；ROI 按确认的局部区域附加为 --roi "xmin,ymin,xmax,ymax"
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_garden_GlobalMap.pcd" `
+  --mode full --costmap-only --screenshots "native_nav\validation\real"
+
+# debug：每一步打开 VTK 窗口，关闭当前窗口继续
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode debug --auto-goals
 ```
 
-流程：体素降采样 → **XY 体素切块取低分位地面候选** → 拟合贴近 XY 的单一局部平面 → 车高相对平面归零 → 分层代价图 → 栅格 A*。
+## full 与 debug 的处理阶段
 
-实测 park：约 **0.8 s**（无 VTK 弹窗）。
+VTK 弹窗使用轨迹球相机：左键拖动旋转，中键或 Shift＋左键平移，滚轮或右键拖动缩放，R 重新适配视野。关闭当前窗口进入下一阶段。鼠标操作验证脚本为 `native_nav/tests/check_vtk_mouse.ps1 -TargetProcessId <点云进程ID> -OutputDir <截图目录>`，会操作指定窗口并保存前后截图。
 
-## Electron
+`full` 运行完整管线但不打开 VTK 窗口；指定 `--screenshots` 时以离屏方式保存阶段图。`debug` 依次显示并等待关闭：
 
-见 `../electron_app/`。网络恢复后：
+1. 原始离线地图点云。
+2. 体素降采样点云。
+   随后显示去噪对照，红色为剔除点；内嵌界面另有仅显示剔除点的阶段。
+3. 局部地面候选与每个局部平面块边界。
+4. 绿色地面内点与红色非地面点。
+5. 非地面点的相对高度；仅此图的 Z 是相对高度。
+6. 保留真实 `ground_z` 起伏的三维代价地图、车辆体和顶部净空体。
+7. 代价地图顶视图与带 Z 的离线路径。
 
-```bat
-cd D:\DevTools\electron
-:: 确保 node 在 PATH
-npm install electron@31.3.1
-set PCDNAV_CLI=D:\WorkSpace\...\native_nav\build\bin\Release\pcdnav_cli.exe
-cd ..\electron_app
-D:\DevTools\electron\node_modules\.bin\electron .
+VTK 图中使用高度着色显示当前点云；局部平面、路径、代价图分类、车辆车顶与净空上界都有独立颜色和文字。点云与栅格只为显示而抽样，计算结果不受该抽样影响。
+
+## 规划限制
+
+默认 Hybrid A* 会按车辆足迹、地面高程、净空与最小转弯半径搜索。若某段 Hybrid 搜索失败，程序可回退到同样经过车辆足迹碰撞检查的栅格参考路径，并在结果中标记回退；这条参考路径**不保证满足最小转弯半径**，不得直接用作车辆控制轨迹。显式 `--planner grid` 也有此限制。
+
+## Electron UI
+
+`electron_app` 调用本 CLI。从当前工作树根目录、Electron 依赖已安装时：
+
+```powershell
+Set-Location .\electron_app
+$env:PCDNAV_CLI = (Resolve-Path "..\native_nav\build\bin\Release\pcdnav_cli.exe")
+npm run start
 ```
+
+UI 可选择 PCD、配置局部区域和车辆参数、点选起终点/经由点/车高检查点。VTK 三维画面显示在主窗口内：左键旋转，中键或 Shift＋左键平移，滚轮或右键缩放。阶段选择、类别勾选和视角操作复用已计算的结果，不再打开独立 VTK 窗口。
+
+默认地面拟合块为6m，代价栅格仍为0.2m，降采样关闭。主程序不计算膨胀和地形超限；CLI可显式恢复对应功能。`layer_mask.raw`保存每格并存层，旧`region.raw`仅为规划与兼容摘要。三维代价视图用真实XYZ显示分类实体点；顶视按已勾选层显示颜色，关闭致命层后可看到同格高空层。未知地面与未定高度实体仍不放行规划。隐藏任何类别均不会改变碰撞计算。
+
+内嵌显示由原生 C++ VTK 离屏渲染，Electron 通过本地子进程管道发送操作并显示返回帧；主程序退出或更换地图时释放渲染进程。CLI 原有 `--debug` 分步弹窗仅作为独立命令行调试入口保留。
+
+内嵌交互回归（工作树根目录，真实 park 地图）：
+
+```powershell
+node electron_app/test_map_state.js
+node electron_app/test_vtk_ipc.js
+node native_nav/tests/check_embedded.js "PCD/maps/lio_park_GlobalMap.pcd" "native_nav/validation/embedded_check" --full
+```
+
+最后一个检查保存交互前后帧，验证旋转、平移、缩放、图层和阶段切换，且显示操作不改变计算图层。省略 `--full` 时使用脚本内固定的 park 局部区域。
+
+## 当前真实地图验收状态
+
+代价地图对低数量零散待定点做局部归一：完整八邻接分量最多4格、12点，已有地面支撑，所有点相对来源面只存在小负高差（默认6～12cm），每格至少5个同道路分量的可靠邻格。同格低障/车体障碍不归一，高空实体独立保留。不改变地面高程或扩大支撑；原始XYZ保存为 `layer_normalized_ground.xyz`，数量见 `normalized_ground_points`。大灰区与明显高差仍保留待定。
+
+对未归一的小分量追加疑似残影剔除：仍限4格/12点、同一道路地面支撑、无低障/车体/地形超限；各格至少4个可靠邻格且整簇平均至少5个，点必须低于来源面，负差上限为 `min(max_step, inlier_threshold + classification_threshold, 0.18m)`。只从代价地图移除，不写成新地面、不改原始PCD。`layer_removed_ghost.xyz` 与 `removed_ghost_points` 保存原始坐标和数量，主窗口“剔除点”阶段以橙色显示；孤立噪声仍为红色。真实图与同位置截图见 `native_nav/validation/ghost_cleanup_20260920/`。
+
+地图构建时，邻块连续性优先比较共享边界上已验证的局部细面，证据不足才回退粗平面检查；避免粗拟合偏差将真实连续地面整块排除。初次粗面拟合与恢复锚点不变。验证资料保存在 `native_nav/validation/ground_seed_20260916/`，其中混层低包络/RANSAC试验未通过真实图验收，已撤回；剩余贴地待定点仍需处理，不能仅隐藏灰色图层。
+
+区域生长使用同层原始点、法向和边界高度连续性建立局部面，允许沿缓坡上升和下降。实际地面高程的来源由 `ground_patch`、`ground_surface` 记录；局部面索引为 `-1` 时使用严格粗面种子对应的基准面。高度支撑仍受真实地面点的原有 `support_radius` 限制，不能用障碍物参考半径填充可通行区域。新版验证保存在 `native_nav/validation/region_growing_20260916/`，中间候选目录仅用于诊断，不代表最终验收。
+
+多高度层及墙体保留验证在 `native_nav/validation/multilayer_review_20260916/`。park/garden真实局部与全图均已处理；park局部265格、garden局部742格同时保留致命和高空层。无同格地面的实体不再直接丢弃，无可靠高度参考的点保持未定高度并阻挡通行。原生内嵌交互及CTest通过，地面语义仍需具体区域复核。
+
+本次去噪与地面约束验证保存在 `native_nav/validation/ground_revision_20260916/`：包含park/garden同一局部区域前后对比、两张真实地图全图结果及Electron内嵌截图。默认膨胀数据全零，CTest及内嵌协议检查通过。6m比4m更容易因覆盖不足保留未知；孤立点过滤也可能删除真实稀疏回波，需结合剔除点视图调整参数。局部水平几何不能完全区分地面与屋顶，不作零误判保证。
+
+2026-09-16 已直接处理主仓 park/garden 两份真实地图，七阶段截图与数据保存在 `native_nav/validation/real_park_20260916`、`real_garden_20260916`，park 局部区域证据在 `real_park_local_20260916`。park 的 Electron 建图和自动选点规划已运行；本次得到 51 点、约 61.4 m 的栅格参考路径，已标记 Hybrid 回退。局部图保留地面高程并显示固定车高叠加，截图相机已修复边缘裁剪。地面分色和程序运行成功不能替代逐区域的地面语义确认，也不能将回退路径当作满足转弯半径的控制轨迹。
+
+实体占据与高度分类分开保存：`occupied.raw` 保留非地面实体投影，`layer_mask.raw` 的第7位表示已占据但高度待定，第5位表示未确定空间。两者在主窗口独立勾选；高空实体不自动等同致命，待定高度仍保守阻挡规划。
+
+局部地面拟合失败时，依次用原低分位的1/3、1/6重试（默认30%→10%→5%）；保留原有效平面，恢复面仍须通过原质量门槛及邻接可靠地面的连续性检查。导出中的 `recovered_ground_patches` 记录恢复块数。每个 patch 可选的 `local_surface_grid` 按行优先保存细格区域生长结果：`null` 是没有通过验证的局部面；有效单元含局部平面系数、RMS、内点比例和原始支持点数。顶层的 `local_surface_cells` 统计有效细格数，`ground_model` 说明高度模型。粗 RANSAC 平面字段继续保留，兼容已有 UI；细格局部面不会将低障直接归为地面。

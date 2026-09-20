@@ -2,5 +2,9 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('pcdnav', {
   pickPcd: () => ipcRenderer.invoke('pick-pcd'),
-  runPipeline: (opts) => ipcRenderer.invoke('run-pipeline', opts),
+  runPipeline: (options) => ipcRenderer.invoke('run-pipeline', options),
+  saveMap: () => ipcRenderer.invoke('save-map'),
+  vtkCommand: (commandString) => ipcRenderer.invoke('vtk-command', commandString),
+  onVtkFrame: (callback) => ipcRenderer.on('vtk-frame', (_event, payload) => callback(payload)),
+  onLog: (callback) => ipcRenderer.on('pipeline-log', (_event, text) => callback(text)),
 });

@@ -13,7 +13,7 @@ set(Boost_DIR "${BOOST_ROOT}/lib/cmake/Boost-1.78.0" CACHE PATH "BoostConfig 目
 set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "")
 set(VTK_DIR "${PCL_ROOT}/3rdParty/VTK/lib/cmake/vtk-9.1" CACHE PATH "VTK 配置目录")
 
-find_package(PCL 1.12 REQUIRED COMPONENTS common io filters)
+find_package(PCL 1.12 REQUIRED COMPONENTS common io filters search segmentation)
 find_package(VTK REQUIRED)
 
 add_library(pcdnav_build_options INTERFACE)

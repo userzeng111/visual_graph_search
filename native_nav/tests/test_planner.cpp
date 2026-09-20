@@ -1,0 +1,248 @@
+#include "pcdnav/core.hpp"
+
+#include <cmath>
+#include <iostream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <utility>
+
+namespace {
+
+using pcdnav::Costmap;
+using pcdnav::PathPoint;
+using pcdnav::PlannerOptions;
+using pcdnav::Vehicle;
+
+void require(bool condition, const std::string& message) {
+  if (!condition) throw std::runtime_error(message);
+}
+
+Costmap makeMap(int rows = 80, int cols = 80, double resolution = 0.2) {
+  Costmap cm;
+  cm.rows = rows;
+  cm.cols = cols;
+  cm.resolution = resolution;
+  const size_t count = static_cast<size_t>(rows) * cols;
+  cm.region.assign(count, 0);
+  cm.lethal.assign(count, 0);
+  cm.inflated.assign(count, 0);
+  cm.ground_z.assign(count, 1.25);
+  cm.ceiling_z.assign(count, std::numeric_limits<double>::infinity());
+  cm.cost.assign(count, 0.0);
+  return cm;
+}
+
+void testPoseFootprintAndClearance() {
+  Costmap cm = makeMap();
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.1;
+  vehicle.height = 1.2;
+  vehicle.headroom = 0.3;
+  PathPoint pose{4.0, 4.0, 0.0, 0.0};
+  require(pcdnav::isPoseFree(cm, vehicle, pose), "空闲矩形足迹应可通行");
+
+  int row = 0;
+  int col = 0;
+  cm.worldToCell(4.4, 4.0, row, col);
+  cm.lethal[cm.index(row, col)] = 1;
+  require(!pcdnav::isPoseFree(cm, vehicle, pose), "足迹覆盖原始致命格必须失败");
+  cm.lethal[cm.index(row, col)] = 0;
+  cm.inflated[cm.index(row, col)] = 1;
+  require(pcdnav::isPoseFree(cm, vehicle, pose), "足迹检查不得重复读取膨胀层");
+  cm.inflated[cm.index(row, col)] = 0;
+  cm.region[cm.index(row, col)] = 5;
+  require(!pcdnav::isPoseFree(cm, vehicle, pose), "未知格必须不可通行");
+  cm.region[cm.index(row, col)] = 0;
+  cm.ceiling_z[cm.index(row, col)] = cm.ground_z[cm.index(row, col)] + 1.0;
+  require(!pcdnav::isPoseFree(cm, vehicle, pose), "车高净空不足必须失败");
+}
+
+void testRotatedFootprintCornerAndFarCoordinate() {
+  Costmap cm = makeMap(20, 20, 1.0);
+  Vehicle vehicle;
+  vehicle.length = 2.0;
+  vehicle.width = 0.5;
+  vehicle.safety_margin = 0.0;
+  PathPoint pose{5.5, 5.5, 0.78539816339744830962, 0.0};
+  // 该格只与 45 度车体的一段角部相交，旧采样网格不会取到此格中的点。
+  int row = 0;
+  int col = 0;
+  cm.worldToCell(5.7, 6.1, row, col);
+  cm.lethal[cm.index(row, col)] = 1;
+  require(!pcdnav::isPoseFree(cm, vehicle, pose), "旋转车体角部相交的致命格必须失败");
+  cm.lethal[cm.index(row, col)] = 0;
+  require(pcdnav::isPoseFree(cm, vehicle, pose), "移除角部障碍后旋转车体应可通行");
+  pose.x = std::numeric_limits<double>::max();
+  require(!pcdnav::isPoseFree(cm, vehicle, pose), "超出整型栅格范围的位置必须安全失败");
+  require(pcdnav::planGridAStar(cm, pose.x, pose.y, 6.5, 6.5).empty(),
+          "超出整型栅格范围的栅格规划请求必须安全失败");
+}
+
+void testGridPathCarriesGroundAndYaw() {
+  Costmap cm = makeMap();
+  const auto path = pcdnav::planGridAStar(cm, 1.0, 1.0, 8.0, 5.0);
+  require(path.size() > 2, "开放地图应有栅格路径");
+  const PathPoint& previous = path[path.size() - 2];
+  const PathPoint& last = path.back();
+  const double expected_yaw = std::atan2(last.y - previous.y, last.x - previous.x);
+  const double yaw_error = std::atan2(std::sin(last.yaw - expected_yaw),
+                                      std::cos(last.yaw - expected_yaw));
+  require(std::abs(yaw_error) < 1e-9, "末端航向必须保持最后一段方向");
+  for (const auto& pose : path) {
+    require(std::abs(pose.z - 1.25) < 1e-9, "路径点必须携带局部地面高度");
+  }
+}
+
+void testAutoGoalsUsesLargestComponent() {
+  Costmap cm = makeMap(30, 60, 0.2);
+  for (int row = 0; row < cm.rows; ++row) {
+    cm.lethal[cm.index(row, 20)] = 1;
+  }
+  PathPoint start;
+  PathPoint goal;
+  require(pcdnav::autoGoals(cm, start, goal), "最大连通域应能生成自动起终点");
+  require(start.x > 4.0 && goal.x > 4.0, "自动点应落在更大的右侧连通域");
+  require(std::hypot(start.x - goal.x, start.y - goal.y) > 3.0,
+          "自动起终点应保持合理距离");
+}
+
+void testHybridCurvatureAndWaypoints() {
+  Costmap cm = makeMap(100, 100, 0.2);
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  vehicle.min_turn_radius = 1.0;
+  PlannerOptions options;
+  options.step_size = 0.25;
+  options.heading_bins = 32;
+  options.max_expansions = 100000;
+  options.time_limit_s = 3.0;
+  options.snap_distance = 0.5;
+  options.smooth = true;
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.0, 2.0, 0.0, 0.0}, {5.0, 4.0, 0.0, 0.0},
+                    {9.0, 7.0, 0.0, 0.0}},
+      options);
+  require(plan.success, "开放地图上的多中间点 Hybrid 路径应成功");
+  require(!plan.fallback, "开放地图不应退回栅格参考路径");
+  require(plan.waypoints.size() == 3, "所有有效路径点必须返回");
+  require(plan.path.size() > 3, "Hybrid 路径点数量不足");
+  bool turned = false;
+  for (size_t i = 0; i < plan.path.size(); ++i) {
+    require(pcdnav::isPoseFree(cm, vehicle, plan.path[i]), "Hybrid 路径不得碰撞");
+    if (i > 0 && std::abs(plan.path[i].yaw - plan.path[i - 1].yaw) > 1e-3) {
+      turned = true;
+    }
+  }
+  require(turned, "曲率运动原语应产生航向变化");
+}
+
+void testExplicitGoalYaw() {
+  Costmap cm = makeMap(60, 60, 0.2);
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  vehicle.min_turn_radius = 1.0;
+  PlannerOptions options;
+  options.step_size = 0.25;
+  options.heading_bins = 32;
+  options.max_expansions = 100000;
+  options.time_limit_s = 3.0;
+  options.snap_distance = 0.5;
+  const double goal_yaw = 1.57079632679489661923;
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.0, 2.0, 0.0, 0.0}, {3.0, 3.0, goal_yaw, 0.0}}, options);
+  require(plan.success && !plan.fallback, "开放地图上的显式终点航向应由 Hybrid 路径满足");
+  const double yaw_error = std::atan2(std::sin(plan.path.back().yaw - goal_yaw),
+                                      std::cos(plan.path.back().yaw - goal_yaw));
+  require(std::abs(yaw_error) <= 2.0 * 3.14159265358979323846 / options.heading_bins +
+                                   1e-9,
+          "显式终点航向未落入一个航向栅格的容差内");
+}
+
+void testFallbackIsClearlyMarked() {
+  Costmap cm = makeMap();
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  PlannerOptions options;
+  options.max_expansions = 0;
+  options.snap_distance = 0.5;
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.0, 2.0, 0.0, 0.0}, {8.0, 2.0, 0.0, 0.0}}, options);
+  require(plan.success && plan.fallback, "Hybrid 预算耗尽时应返回明确标记的参考路径");
+  require(plan.message.find("参考路径") != std::string::npos,
+          "参考路径消息必须明确说明降级");
+}
+
+void testReferenceFallbackRespectsSnapDistance() {
+  Costmap cm = makeMap();
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  PlannerOptions options;
+  options.max_expansions = 0;
+  options.snap_distance = 0.1;
+  for (const auto& center : {std::pair<double, double>{2.1, 2.1},
+                             std::pair<double, double>{4.1, 2.1}}) {
+    int row = 0;
+    int col = 0;
+    cm.worldToCell(center.first, center.second, row, col);
+    for (int dr = -2; dr <= 2; ++dr) {
+      for (int dc = -2; dc <= 2; ++dc) {
+        if (cm.inBounds(row + dr, col + dc)) cm.inflated[cm.index(row + dr, col + dc)] = 1;
+      }
+    }
+  }
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.1, 2.1, 0.0, 0.0}, {4.1, 2.1, 0.0, 0.0}}, options);
+  require(!plan.success, "栅格参考路径不得越过用户指定的吸附距离重新选点");
+  require(plan.path.empty(), "吸附范围外的参考路径不得作为有效结果返回");
+}
+
+void testHugeYawTerminates() {
+  Costmap cm = makeMap();
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  PlannerOptions options;
+  options.max_expansions = 0;
+  options.snap_distance = 0.5;
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.0, 2.0, 1.0e308, 0.0}, {8.0, 2.0, 0.0, 0.0}}, options);
+  require(plan.success && plan.fallback, "极大有限航向必须在有限时间内返回参考路径");
+}
+
+void runTest(const char* name, void (*test)()) {
+  std::cerr << "[开始] " << name << '\n';
+  test();
+  std::cerr << "[通过] " << name << '\n';
+}
+
+}  // namespace
+
+int main() {
+  try {
+    runTest("足迹和净空", testPoseFootprintAndClearance);
+    runTest("旋转足迹角部和超界坐标", testRotatedFootprintCornerAndFarCoordinate);
+    runTest("栅格路径", testGridPathCarriesGroundAndYaw);
+    runTest("自动目标", testAutoGoalsUsesLargestComponent);
+    runTest("Hybrid 多经由点", testHybridCurvatureAndWaypoints);
+    runTest("显式终点航向", testExplicitGoalYaw);
+    runTest("参考路径回退", testFallbackIsClearlyMarked);
+    runTest("参考路径吸附距离", testReferenceFallbackRespectsSnapDistance);
+    runTest("极大航向", testHugeYawTerminates);
+  } catch (const std::exception& error) {
+    std::cerr << "[失败] " << error.what() << '\n';
+    return 1;
+  }
+  return 0;
+}

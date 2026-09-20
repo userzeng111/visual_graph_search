@@ -25,7 +25,7 @@ try {
         'D:/DevTools/electron/node_modules/electron/dist/electron.exe')
     $electronExe = $electronPaths | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
     if (-not $electronExe) { throw '未找到Electron，请设置PCDNAV_ELECTRON为electron.exe绝对路径' }
-    Start-Process -FilePath $electronExe -ArgumentList ('"' + (Join-Path $PSScriptRoot 'electron_app') + '"') -WorkingDirectory $PSScriptRoot -WindowStyle Hidden | Out-Null
+    Start-Process -FilePath $electronExe -ArgumentList ('"' + (Join-Path $PSScriptRoot 'electron_app') + '"') -WorkingDirectory $PSScriptRoot -WindowStyle Normal | Out-Null
 } finally {
     Pop-Location
 }

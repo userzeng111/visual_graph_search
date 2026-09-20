@@ -38,28 +38,28 @@
 
 ### PCD 车辆导航（当前 C++ 离线入口）
 
-原 2D 栅格演示不受影响。点云地图由 `native_nav` 处理；真实 PCD 位于主仓的 `PCD/maps`，从当前工作树根目录访问时路径为 `../../PCD/maps`。
+原 2D 栅格演示不受影响。点云地图由 `native_nav` 处理；真实 PCD 位于主仓的 `PCD/maps`，从主项目根目录访问时路径为 `PCD/maps`。
 
 流程保留每个局部地面块的地图坐标高程 `g(x,y)`：可选体素降采样（默认关闭）→ 去噪 → XY 局部块独立拟合地面 → 分离地面与非地面 → 建立带 `ground_z` 的局部代价图 → 车辆/路径使用实际 Z。每个 6m 粗 RANSAC 面由严格地面种子启动区域生长的细格局部面，可跟随连续的上坡和下坡，折坡以共享边界连续性判断；`ground_z` 只由真实地面点在观测半径内的来源局部面提供，空细格不会自行生成地面支撑。车辆体积从 `g` 到 `g + H`，顶部净空检查到 `g + H + headroom`。
 
 先按 [native_nav README](native_nav/README.md) 构建，再在 PowerShell 中运行。含逗号的值必须加引号，避免 PowerShell 将它拆成多个参数：
 
 ```powershell
-# 从当前工作树根目录调用；真实 PCD 位于 ../../PCD/maps
+# 从主项目根目录调用；真实 PCD 位于 PCD/maps
 
 # full：全流程但不弹 VTK 窗口；默认只建图，指定起终点才规划
-.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode full --costmap-only
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode full --costmap-only
 # 下行仅说明参数格式；起终点和车高必须按已确认的地图、ROI 与可通行区域填写
-.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode full `
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode full `
   --start "<起点X>,<起点Y>,<起点朝向>" --goal "<终点X>,<终点Y>,<终点朝向>" `
   --vehicle "<车长>,<车宽>,<车高>,<顶部余量>" --planner hybrid
 
 # 截图模式写出各阶段 PNG（含去噪对照），但不弹窗；ROI 可按确认的局部区域附加为 --roi "xmin,ymin,xmax,ymax"
-.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" `
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" `
   --mode full --costmap-only --screenshots "native_nav\validation\real"
 
 # debug：VTK 阶段窗口，关闭当前窗口后继续下一步
-.\native_nav\run.ps1 --pcd "..\..\PCD\maps\lio_park_GlobalMap.pcd" --mode debug --costmap-only
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --mode debug --costmap-only
 ```
 
 处理阶段依次为：原始点云、体素降采样、孤立点去噪、局部候选与平面块、地面内点与非地面点、非地面相对高度、三维代价地图与固定车高、代价地图俯视与离线路径。

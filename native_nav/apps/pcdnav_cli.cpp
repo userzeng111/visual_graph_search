@@ -142,7 +142,7 @@ int main(int argc,char** argv) {
     std::cout<<"[6] 代价地图 "<<cm.rows<<"x"<<cm.cols<<" 图层位统计（同一格可共存）：可行 "<<layer_counts[0]<<" 车体障碍 "<<layer_counts[1]<<" 低障 "<<layer_counts[2]<<" 高空 "<<layer_counts[3]<<" 膨胀 "<<layer_counts[4]<<" 未知空间 "<<layer_counts[5]<<" 地形超限 "<<layer_counts[6]<<" 已占据待定 "<<layer_counts[7]<<"；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 "<<legacy_free<<"/"<<cm.region.size()<<"\n";
     PlanResult plan;const bool planning=!cost_only&&(auto_goals||has_start||has_goal||!via.empty());
     if(planning) {
-      if(auto_goals||!has_start||!has_goal){PathPoint s,g;if(!autoGoals(cm,s,g))throw std::runtime_error("没有足够的连通可通行区域供自动选点");if(auto_goals||!has_start)start=s;if(auto_goals||!has_goal)goal=g;}
+      if(auto_goals||!has_start||!has_goal){PathPoint s,g;if(!autoGoals(cm,opt.vehicle,s,g))throw std::runtime_error("没有足够的车辆安全直线段供自动演示选点");if(auto_goals||!has_start)start=s;if(auto_goals||!has_goal)goal=g;}
       std::vector<PathPoint> points{start};points.insert(points.end(),via.begin(),via.end());points.push_back(goal);
       plan=planWaypoints(cm,opt.vehicle,points,planner);
     }else{plan.success=std::any_of(cm.lethal.begin(),cm.lethal.end(),[](uint8_t v){return v==0;});plan.message=plan.success?"代价地图构建完成，未请求路径规划":"建图结果没有经过验证的可通行地面";}

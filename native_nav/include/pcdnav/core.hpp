@@ -150,7 +150,8 @@ GroundResult fitLocalGround(const CloudPtr& cloud,const GroundOptions& options);
 Costmap buildLocalCostmap(const CloudPtr& cloud,const GroundResult& ground,const PipelineOptions& options);
 bool isPoseFree(const Costmap& cm,const Vehicle& vehicle,const PathPoint& pose);
 std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,double gx,double gy);
-bool autoGoals(const Costmap& cm,PathPoint& start,PathPoint& goal);
+// 自动端点只从可容纳整车任意朝向的保守区域选取；航向仍留空，由调用方按相邻点推导。
+bool autoGoals(const Costmap& cm,const Vehicle& vehicle,PathPoint& start,PathPoint& goal);
 PlanResult planWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
 struct DebugStages { CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative; };
 // 各阶段保留地图坐标，支持离屏截图。

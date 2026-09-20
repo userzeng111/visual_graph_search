@@ -98,15 +98,82 @@ void testGridPathCarriesGroundAndYaw() {
 
 void testAutoGoalsUsesLargestComponent() {
   Costmap cm = makeMap(30, 60, 0.2);
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
   for (int row = 0; row < cm.rows; ++row) {
     cm.lethal[cm.index(row, 20)] = 1;
   }
   PathPoint start;
   PathPoint goal;
-  require(pcdnav::autoGoals(cm, start, goal), "最大连通域应能生成自动起终点");
+  require(pcdnav::autoGoals(cm, vehicle, start, goal), "最大连通域应能生成自动起终点");
   require(start.x > 4.0 && goal.x > 4.0, "自动点应落在更大的右侧连通域");
   require(std::hypot(start.x - goal.x, start.y - goal.y) > 3.0,
           "自动起终点应保持合理距离");
+  require(!std::isfinite(start.yaw) && !std::isfinite(goal.yaw),
+          "自动端点必须保留由调用方按相邻点推导航向的语义");
+  const double yaw = std::atan2(goal.y - start.y, goal.x - start.x);
+  PathPoint checked_start = start;
+  PathPoint checked_goal = goal;
+  checked_start.yaw = yaw;
+  checked_goal.yaw = yaw;
+  require(pcdnav::isPoseFree(cm, vehicle, checked_start) &&
+              pcdnav::isPoseFree(cm, vehicle, checked_goal),
+          "自动端点按最终连线航向必须通过车辆足迹检查");
+  PlannerOptions options;
+  options.time_limit_s = 3.0;
+  options.max_expansions = 100000;
+  const auto plan = pcdnav::planWaypoints(cm, vehicle, {start, goal}, options);
+  require(plan.success && !plan.fallback,
+          "车辆安全直线段上的默认 Hybrid 路径必须成功且不可回退");
+}
+
+void testAutoGoalsRejectsNarrowLargestComponent() {
+  Costmap cm = makeMap(100, 100, 0.2);
+  std::fill(cm.region.begin(), cm.region.end(), 1);
+  std::fill(cm.lethal.begin(), cm.lethal.end(), 1);
+  // 上半区是很长的单格蛇形通道，单格连通域最大但任何整车都无法进入。
+  for (int row = 0; row < 60; row += 2) {
+    for (int col = 0; col < cm.cols; ++col) {
+      cm.region[cm.index(row, col)] = 0;
+      cm.lethal[cm.index(row, col)] = 0;
+    }
+    if (row + 1 < 60) {
+      const int col = ((row / 2) % 2 == 0) ? cm.cols - 1 : 0;
+      cm.region[cm.index(row + 1, col)] = 0;
+      cm.lethal[cm.index(row + 1, col)] = 0;
+    }
+  }
+  // 下半区较小但足够宽阔，自动选点必须从这里生成端点。
+  for (int row = 70; row < 95; ++row) {
+    for (int col = 10; col < 35; ++col) {
+      cm.region[cm.index(row, col)] = 0;
+      cm.lethal[cm.index(row, col)] = 0;
+    }
+  }
+  Vehicle vehicle;
+  vehicle.length = 2.0;
+  vehicle.width = 1.0;
+  vehicle.safety_margin = 0.2;
+  PathPoint start;
+  PathPoint goal;
+  require(pcdnav::autoGoals(cm, vehicle, start, goal),
+          "较小的车辆可容纳区域应能生成自动端点");
+  require(start.y > 13.0 && goal.y > 13.0,
+          "自动端点不得落入单格最大连通通道");
+  const double yaw = std::atan2(goal.y - start.y, goal.x - start.x);
+  PathPoint checked_start = start;
+  PathPoint checked_goal = goal;
+  checked_start.yaw = yaw;
+  checked_goal.yaw = yaw;
+  require(pcdnav::isPoseFree(cm, vehicle, checked_start) &&
+              pcdnav::isPoseFree(cm, vehicle, checked_goal),
+          "自动端点按最终连线航向必须通过车辆足迹和净空检查");
+  Vehicle invalid = vehicle;
+  invalid.safety_margin = -0.1;
+  require(!pcdnav::autoGoals(cm, invalid, start, goal),
+          "非法车辆安全余量不得被自动选点掩盖");
 }
 
 void testHybridCurvatureAndWaypoints() {
@@ -235,6 +302,7 @@ int main() {
     runTest("旋转足迹角部和超界坐标", testRotatedFootprintCornerAndFarCoordinate);
     runTest("栅格路径", testGridPathCarriesGroundAndYaw);
     runTest("自动目标", testAutoGoalsUsesLargestComponent);
+    runTest("自动目标避开窄通道", testAutoGoalsRejectsNarrowLargestComponent);
     runTest("Hybrid 多经由点", testHybridCurvatureAndWaypoints);
     runTest("显式终点航向", testExplicitGoalYaw);
     runTest("参考路径回退", testFallbackIsClearlyMarked);

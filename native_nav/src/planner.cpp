@@ -613,9 +613,40 @@ std::vector<PathPoint> planGridAStar(const Costmap& cm, double sx, double sy,
   return planGridAStarWithSnap(cm, sx, sy, gx, gy, 2.0);
 }
 
-bool autoGoals(const Costmap& cm, PathPoint& start, PathPoint& goal) {
+bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
+               PathPoint& goal) {
   if (!hasMapStorage(cm)) return false;
   const int count = cm.rows * cm.cols;
+  // 自动演示端点须能容纳任意朝向的车辆。用含安全余量矩形的外接圆包围正方形筛选，
+  // 不修改代价地图，也不启用膨胀；只会让自动选点避开墙边和窄通道。
+  if (!std::isfinite(vehicle.length) || !std::isfinite(vehicle.width) ||
+      !std::isfinite(vehicle.height) || !std::isfinite(vehicle.headroom) ||
+      !std::isfinite(vehicle.safety_margin) || vehicle.length <= 0.0 ||
+      vehicle.width <= 0.0 || vehicle.height <= 0.0 || vehicle.headroom < 0.0 ||
+      vehicle.safety_margin < 0.0) {
+    return false;
+  }
+  Vehicle safe_vehicle = vehicle;
+  const double radius = std::hypot(vehicle.length * 0.5 + vehicle.safety_margin,
+                                   vehicle.width * 0.5 + vehicle.safety_margin);
+  safe_vehicle.length = 2.0 * radius;
+  safe_vehicle.width = 2.0 * radius;
+  safe_vehicle.safety_margin = 0.0;
+  if (!std::isfinite(radius) || radius <= 0.0) return false;
+  std::vector<uint8_t> vehicle_free(count, 0);
+  for (int row = 0; row < cm.rows; ++row) {
+    for (int col = 0; col < cm.cols; ++col) {
+      const int cell = cm.index(row, col);
+      if (!gridCellFree(cm, row, col)) continue;
+      double x = 0.0;
+      double y = 0.0;
+      cm.cellToWorld(row, col, x, y);
+      vehicle_free[cell] = isPoseFree(cm, safe_vehicle, {x, y, 0.0, 0.0}) ? 1 : 0;
+    }
+  }
+  const auto cellFree = [&cm, &vehicle_free](int row, int col) {
+    return cm.inBounds(row, col) && vehicle_free[cm.index(row, col)] != 0;
+  };
   std::vector<uint8_t> visited(count, 0);
   std::vector<int> largest;
   const std::array<int, 8> dr = {-1, -1, -1, 0, 0, 1, 1, 1};
@@ -624,7 +655,7 @@ bool autoGoals(const Costmap& cm, PathPoint& start, PathPoint& goal) {
   for (int row = 0; row < cm.rows; ++row) {
     for (int col = 0; col < cm.cols; ++col) {
       const int first = cm.index(row, col);
-      if (visited[first] != 0 || !gridCellFree(cm, row, col)) continue;
+      if (visited[first] != 0 || !cellFree(row, col)) continue;
       std::vector<int> component;
       std::queue<int> queue;
       queue.push(first);
@@ -638,10 +669,10 @@ bool autoGoals(const Costmap& cm, PathPoint& start, PathPoint& goal) {
         for (size_t direction = 0; direction < dr.size(); ++direction) {
           const int nr = cr + dr[direction];
           const int nc = cc + dc[direction];
-          if (!gridCellFree(cm, nr, nc)) continue;
+          if (!cellFree(nr, nc)) continue;
           if (dr[direction] != 0 && dc[direction] != 0 &&
-              (!gridCellFree(cm, cr + dr[direction], cc) ||
-               !gridCellFree(cm, cr, cc + dc[direction]))) {
+              (!cellFree(cr + dr[direction], cc) ||
+               !cellFree(cr, cc + dc[direction]))) {
             continue;
           }
           const int next = cm.index(nr, nc);
@@ -657,49 +688,55 @@ bool autoGoals(const Costmap& cm, PathPoint& start, PathPoint& goal) {
 
   std::vector<uint8_t> member(count, 0);
   for (const int index : largest) member[index] = 1;
-  const auto farthest = [&](int seed) {
-    std::vector<int> distance(count, -1);
-    std::queue<int> queue;
-    queue.push(seed);
-    distance[seed] = 0;
-    int result = seed;
-    while (!queue.empty()) {
-      const int current = queue.front();
-      queue.pop();
-      if (distance[current] > distance[result]) result = current;
-      const int cr = current / cm.cols;
-      const int cc = current % cm.cols;
-      for (size_t direction = 0; direction < dr.size(); ++direction) {
-        const int nr = cr + dr[direction];
-        const int nc = cc + dc[direction];
-        if (!cm.inBounds(nr, nc)) continue;
-        if (dr[direction] != 0 && dc[direction] != 0 &&
-            (!gridCellFree(cm, cr + dr[direction], cc) ||
-             !gridCellFree(cm, cr, cc + dc[direction]))) {
-          continue;
+  // 自动演示优先选择同一车辆安全连通域中的最长水平或垂直直线段。
+  // 它让默认 Hybrid A* 只需直行，避免用全图远端点制造无曲率解的演示失败。
+  int first = -1;
+  int second = -1;
+  double longest_m = 0.0;
+  const std::array<std::pair<int, int>, 2> directions = {{{0, 1}, {1, 0}}};
+  const auto isMember = [&cm, &member](int row, int col) {
+    return cm.inBounds(row, col) && member[cm.index(row, col)] != 0;
+  };
+  for (int row = 0; row < cm.rows; ++row) {
+    for (int col = 0; col < cm.cols; ++col) {
+      if (!isMember(row, col)) continue;
+      for (const auto& [drow, dcol] : directions) {
+        if (isMember(row - drow, col - dcol)) continue;
+        int tail_row = row;
+        int tail_col = col;
+        int cells = 1;
+        while (isMember(tail_row + drow, tail_col + dcol)) {
+          tail_row += drow;
+          tail_col += dcol;
+          ++cells;
         }
-        const int next = cm.index(nr, nc);
-        if (member[next] == 0 || distance[next] >= 0) continue;
-        distance[next] = distance[current] + 1;
-        queue.push(next);
+        const double length_m = (cells - 1) * cm.resolution;
+        if (cells >= 2 && length_m > longest_m) {
+          longest_m = length_m;
+          first = cm.index(row, col);
+          second = cm.index(tail_row, tail_col);
+        }
       }
     }
-    return result;
-  };
-
-  const int first = farthest(largest.front());
-  const int second = farthest(first);
-  if (first == second) return false;
+  }
+  if (first < 0 || second < 0) return false;
   double sx = 0.0;
   double sy = 0.0;
   double gx = 0.0;
   double gy = 0.0;
   cm.cellToWorld(first / cm.cols, first % cm.cols, sx, sy);
   cm.cellToWorld(second / cm.cols, second % cm.cols, gx, gy);
-  // NaN 表示调用方应按相邻目标自动推导航向，避免把自动点伪装成已有车辆朝向。
+  const double yaw = normalizeYaw(std::atan2(gy - sy, gx - sx));
+  const PathPoint checked_start = poseWithGround(cm, {sx, sy, yaw, 0.0});
+  const PathPoint checked_goal = poseWithGround(cm, {gx, gy, yaw, 0.0});
+  if (!std::isfinite(checked_start.z) || !std::isfinite(checked_goal.z) ||
+      !isPoseFree(cm, vehicle, checked_start) || !isPoseFree(cm, vehicle, checked_goal)) {
+    return false;
+  }
+  // 保留 NaN 语义，调用方可在有中间点时按相邻路径点推导航向。
   start = poseWithGround(cm, {sx, sy, missingHeight, 0.0});
   goal = poseWithGround(cm, {gx, gy, missingHeight, 0.0});
-  return std::isfinite(start.z) && std::isfinite(goal.z);
+  return true;
 }
 
 PlanResult planWaypoints(const Costmap& cm, const Vehicle& vehicle,

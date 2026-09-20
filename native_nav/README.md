@@ -108,6 +108,8 @@ VTK 图中使用高度着色显示当前点云；局部平面、路径、代价�
 
 默认 Hybrid A* 会按车辆足迹、地面高程、净空与最小转弯半径搜索。若某段 Hybrid 搜索失败，程序可回退到同样经过车辆足迹碰撞检查的栅格参考路径，并在结果中标记回退；这条参考路径**不保证满足最小转弯半径**，不得直接用作车辆控制轨迹。显式 `--planner grid` 也有此限制。
 
+`--auto-goals` 仅用于默认流程验证：它从最大车辆安全连通域中取最长的水平或垂直安全直线段，不再用全图最远两点制造无法转弯的端点。实际跨区域导航应在主窗口点选起终点和中间点。
+
 ## Electron UI
 
 `electron_app` 调用本 CLI。从当前工作树根目录、Electron 依赖已安装时：
@@ -148,8 +150,19 @@ node native_nav/tests/check_embedded.js "PCD/maps/lio_park_GlobalMap.pcd" "nativ
 
 本次去噪与地面约束验证保存在 `native_nav/validation/ground_revision_20260916/`：包含park/garden同一局部区域前后对比、两张真实地图全图结果及Electron内嵌截图。默认膨胀数据全零，CTest及内嵌协议检查通过。6m比4m更容易因覆盖不足保留未知；孤立点过滤也可能删除真实稀疏回波，需结合剔除点视图调整参数。局部水平几何不能完全区分地面与屋顶，不作零误判保证。
 
-2026-09-16 已直接处理主仓 park/garden 两份真实地图，七阶段截图与数据保存在 `native_nav/validation/real_park_20260916`、`real_garden_20260916`，park 局部区域证据在 `real_park_local_20260916`。park 的 Electron 建图和自动选点规划已运行；本次得到 51 点、约 61.4 m 的栅格参考路径，已标记 Hybrid 回退。局部图保留地面高程并显示固定车高叠加，截图相机已修复边缘裁剪。地面分色和程序运行成功不能替代逐区域的地面语义确认，也不能将回退路径当作满足转弯半径的控制轨迹。
+当前真实地图局部导航验证：park 自动路径约 10.85m、garden 约 15.4m，均为 Hybrid A* 非回退路径；park 手动三点约 7.35m。主窗口路径、局部地面叠加固定车高及 PNG 导出通过，结果保存在 `native_nav/validation/accepted_20260920/navigation/`。长距离绕障、多弯道和逐区域地面语义仍需独立验证。
 
 实体占据与高度分类分开保存：`occupied.raw` 保留非地面实体投影，`layer_mask.raw` 的第7位表示已占据但高度待定，第5位表示未确定空间。两者在主窗口独立勾选；高空实体不自动等同致命，待定高度仍保守阻挡规划。
 
 局部地面拟合失败时，依次用原低分位的1/3、1/6重试（默认30%→10%→5%）；保留原有效平面，恢复面仍须通过原质量门槛及邻接可靠地面的连续性检查。导出中的 `recovered_ground_patches` 记录恢复块数。每个 patch 可选的 `local_surface_grid` 按行优先保存细格区域生长结果：`null` 是没有通过验证的局部面；有效单元含局部平面系数、RMS、内点比例和原始支持点数。顶层的 `local_surface_cells` 统计有效细格数，`ground_model` 说明高度模型。粗 RANSAC 平面字段继续保留，兼容已有 UI；细格局部面不会将低障直接归为地面。
+
+## 真实地图导航全流程检查
+
+自动演示先检查完整车体和净空，再在最大安全连通域内选择连续直线路段，不更改代价地图，也不启用膨胀。手动多点规划仍使用原 Hybrid A*；导出 `fallback=true` 仅表示参考路径，不能当作车辆曲率路径。
+
+```powershell
+node native_nav/tests/check_navigation.js PCD/maps/lio_park_GlobalMap.pcd native_nav/validation/navigation_20260920/park_auto
+node native_nav/tests/check_navigation.js PCD/maps/lio_garden_GlobalMap.pcd native_nav/validation/navigation_20260920/garden_auto
+```
+
+检查会要求 Hybrid A* 成功且未回退，核对路径高程和 PNG 导出。主窗口手动多点验证坐标见主目录 README。

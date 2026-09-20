@@ -1,4 +1,4 @@
-param([switch]$Build, [switch]$Check)
+﻿param([switch]$Build, [switch]$Check)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Push-Location $PSScriptRoot

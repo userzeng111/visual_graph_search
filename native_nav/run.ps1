@@ -1,4 +1,4 @@
-param(
+﻿param(
     [switch]$Check,
     [Parameter(ValueFromRemainingArguments = $true)]
     [string[]]$CliArgs

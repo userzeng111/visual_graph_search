@@ -13,6 +13,8 @@
 .\start_pcd_nav.ps1                # 启动 Electron 与内嵌 VTK
 ```
 
+启动脚本兼容 Windows PowerShell 5.1 和 PowerShell 7；含中文的 `.ps1` 文件须保留 UTF-8 BOM 编码。
+
 本机默认依赖 PCL `D:/DevTools/PCL 1.12.1`、Electron `D:/DevTools/electron/node_modules/electron/dist/electron.exe`；可用 `PCDNAV_PCL_ROOT`、`PCDNAV_ELECTRON` 指定安装位置。真实地图置于 `PCD/maps`，程序中选择 PCD 文件运行。
 
 默认6m局部块、0.2m栅格，不降采样、不膨胀；地面保留实际起伏，车辆高度叠加在局部地面上。低障、车体、高空层可共存；小型近地灰点按有限邻域证据归一或作为疑似残影剔除，原始坐标仍可复查。支持主窗口旋转、平移、缩放、阶段切换和类别显隐。连续灰区与车辆路径可执行性仍有后续验证任务。

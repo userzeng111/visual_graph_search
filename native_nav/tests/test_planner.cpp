@@ -288,6 +288,69 @@ void testHugeYawTerminates() {
   require(plan.success && plan.fallback, "极大有限航向必须在有限时间内返回参考路径");
 }
 
+void testAutomaticHeadingPrecheck() {
+  Costmap cm = makeMap();
+  for (int row = 0; row < cm.rows; ++row) {
+    for (int col = 0; col < cm.cols; ++col) {
+      if (col < 26 || col > 33) cm.lethal[cm.index(row, col)] = 1;
+    }
+  }
+  const auto original_lethal = cm.lethal;
+  Vehicle vehicle;
+  PlannerOptions options;
+  const auto automatic = pcdnav::checkWaypoints(
+      cm, vehicle, {{6.0, 6.0, pcdnav::missingHeight, 0.0}}, options);
+  require(automatic.size() == 1 && automatic[0].valid &&
+              !automatic[0].requested_valid && !automatic[0].explicit_yaw,
+          "无航向的单点必须搜索整车可放置朝向，不能被默认水平朝向误拒绝");
+  require(std::hypot(automatic[0].accepted.x - 6.0,
+                     automatic[0].accepted.y - 6.0) < 1e-9,
+          "原地调整朝向即可放车时不得先吸附平移");
+  require(!automatic[0].blocked_cells.empty() &&
+              pcdnav::isPoseFree(cm, vehicle, automatic[0].accepted),
+          "预检应返回原始足迹冲突格，候选须通过同一整车碰撞检查");
+  const auto fixed = pcdnav::checkWaypoints(
+      cm, vehicle, {{6.0, 6.0, 0.0, 0.0}}, options);
+  require(!fixed[0].valid && fixed[0].explicit_yaw,
+          "显式水平朝向不得自动旋转后穿过窄走廊");
+  const auto all = pcdnav::checkWaypoints(
+      cm, vehicle, {{1.0, 6.0, pcdnav::missingHeight, 0.0},
+                    {6.0, 6.0, pcdnav::missingHeight, 0.0}}, options);
+  require(all.size() == 2 && !all[0].valid && all[1].valid,
+          "前点失败后仍须完成全部点预检，且不得越过两米吸附上限");
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{1.0, 6.0, pcdnav::missingHeight, 0.0},
+                    {6.0, 6.0, pcdnav::missingHeight, 0.0}}, options);
+  require(!plan.success && plan.failed_waypoint == 0 && plan.checks.size() == 2 &&
+              plan.path.empty() && plan.message.find("起点") != std::string::npos,
+          "规划失败应准确标记点名并保留全部预检诊断");
+  require(cm.lethal == original_lethal, "航向搜索不得移除地图障碍");
+}
+
+void testAutomaticGoalKeepsFreeHeading() {
+  Costmap cm = makeMap();
+  Vehicle vehicle;
+  vehicle.length = 1.0;
+  vehicle.width = 0.6;
+  vehicle.safety_margin = 0.05;
+  vehicle.min_turn_radius = 1.0;
+  PlannerOptions options;
+  options.step_size = 0.25;
+  options.snap_distance = 0.5;
+  const auto plan = pcdnav::planWaypoints(
+      cm, vehicle, {{2.0, 2.0, 0.0, 0.0},
+                    {3.0, 3.0, pcdnav::missingHeight, 0.0}}, options);
+  require(plan.success && !plan.fallback, "未指定终点朝向的曲率路径应成功");
+  const auto& reached = plan.path.back();
+  const auto& reported = plan.waypoints.back();
+  require(!plan.checks.back().explicit_yaw &&
+              std::hypot(reached.x - reported.x, reached.y - reported.y) <= options.goal_tolerance &&
+              reported.x == plan.checks.back().accepted.x &&
+              reported.yaw == plan.checks.back().accepted.yaw &&
+              pcdnav::isPoseFree(cm, vehicle, reached),
+          "自动航向目标须保留吸附点语义，路径按位置容差到达且保持整车安全");
+}
+
 void runTest(const char* name, void (*test)()) {
   std::cerr << "[开始] " << name << '\n';
   test();
@@ -308,6 +371,8 @@ int main() {
     runTest("参考路径回退", testFallbackIsClearlyMarked);
     runTest("参考路径吸附距离", testReferenceFallbackRespectsSnapDistance);
     runTest("极大航向", testHugeYawTerminates);
+    runTest("自动航向与全部路径点预检", testAutomaticHeadingPrecheck);
+    runTest("自动目标保留自由航向", testAutomaticGoalKeepsFreeHeading);
   } catch (const std::exception& error) {
     std::cerr << "[失败] " << error.what() << '\n';
     return 1;

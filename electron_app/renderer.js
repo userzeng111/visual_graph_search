@@ -14,7 +14,121 @@ let vtkDirect = null;
 let vtkDrag = null;
 let vtkWheel = 0;
 let vtkFrameSequence = -1;
+let vtkFrameGeneration = -1;
 let vtkPointer = null;
+let navCamera = null;
+let navPointer = null;
+let navSuppressClick = false;
+let waypointChecks = [];
+let checkRoles = [];
+let checkSequence = 0;
+let checkTimer = null;
+let mapNeedsRebuild = false;
+let routeCurrent = true;
+let vtkVehicleCurrent = true;
+let establishedInspect = '';
+let precheckMessage = '';
+
+function collectPipelineOptions(useAuto = false, costmapOnly = false) {
+  return {
+    pcd: $('pcd').value, embeddedView: true,
+    roi: $('roi').value.trim() || undefined, costmapOnly, autoGoals: useAuto,
+    resolution: $('res').value, voxel: $('voxel').value, vehicle: $('veh').value,
+    groundVoxel: $('groundVoxel').value, groundInlier: $('groundInlier').value,
+    groundClassify: $('groundClassify').value, noiseRadius: $('noiseRadius').value,
+    noiseNeighbors: $('noiseNeighbors').value, supportRadius: $('supportRadius').value,
+    obstacleGroundRadius: $('obstacleGroundRadius').value, maxStep: $('maxStep').value,
+    radius: $('radius').value, margin: $('margin').value, planner: $('planner').value,
+    allowReverse: $('reverse').checked, noSmooth: !$('smooth').checked,
+    via: $('via').value.split(/\n/).map((value) => value.trim()).filter(Boolean),
+    inspect: $('inspect').value.trim() || undefined,
+    start: useAuto ? undefined : ($('start').value.trim() || undefined),
+    goal: useAuto ? undefined : ($('goal').value.trim() || undefined),
+  };
+}
+
+function waypointRoles(options) {
+  return [options.start && '起点', ...options.via.map((_, i) => `中间点 ${i + 1}`),
+    options.goal && '终点'].filter(Boolean);
+}
+
+function clearRoute() {
+  routeCurrent = false;
+  vtkVehicleCurrent = vtkVehicleCurrent && !!establishedInspect && establishedInspect === $('inspect').value.trim();
+  if (navView) {
+    navView.path = [];
+    navView.meta.path_count = 0;
+    navView.meta.path_length = 0;
+    navView.result = null;
+  }
+  requestVtkView();
+}
+
+function invalidateChecks() {
+  checkSequence++;
+  clearTimeout(checkTimer);
+  waypointChecks = [];
+  checkRoles = [];
+  precheckMessage = '';
+  $('waypointStatus').textContent = '';
+}
+
+function showWaypointChecks(checks, roles, writeLog = true) {
+  waypointChecks = checks;
+  checkRoles = roles;
+  const lines = checks.map((check, index) => {
+    const p = check.requested;
+    const label = roles[index] || `路径点 ${index + 1}`;
+    const where = p ? ` (${p.x.toFixed(3)}, ${p.y.toFixed(3)})` : '';
+    let state = check.valid ? check.requested_valid ? '当前整车位姿可放置'
+      : '原位姿有冲突，2 米内存在可用候选' : '未找到有效整车位姿';
+    if (check.valid && !check.requested_valid && check.accepted && p) {
+      const a = check.accepted;
+      state += ` (${a.x.toFixed(3)}, ${a.y.toFixed(3)})，偏移 ${Math.hypot(a.x - p.x, a.y - p.y).toFixed(3)} m，朝向 ${(a.yaw * 180 / Math.PI).toFixed(1)}°`;
+    }
+    return `${label}${where}：${state}${check.reason ? `；${check.reason}` : ''}`;
+  });
+  $('waypointStatus').textContent = lines.join('\n');
+  if (writeLog) lines.forEach((line) => log(`整车预检 · ${line}`));
+  precheckMessage = checks.some((check) => !check.valid)
+    ? '部分路径点无法放置整车，请查看下方预检与红色足迹。'
+    : '已找到各点可用位姿；全程可达性仍需点击“开始路径规划”验证。';
+  drawNav();
+  if (!running) $('statusNav').textContent = $('planHint').textContent;
+}
+
+function scheduleWaypointCheck() {
+  invalidateChecks();
+  if (!navView || running || typeof window.pcdnav.checkWaypoints !== 'function') return;
+  const options = collectPipelineOptions();
+  const roles = waypointRoles(options);
+  if (!roles.length) return;
+  const sequence = checkSequence;
+  precheckMessage = '正在检查整车足迹、局部地面和顶部余量…';
+  updatePlanHint();
+  checkTimer = setTimeout(async () => {
+    try {
+      const response = await window.pcdnav.checkWaypoints(options);
+      if (sequence !== checkSequence || running) return;
+      if (response.ok) {
+        mapNeedsRebuild = false;
+        showWaypointChecks(response.checks || [], roles);
+      } else {
+        if (response.requiresRebuild) mapNeedsRebuild = true;
+        precheckMessage = response.message || '整车预检失败，请查看参数';
+        $('waypointStatus').textContent = precheckMessage;
+        drawNav();
+        $('statusNav').textContent = $('planHint').textContent;
+      }
+    } catch (error) {
+      if (sequence !== checkSequence || running) return;
+      precheckMessage = `整车预检失败：${error.message || error}`;
+      $('waypointStatus').textContent = precheckMessage;
+      updatePlanHint();
+      $('statusNav').textContent = $('planHint').textContent;
+    }
+  }, 300);
+}
 
 function log(s) {
   $('log').textContent += s + '\n';
@@ -71,7 +185,10 @@ function overlayMask() {
     const bit = Number(input.dataset.overlay);
     if (input.checked && Number.isInteger(bit) && bit > 0) mask |= bit;
   });
-  return found ? mask : 27;
+  mask = found ? mask : 27;
+  if (!routeCurrent) mask &= ~8;
+  if (!vtkVehicleCurrent) mask &= ~16;
+  return mask;
 }
 
 function regionColor(v) {
@@ -102,13 +219,19 @@ function computeTransform() {
   const { meta } = navView;
   const w_m = meta.cols * meta.resolution;
   const h_m = meta.rows * meta.resolution;
-  const pad = 24;
-  const scale = Math.min(
+  const rect = cvNav.getBoundingClientRect();
+  const pad = 24 * cvNav.width / Math.max(rect.width, 1);
+  if (!navCamera) navCamera = {
+    centerX: meta.origin_x + w_m / 2,
+    centerY: meta.origin_y + h_m / 2,
+    zoom: 1,
+  };
+  const scale = navCamera.zoom * Math.max(1e-6, Math.min(
     (cvNav.width - 2 * pad) / Math.max(w_m, 1e-6),
     (cvNav.height - 2 * pad) / Math.max(h_m, 1e-6)
-  );
-  const ox = pad + (cvNav.width - 2 * pad - w_m * scale) / 2;
-  const oy = pad + (cvNav.height - 2 * pad - h_m * scale) / 2;
+  ));
+  const ox = cvNav.width / 2 - (navCamera.centerX - meta.origin_x) * scale;
+  const oy = cvNav.height / 2 - (meta.origin_y + h_m - navCamera.centerY) * scale;
   return { scale, ox, oy, w_m, h_m, origin_x: meta.origin_x, origin_y: meta.origin_y };
 }
 
@@ -124,19 +247,139 @@ function worldToPix(x, y) {
 function cssToWorldNav(cssX, cssY) {
   const t = T || computeTransform();
   if (!t) return [0, 0];
-  const px = cssX * devicePixelRatio;
-  const py = cssY * devicePixelRatio;
+  const rect = cvNav.getBoundingClientRect();
+  const px = cssX * cvNav.width / Math.max(rect.width, 1);
+  const py = cssY * cvNav.height / Math.max(rect.height, 1);
   return [
     t.origin_x + (px - t.ox) / t.scale,
     t.origin_y + (t.h_m - (py - t.oy) / t.scale),
   ];
 }
 
+function updatePlanHint() {
+  const start = $('start').value.trim();
+  const goal = $('goal').value.trim();
+  const viaCount = $('via').value.split(/\n/).filter((value) => value.trim()).length;
+  $('planHint').textContent = running ? '正在计算，请等待任务完成。'
+    : !$('pcd').value ? '先选择 PCD 并构建代价地图，再设置路径点。'
+    : mapNeedsRebuild ? '建图参数已变化，当前显示为旧地图。请重新构建；开始规划也会先重建。'
+    : !start || !goal ? `待设置${!start && !goal ? '起点和终点' : !start ? '起点' : '终点'}；${precheckMessage || '可在地图上点选或输入坐标。'}`
+    : precheckMessage ? precheckMessage
+    : `起终点已设置 · ${viaCount} 个中间点。点击顶部“开始路径规划”。`;
+}
+
+function pathPointsChanged() {
+  clearRoute();
+  scheduleWaypointCheck();
+  drawNav();
+  // 修改点位后，旧规划结果或缺点提示已经过期。
+  $('statusNav').textContent = $('planHint').textContent;
+}
+
+function drawWaypointChecks() {
+  if (mapNeedsRebuild) return;
+  const [length, width] = $('veh').value.split(',').map(Number);
+  const margin = Number($('margin').value);
+  if (![length, width, margin].every(Number.isFinite) || length <= 0 || width <= 0 || margin < 0) return;
+  const halfLength = length / 2 + margin;
+  const halfWidth = width / 2 + margin;
+  const footprint = (pose, color, dashed) => {
+    if (!pose || ![pose.x, pose.y, pose.yaw].every(Number.isFinite)) return;
+    const co = Math.cos(pose.yaw), si = Math.sin(pose.yaw);
+    ctxNav.beginPath();
+    [[halfLength, halfWidth], [halfLength, -halfWidth], [-halfLength, -halfWidth], [-halfLength, halfWidth]]
+      .forEach(([x, y], i) => {
+        const [px, py] = worldToPix(pose.x + co * x - si * y, pose.y + si * x + co * y);
+        if (i) ctxNav.lineTo(px, py); else ctxNav.moveTo(px, py);
+      });
+    ctxNav.closePath();
+    ctxNav.strokeStyle = color;
+    ctxNav.lineWidth = 2 * devicePixelRatio;
+    ctxNav.setLineDash(dashed ? [5 * devicePixelRatio, 4 * devicePixelRatio] : []);
+    ctxNav.stroke();
+    const [cx, cy] = worldToPix(pose.x, pose.y);
+    const [fx, fy] = worldToPix(pose.x + co * halfLength, pose.y + si * halfLength);
+    ctxNav.beginPath(); ctxNav.moveTo(cx, cy); ctxNav.lineTo(fx, fy); ctxNav.stroke();
+  };
+  ctxNav.save();
+  for (const check of waypointChecks) {
+    ctxNav.fillStyle = '#ff3c63';
+    for (const [row, col] of check.blocked_cells || []) {
+      const m = navView.meta;
+      const [x, y] = worldToPix(m.origin_x + col * m.resolution, m.origin_y + (row + 1) * m.resolution);
+      ctxNav.fillRect(x, y, m.resolution * T.scale, m.resolution * T.scale);
+    }
+    footprint(check.requested, check.requested_valid ? '#62c9ff' : '#ff3c63', false);
+    if (check.valid && !check.requested_valid) footprint(check.accepted, '#62c9ff', true);
+  }
+  ctxNav.restore();
+}
+
+function drawPickedPoints() {
+  const rect = cvNav.getBoundingClientRect();
+  const ratio = cvNav.width / Math.max(rect.width, 1);
+  const drawPoint = (text, label, color) => {
+    const parts = text.trim().split(',');
+    if (parts.length < 2 || parts.length > 3 || parts.some((part) => !part.trim())) return;
+    const values = parts.map(Number);
+    if (!values.every(Number.isFinite)) return;
+    const [x, y] = worldToPix(values[0], values[1]);
+    ctxNav.beginPath();
+    ctxNav.arc(x, y, 6 * ratio, 0, 2 * Math.PI);
+    ctxNav.fillStyle = color;
+    ctxNav.fill();
+    ctxNav.lineWidth = 2 * ratio;
+    ctxNav.strokeStyle = '#0d1014';
+    ctxNav.stroke();
+    ctxNav.font = `bold ${13 * ratio}px "Microsoft YaHei", sans-serif`;
+    ctxNav.lineWidth = 3 * ratio;
+    ctxNav.strokeText(label, x + 10 * ratio, y - 8 * ratio);
+    ctxNav.fillStyle = color;
+    ctxNav.fillText(label, x + 10 * ratio, y - 8 * ratio);
+  };
+  drawPoint($('start').value, '起点', '#5dcc80');
+  drawPoint($('goal').value, '终点', '#ff6276');
+  $('via').value.split(/\n/).map((text) => text.trim()).filter(Boolean)
+    .forEach((text, index) => drawPoint(text, `中间点 ${index + 1}`, '#ffe16b'));
+  drawPoint($('inspect').value, '车高检查', '#62c9ff');
+}
+
+function drawGroundCompletions(visible) {
+  if (!$('showCompletion').checked || !navView.groundCompletions?.length) return;
+  const m = navView.meta;
+  ctxNav.save();
+  ctxNav.globalAlpha = 0.85;
+  for (const record of navView.groundCompletions) {
+    const index = record.index;
+    if (!Number.isInteger(index) || index < 0 || index >= m.rows * m.cols) continue;
+    const base = (navView.baseRegion || navView.region)?.[index] ?? 5;
+    const layers = navView.layerMask?.[index] ?? (1 << base);
+    if (visibleRegion(layers, visible) < 0) continue;
+    const kind = navView.completionKind?.[index] ?? record.kind;
+    if (kind !== 1 && kind !== 2) continue;
+    const row = Math.floor(index / m.cols), col = index % m.cols;
+    const [x, y] = worldToPix(m.origin_x + col * m.resolution, m.origin_y + (row + 1) * m.resolution);
+    ctxNav.fillStyle = kind === 1 ? '#39cbd5' : '#ffd75a';
+    ctxNav.fillRect(x, y, m.resolution * T.scale, m.resolution * T.scale);
+  }
+  ctxNav.restore();
+}
+
 function drawNav() {
+  updatePlanHint();
   ctxNav.setTransform(1, 0, 0, 1, 0, 0);
   ctxNav.fillStyle = '#0d1014';
   ctxNav.fillRect(0, 0, cvNav.width, cvNav.height);
-  if (!navView) return;
+  if (!navView) {
+    ctxNav.save();
+    ctxNav.fillStyle = '#9aafc4';
+    ctxNav.font = `${14 * devicePixelRatio}px "Microsoft YaHei", sans-serif`;
+    ctxNav.textAlign = 'center';
+    ctxNav.fillText(running ? '正在计算，请查看底部运行状态'
+      : '选择 PCD 文件，然后点击顶部“构建代价地图”', cvNav.width / 2, cvNav.height / 2);
+    ctxNav.restore();
+    return;
+  }
   T = computeTransform();
   const { rows, cols, path } = navView;
   const baseRegion = navView.baseRegion || navView.region;
@@ -163,6 +406,7 @@ function drawNav() {
   const dh = rows * navView.meta.resolution * T.scale;
   ctxNav.imageSmoothingEnabled = false;
   ctxNav.drawImage(off, T.ox, T.oy, dw, dh);
+  drawGroundCompletions(visible);
   if (path && path.length) {
     ctxNav.beginPath();
     path.forEach((p, i) => {
@@ -179,9 +423,12 @@ function drawNav() {
     ctxNav.fillStyle = '#ff6276';
     ctxNav.beginPath(); ctxNav.arc(gx, gy, 7, 0, 6.3); ctxNav.fill();
   }
+  drawWaypointChecks();
+  drawPickedPoints();
 }
 
 cvNav.addEventListener('click', (ev) => {
+  if (navSuppressClick) { navSuppressClick = false; return; }
   if (!navView || running) { log('请先完成代价地图生成'); return; }
   const rect = cvNav.getBoundingClientRect();
   const [x, y] = cssToWorldNav(ev.clientX - rect.left, ev.clientY - rect.top);
@@ -189,24 +436,130 @@ cvNav.addEventListener('click', (ev) => {
   const c = Math.floor((x - m.origin_x) / m.resolution);
   const r = Math.floor((y - m.origin_y) / m.resolution);
   if (c < 0 || r < 0 || c >= m.cols || r >= m.rows) { log('点选位置在地图之外'); return; }
-  const text = `${x.toFixed(2)},${y.toFixed(2)}`;
+  const text = `${x},${y}`;
   const mode = $('pickMode').value;
   if (mode === 'via') $('via').value = [$('via').value.trim(), text].filter(Boolean).join('\n');
   else $(mode).value = text;
   if (mode === 'start') $('pickMode').value = 'goal';
+  if (mode === 'inspect') inspectChanged();
+  else pathPointsChanged();
+  const role = mode === 'start' ? '起点' : mode === 'goal' ? '终点'
+    : mode === 'via' ? `中间点 ${$('via').value.trim().split(/\n/).length}` : '车高检查';
+  if (mapNeedsRebuild) { log(`${role}选中 ${text}；当前地图参数已过期，请重建后检查整车。`); return; }
   const g = m.ground_z[r * m.cols + c];
   const hasGround = Number.isFinite(g);
-  log(`选中 ${text} | 地面 ${hasGround ? g.toFixed(3) + ' m' : '未知'} | 固定车高 ${m.vehicle_height} m | 车顶 ${hasGround ? (g + m.vehicle_height).toFixed(3) + ' m' : '未知'}`);
+  const vehicle = $('veh').value.split(',').map(Number);
+  const height = Number.isFinite(vehicle[2]) ? vehicle[2] : m.vehicle_height;
+  const headroom = Number.isFinite(vehicle[3]) ? vehicle[3] : m.headroom;
+  log(`${role}选中 ${text} | 地面 ${hasGround ? g.toFixed(3) + ' m' : '未知'} | 固定车高 ${height} m | 车顶 ${hasGround ? (g + height).toFixed(3) + ' m' : '未知'} | 顶部检查高度（含余量）${hasGround && Number.isFinite(headroom) ? (g + height + headroom).toFixed(3) + ' m' : '未知'}`);
   const ceiling = m.ceiling_z[r * m.cols + c];
+  const known = navView.ceilingKnown?.[r * m.cols + c];
+  const cell = r * m.cols + c;
+  const completion = navView.groundCompletions?.find(record => record.index === cell);
+  const completionKind = navView.completionKind?.[cell] ?? completion?.kind ?? 0;
+  const groundSource = completionKind === 1 ? '真实近地点回收（高程取局部面）'
+    : completionKind === 2 ? '无点孔洞补全（高程为局部面推断）'
+    : hasGround ? '原有局部面支撑（未做孔洞补全）' : '无可靠地面支撑（未补全）';
+  log(`地面来源：${groundSource}`);
+  if (completion) {
+    if (completion.observed_point?.length === 3) {
+      log(`回收的真实近地点：(${completion.observed_point.map(value => value.toFixed(3)).join(', ')}) m`);
+    }
+    const sources = (completion.source_cells || []).map(index => `(${Math.floor(index / m.cols)},${index % m.cols})`).join('、');
+    log(`补全来源格（行,列）：${sources || '未记录'} | 原地面：${Number.isFinite(completion.original_ground_z) ? completion.original_ground_z.toFixed(3) + ' m' : '未知'}`);
+    const error = completion.max_prediction_error, distance = completion.max_support_distance;
+    log(`最大预测误差：${Number.isFinite(error) ? error.toFixed(3) + ' m' : '未记录'} | 最远支撑距离：${Number.isFinite(distance) ? distance.toFixed(3) + ' m' : '未记录'}`);
+  }
   const reference = m.reference_ground_z?.[r * m.cols + c];
-  log(`实体占据：${navView.occupied?.[r * m.cols + c] ? '已观测' : '无'} | 障碍分类参考地面：${Number.isFinite(reference) ? reference.toFixed(3) + ' m' : '待定'} | 规划阻挡：${navView.lethal?.[r * m.cols + c] ? '是' : '否'}`);
-  log(`已分类最近非地面点：${Number.isFinite(ceiling) ? ceiling.toFixed(3) + ' m' : '未确定'} | 代价 ${m.cost[r * m.cols + c]}`);
+  log(`实体占据：${navView.occupied?.[r * m.cols + c] ? '已观测' : '无'} | 障碍分类参考地面：${Number.isFinite(reference) ? reference.toFixed(3) + ' m' : '待定'} | 当前单格阻挡：${navView.lethal?.[r * m.cols + c] ? '是' : '否'}（不代表整车可通行，须整车预检）`);
+  const ceilingDescription = known === 3 ? '推断开放（来自周边支撑格，非本格净空观测）'
+    : known === 4 && Number.isFinite(ceiling) ? `推断有限顶面 ${ceiling.toFixed(3)} m（非本格净空观测）`
+    : known === 1 ? '开放，未检测到顶部实体（原有地面支撑格）'
+    : known === 2 && Number.isFinite(ceiling) ? `有限，最近非地面点 ${ceiling.toFixed(3)} m` : '未知';
+  log(`当前单格顶部：${ceilingDescription} | 代价 ${m.cost[r * m.cols + c]}`);
   const layers = navView.layerMask?.[r * m.cols + c];
   if (layers !== undefined) {
     const names = ['空闲', '致命', '低障', '高空实体', '膨胀', '未确定空间', '地形超限', '已占据·高度待定'];
     log(`该格同时存在：${names.filter((_, i) => layers & (1 << i)).join('、') || '无已分类层'}`);
     if (navView.unclassified?.[r * m.cols + c]) log('该格观测到未定高度实体，保持不可通行');
   }
+});
+
+cvNav.addEventListener('pointerdown', (event) => {
+  if (!navView || running || (event.button !== 0 && event.button !== 1)) return;
+  navSuppressClick = false;
+  navPointer = {
+    id: event.pointerId, pan: event.button === 1 || event.shiftKey,
+    startX: event.clientX, startY: event.clientY,
+    x: event.clientX, y: event.clientY,
+  };
+  if (navPointer.pan) event.preventDefault();
+  if (typeof cvNav.setPointerCapture === 'function') cvNav.setPointerCapture(event.pointerId);
+});
+cvNav.addEventListener('pointermove', (event) => {
+  if (!navPointer || navPointer.id !== event.pointerId || running) return;
+  const dx = event.clientX - navPointer.x;
+  const dy = event.clientY - navPointer.y;
+  navPointer.x = event.clientX;
+  navPointer.y = event.clientY;
+  if (Math.hypot(event.clientX - navPointer.startX, event.clientY - navPointer.startY) > 4) {
+    navSuppressClick = true;
+  }
+  if (!navPointer.pan || !navSuppressClick) return;
+  const rect = cvNav.getBoundingClientRect();
+  navCamera.centerX -= dx * cvNav.width / Math.max(rect.width, 1) / T.scale;
+  navCamera.centerY += dy * cvNav.height / Math.max(rect.height, 1) / T.scale;
+  drawNav();
+});
+function endNavPointer(event) {
+  if (!navPointer || event.pointerId !== navPointer.id) return;
+  if (navPointer.pan || event.type === 'pointercancel') navSuppressClick = true;
+  if (typeof cvNav.releasePointerCapture === 'function') cvNav.releasePointerCapture(event.pointerId);
+  navPointer = null;
+}
+cvNav.addEventListener('pointerup', endNavPointer);
+cvNav.addEventListener('pointercancel', endNavPointer);
+cvNav.addEventListener('wheel', (event) => {
+  if (!navView || running) return;
+  event.preventDefault();
+  const rect = cvNav.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  const before = cssToWorldNav(x, y);
+  const delta = event.deltaY * (event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? rect.height : 1);
+  navCamera.zoom = Math.max(0.2, Math.min(64, navCamera.zoom * Math.exp(-delta * 0.0015)));
+  T = computeTransform();
+  const after = cssToWorldNav(x, y);
+  navCamera.centerX += before[0] - after[0];
+  navCamera.centerY += before[1] - after[1];
+  drawNav();
+}, { passive: false });
+if ($('btnNavFit')) $('btnNavFit').onclick = () => { navCamera = null; drawNav(); };
+$('showCompletion').addEventListener('change', drawNav);
+function inspectChanged() {
+  vtkVehicleCurrent = false;
+  drawNav();
+  requestVtkView();
+}
+for (const id of ['start', 'goal', 'via', 'inspect']) {
+  $(id).addEventListener('input', id === 'inspect' ? inspectChanged : pathPointsChanged);
+}
+for (const id of ['roi', 'res', 'voxel', 'groundVoxel', 'groundInlier', 'groundClassify',
+  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep']) {
+  $(id).addEventListener('input', () => {
+    vtkVehicleCurrent = false;
+    mapNeedsRebuild = !!navView;
+    pathPointsChanged();
+  });
+}
+for (const id of ['margin', 'radius', 'planner', 'reverse', 'smooth']) {
+  $(id).addEventListener(id === 'planner' || id === 'reverse' || id === 'smooth' ? 'change' : 'input', pathPointsChanged);
+}
+$('veh').addEventListener('input', () => {
+  vtkVehicleCurrent = false;
+  const [, , height, headroom] = $('veh').value.split(',').map(Number);
+  if (navView && (height !== navView.meta.vehicle_height || headroom !== navView.meta.headroom)) mapNeedsRebuild = true;
+  pathPointsChanged();
 });
 
 // ---- 内嵌 VTK 离屏帧 ----
@@ -236,6 +589,12 @@ function viewCommand() {
 
 function showVtkFrame(frame) {
   if (!navView || !frame || typeof frame.image !== 'string') return;
+  const generation = Number(frame.generation);
+  if (Number.isSafeInteger(generation)) {
+    if (generation < vtkFrameGeneration) return;
+    if (generation > vtkFrameGeneration) vtkFrameSequence = -1;
+    vtkFrameGeneration = generation;
+  }
   const sequence = Number(frame.sequence);
   if (Number.isFinite(sequence) && sequence < vtkFrameSequence) return;
   if (Number.isFinite(sequence)) vtkFrameSequence = sequence;
@@ -374,6 +733,8 @@ cvDbg.addEventListener('wheel', (event) => {
 }, { passive: false });
 
 if (typeof ResizeObserver === 'function') {
+  // 日志展开或布局变化也会改变画布尺寸，保持点选坐标与显示一致。
+  new ResizeObserver(resizeAll).observe(cvNav);
   new ResizeObserver(() => requestVtkView()).observe(cvDbg);
 }
 
@@ -381,64 +742,100 @@ if (typeof ResizeObserver === 'function') {
 async function run(useAuto = false, costmapOnly = false) {
   if (running) return;
   const pcd = $('pcd').value;
-  if (!pcd) { log('请先选择 PCD'); return; }
+  if (!pcd) {
+    log('请先选择 PCD');
+    $('statusNav').textContent = '请先选择 PCD 文件，再构建地图或规划路径';
+    return;
+  }
+  if (!useAuto && !costmapOnly && (!$('start').value.trim() || !$('goal').value.trim())) {
+    log('手动规划需要起点和终点，请先在地图点选或填写坐标');
+    $('statusNav').textContent = '请设置手动规划的起点和终点';
+    return;
+  }
+  const controls = [...document.querySelectorAll('button,input,select,textarea')]
+    .map((element) => [element, element.disabled]);
   running = true;
-  navView = null;
-  stages = null;
-  T = null;
-  clearVtk();
+  establishedInspect = '';
+  vtkVehicleCurrent = false;
+  navPointer = null;
+  invalidateChecks();
+  clearRoute();
   drawNav();
-  document.querySelectorAll('button').forEach((button) => { button.disabled = true; });
-  $('statusNav').textContent = '运行中…';
-  log(costmapOnly ? '构建离线代价地图…' : '运行离线流程…');
+  controls.forEach(([element]) => { element.disabled = true; });
+  const actionButton = $(costmapOnly ? 'btnBuild' : useAuto ? 'btnAuto' : 'btnRun');
+  const actionLabel = actionButton.textContent;
+  actionButton.textContent = costmapOnly ? '构建中…' : '规划中…';
+  const progress = costmapOnly ? '正在构建离线代价地图…'
+    : '正在检查地图参数并规划路径；参数一致时复用已建地图…';
+  $('statusNav').textContent = progress;
+  log(progress);
   try {
-    const r = await window.pcdnav.runPipeline({
-      pcd,
-      embeddedView: true,
-      roi: $('roi').value.trim() || undefined,
-      costmapOnly,
-      autoGoals: useAuto,
-      resolution: $('res').value,
-      voxel: $('voxel').value,
-      vehicle: $('veh').value,
-      groundVoxel: $('groundVoxel').value,
-      groundInlier: $('groundInlier').value,
-      groundClassify: $('groundClassify').value,
-      noiseRadius: $('noiseRadius').value,
-      noiseNeighbors: $('noiseNeighbors').value,
-      supportRadius: $('supportRadius').value,
-      obstacleGroundRadius: $('obstacleGroundRadius').value,
-      maxStep: $('maxStep').value,
-      radius: $('radius').value,
-      margin: $('margin').value,
-      planner: $('planner').value,
-      allowReverse: $('reverse').checked,
-      noSmooth: !$('smooth').checked,
-      via: $('via').value.split(/\n/).map((value) => value.trim()).filter(Boolean),
-      inspect: $('inspect').value.trim() || undefined,
-      start: useAuto ? undefined : ($('start').value || undefined),
-      goal: useAuto ? undefined : ($('goal').value || undefined),
-    });
+    const options = collectPipelineOptions(useAuto, costmapOnly);
+    const r = await window.pcdnav.runPipeline(options);
     if (!r.payload) log(r.log || '未生成结果');
+    if (!r.ok) $('logPanel').open = true;
     if (r.payload) {
       navView = r.payload;
       stages = r.stages;
+      mapNeedsRebuild = false;
+      routeCurrent = true;
+      // 原生 CLI 在导出前验证 inspect；即使规划失败，有结果也说明独立检查车体已建立。
+      establishedInspect = options.inspect || '';
+      vtkVehicleCurrent = true;
+      if (navView.result?.checks?.length) {
+        const roles = useAuto ? ['自动起点', ...options.via.map((_, i) => `中间点 ${i + 1}`), '自动终点'] : waypointRoles(options);
+        showWaypointChecks(navView.result.checks, roles);
+      }
       T = computeTransform();
       drawNav();
       drawDebug();
       const m = navView.meta;
+      if (!useAuto && !costmapOnly) {
+        const requested = [
+          ['起点', $('start').value],
+          ...$('via').value.split(/\n/).map((text) => text.trim()).filter(Boolean)
+            .map((text, index) => [`中间点 ${index + 1}`, text]),
+          ['终点', $('goal').value],
+        ];
+        (navView.result?.waypoints || []).forEach((point, index) => {
+          if (!requested[index]) return;
+          const [label, text] = requested[index];
+          const [x, y] = text.split(',').map(Number);
+          const offset = Math.hypot(point.x - x, point.y - y);
+          if (Number.isFinite(offset) && offset > 0.001) {
+            log(`${label}吸附：请求 (${x.toFixed(6)}, ${y.toFixed(6)}) → 预检候选 (${point.x.toFixed(6)}, ${point.y.toFixed(6)})，偏移 ${offset.toFixed(3)} m`);
+          }
+        });
+      }
       $('statusNav').textContent =
-        `${r.ok ? '成功' : '失败'}：${navView.result.message} | 代价图 ${m.rows}×${m.cols}@${m.resolution}m | 路径 ${m.path_count} 点 / ${m.path_length.toFixed(1)} m`;
+        `${r.ok ? '成功' : '失败'}：${navView.result.message} | ${r.reusedMap ? '复用已建地图' : '地图已构建'} ${m.rows}×${m.cols}@${m.resolution}m | 路径 ${m.path_count} 点 / ${m.path_length.toFixed(1)} m`;
+      const failed = navView.result.failed_waypoint;
+      if (Number.isInteger(failed) && failed >= 0) {
+        const label = checkRoles[failed] || `路径点 ${failed + 1}`;
+        log(`失败点：${label}；${navView.result.message}`);
+      }
+      const segment = navView.result.failed_segment;
+      if (Number.isInteger(segment) && segment >= 0) {
+        const section = `${checkRoles[segment] || `路径点 ${segment + 1}`} → ${checkRoles[segment + 1] || `路径点 ${segment + 2}`}`;
+        log(`失败路段：${section}；点位可放置不代表路段可达。`);
+        precheckMessage = `${section}规划失败；点位可放置不代表路段可达。`;
+      } else if (!costmapOnly && r.ok) {
+        precheckMessage = '路径规划成功；修改点位后会清除旧路线并重新检查。';
+      }
       log(`结果保存在 ${r.exportDir}`);
     } else {
-      $('statusNav').textContent = '失败';
+      $('statusNav').textContent = `失败：${r.message || r.log || '未生成结果'}${navView ? '；保留地图，可调整路径点后重试' : ''}`;
     }
   } catch (error) {
     log(`运行失败：${error.message}`);
-    $('statusNav').textContent = '失败';
+    $('statusNav').textContent = `失败：${error.message}${navView ? '；保留地图，可调整路径点后重试' : ''}`;
+    $('logPanel').open = true;
   } finally {
     running = false;
-    document.querySelectorAll('button').forEach((button) => { button.disabled = false; });
+    actionButton.textContent = actionLabel;
+    controls.forEach(([element, disabled]) => { element.disabled = disabled; });
+    if (costmapOnly && navView && !mapNeedsRebuild) scheduleWaypointCheck();
+    updatePlanHint();
   }
 }
 
@@ -451,8 +848,17 @@ $('btnPick').onclick = async () => {
   navView = null;
   stages = null;
   T = null;
+  navCamera = null;
+  navPointer = null;
+  navSuppressClick = false;
+  invalidateChecks();
+  mapNeedsRebuild = false;
+  routeCurrent = true;
+  establishedInspect = '';
+  vtkVehicleCurrent = true;
   clearVtk();
   for (const id of ['start', 'goal', 'via', 'inspect', 'roi']) $(id).value = '';
+  $('pickMode').value = 'start';
   drawNav();
   $('statusNav').textContent = '已选择地图，请生成代价地图';
   log('地图: ' + p);
@@ -464,8 +870,8 @@ $('btnVtk').onclick = async () => {
   if (!navView) await run(false, true);
   if (navView) activatePanel('dbg');
 };
-$('btnViaUndo').onclick = () => { const lines = $('via').value.trim().split(/\n/); lines.pop(); $('via').value = lines.join('\n'); };
-$('btnViaClear').onclick = () => { $('via').value = ''; };
+$('btnViaUndo').onclick = () => { const lines = $('via').value.trim().split(/\n/); lines.pop(); $('via').value = lines.join('\n'); pathPointsChanged(); };
+$('btnViaClear').onclick = () => { $('via').value = ''; pathPointsChanged(); };
 $('btnSave').onclick = async () => {
   try {
     const p = await window.pcdnav.saveMap();
@@ -475,6 +881,9 @@ $('btnSave').onclick = async () => {
 window.pcdnav.onLog((text) => {
   $('log').textContent += text;
   $('log').scrollTop = $('log').scrollHeight;
+});
+$('logPanel').addEventListener('toggle', () => {
+  if ($('logPanel').open) $('log').scrollTop = $('log').scrollHeight;
 });
 
 resizeAll();

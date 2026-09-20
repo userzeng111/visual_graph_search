@@ -38,7 +38,8 @@ static void usage() {
     <<"  --save-png 地图.png 保存俯视图；--inspect x,y 在图中显示固定车体\n"
     <<"  --inflate 显式启用代价地图膨胀；默认使用车辆足迹检查，不膨胀\n"
     <<"  --terrain-limits 显式启用旧版地形台阶限制；--obstacle-ground-radius 3.0\n"
-    <<"  局部面保留 RANSAC 粗面；区域生长细格局部面只由原始点验证，不放行未知格\n"
+    <<"  局部面保留起伏；有证据的内部小缺口可补全并独立标记，边缘未知仍不可通行\n"
+    <<"  --no-ground-completion 禁用真实点回收与内部小缺口补全，供同地图对照\n"
     <<"  --costmap-only 仅建图；--maps-dir 目录 [--map-name 文件名] 选择离线地图\n"
     <<"  --roi xmin,ymin,xmax,ymax 可选离线局部区域\n";
 }
@@ -82,6 +83,7 @@ int main(int argc,char** argv) {
       else if(a=="--min-points"){opt.min_points_per_cell=integer();if(opt.min_points_per_cell>65535)throw std::runtime_error("每格最小点数不得超过 65535");}
       else if(a=="--inflate")opt.enable_inflation=true;
       else if(a=="--terrain-limits")opt.enable_terrain_limits=true;
+      else if(a=="--no-ground-completion")opt.enable_ground_completion=false;
       else if(a=="--obstacle-ground-radius")opt.obstacle_ground_radius=num();
       else if(a=="--vehicle"){auto v=values(next(),a);if(v.size()!=4)throw std::runtime_error("车辆参数应为 长,宽,高,顶部余量");opt.vehicle.length=v[0];opt.vehicle.width=v[1];opt.vehicle.height=v[2];opt.vehicle.headroom=v[3];}
       else if(a=="--length")opt.vehicle.length=num();else if(a=="--width")opt.vehicle.width=num();else if(a=="--height")opt.vehicle.height=num();
@@ -137,6 +139,11 @@ int main(int argc,char** argv) {
     scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles;scene.patches=&ground.patches;stage(scene,"4 地面内点与非地面点","04_segmentation.png");
     scene={};scene.cloud=stages.relative;stage(scene,"5 非地面点相对高度（仅此图使用相对 Z）","05_relative.png");
     auto cm=buildLocalCostmap(stages.filtered,ground,opt);
+    const auto recovered_cells=std::count_if(cm.ground_completions.begin(),cm.ground_completions.end(),[](const GroundCompletion& c){return c.kind==1;});
+    std::cout<<"[5.1] 地面补全：真实点回收 "<<recovered_cells<<" 格，内部缺口推断 "
+             <<cm.ground_completions.size()-static_cast<size_t>(recovered_cells)<<" 格；净空推断单独标记\n";
+    scene={};scene.costmap=&cm;scene.ground_completion=true;scene.top_view=true;
+    stage(scene,"5.1 地面补全来源验证","05_ground_completion.png");
     std::vector<size_t> layer_counts(8,0);for(auto mask:cm.layer_mask)for(size_t bit=0;bit<layer_counts.size();++bit)if((mask&(uint8_t{1}<<bit))!=0)++layer_counts[bit];
     size_t legacy_free=0;for(auto r:cm.region)if(r==0)++legacy_free;
     std::cout<<"[6] 代价地图 "<<cm.rows<<"x"<<cm.cols<<" 图层位统计（同一格可共存）：可行 "<<layer_counts[0]<<" 车体障碍 "<<layer_counts[1]<<" 低障 "<<layer_counts[2]<<" 高空 "<<layer_counts[3]<<" 膨胀 "<<layer_counts[4]<<" 未知空间 "<<layer_counts[5]<<" 地形超限 "<<layer_counts[6]<<" 已占据待定 "<<layer_counts[7]<<"；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 "<<legacy_free<<"/"<<cm.region.size()<<"\n";
@@ -155,8 +162,9 @@ int main(int argc,char** argv) {
     if(!out.empty()){std::string error;if(!exportForUi(cm,plan,ground,stages,opt,out,error))throw std::runtime_error(error);std::cout<<"导出目录："<<out<<"\n";}
     std::cout<<"总耗时 "<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count()<<" ms\n";
     if(embedded) {
+      std::cout<<"@@NAV_READY 1\n";
       std::cout<<"@@VTK_READY\n";
-      showEmbeddedVtk(stages,ground,cm,display,opt.vehicle,fs::u8path(pcd).filename().u8string(),(fs::u8path(out)/"vtk_frame.png").u8string());
+      showEmbeddedVtk(stages,ground,cm,display,opt,planner,fs::u8path(pcd).filename().u8string(),(fs::u8path(out)/"vtk_frame.png").u8string());
     }
     return plan.success?0:3;
   }catch(const std::exception& e){std::cerr<<"[错误] "<<e.what()<<"\n";return 2;}

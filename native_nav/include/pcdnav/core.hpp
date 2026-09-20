@@ -77,14 +77,28 @@ struct GroundResult {
 };
 // 区域摘要：0 可通行，1 致命，2 低障，3 高空，4 膨胀，5 未知，6 地形超限，7 已占据高度待定。
 // layer_mask 的第 n 位对应区域 n；bit5 仅表示空的未知空间，bit7 表示已观测实体但高度待定。
+struct GroundCompletion {
+  int index=-1;
+  uint8_t kind=0; // 1：真实近地点支撑回收；2：封闭小孔推断。
+  std::vector<int> source_cells;
+  std::array<double,3> observed_point{missingHeight,missingHeight,missingHeight};
+  int source_patch=-1,source_surface=-1;
+  // 邻面在同一目标XY处的预测相对最终采用高度的最大偏差；距离也在XY平面计算。
+  double max_prediction_error=0,max_support_distance=0;
+  bool clearance_inferred=true;
+};
 struct Costmap {
   int rows=0,cols=0;
   double origin_x=0,origin_y=0,resolution=.2;
   std::vector<uint8_t> region,base_region,lethal,inflated,layer_mask,unclassified,occupied;
-  // ground_z 仅代表可通行支撑；reference_ground_z 仅供障碍相对高度分类，不能放行未知格。
+  // ground_z 代表地面支撑或有明确ground_completions证据的已批准小孔推断。
+  // reference_ground_z 仅供障碍相对高度分类，不能单独放行未知格。
   std::vector<double> ground_z,reference_ground_z,ceiling_z,cost;
-  // 有限 ground_z 的实际来源。ground_surface=-1 表示严格粗RANSAC种子；两者为-1表示无支撑。
+  // 实测地面的来源面；ground_surface=-1 表示严格粗RANSAC种子。
+  // 纯孔洞推断两者保持-1，其来源只记录在ground_completions中，不能冒充实测种子。
   std::vector<int> ground_patch,ground_surface;
+  // 仅补原ground_z/ceiling_z均为NaN的纯未知格；记录可还原原缺测，不充当后续种子。
+  std::vector<GroundCompletion> ground_completions;
   CloudPtr low_points{new CloudT},body_points{new CloudT},high_points{new CloudT};
   CloudPtr unclassified_points{new CloudT};
   // 原始点坐标不变；仅记录由小型近地待定分量恢复为可靠地面背景的观测。
@@ -126,7 +140,7 @@ struct PipelineOptions {
   // 障碍高度参照可跨越墙边遮挡，但始终受有限半径约束；不用于填充可通行地面。
   double voxel_size=0,resolution=.2,noise_radius=.35,obstacle_ground_radius=3.0;
   int min_points_per_cell=1,noise_min_neighbors=3;
-  bool enable_inflation=false,enable_terrain_limits=false;
+  bool enable_inflation=false,enable_terrain_limits=false,enable_ground_completion=true;
   GroundOptions ground;
   Vehicle vehicle;
 };
@@ -137,11 +151,19 @@ struct PlannerOptions {
   int heading_bins=48,max_expansions=150000;
   double step_size=.35,time_limit_s=6,goal_tolerance=.3,snap_distance=2;
 };
+struct WaypointCheck {
+  // requested 的 yaw 是用于预览的偏好朝向，是否由用户指定以 explicit_yaw 为准。
+  PathPoint requested,accepted;
+  bool valid=false,requested_valid=false,explicit_yaw=false;
+  std::string reason;
+  std::vector<std::array<int,2>> blocked_cells; // 原始足迹冲突格，按行、列记录。
+};
 struct PlanResult {
   bool success=false,fallback=false;
   std::string message;
-  int failed_segment=-1;
+  int failed_segment=-1,failed_waypoint=-1;
   std::vector<PathPoint> path,waypoints;
+  std::vector<WaypointCheck> checks;
 };
 CloudPtr loadPcd(const std::string& path);
 CloudPtr voxelDownsample(const CloudPtr& in,double leaf);
@@ -152,6 +174,7 @@ bool isPoseFree(const Costmap& cm,const Vehicle& vehicle,const PathPoint& pose);
 std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,double gx,double gy);
 // 自动端点只从可容纳整车任意朝向的保守区域选取；航向仍留空，由调用方按相邻点推导。
 bool autoGoals(const Costmap& cm,const Vehicle& vehicle,PathPoint& start,PathPoint& goal);
+std::vector<WaypointCheck> checkWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
 PlanResult planWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
 struct DebugStages { CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative; };
 // 各阶段保留地图坐标，支持离屏截图。
@@ -162,8 +185,12 @@ struct VtkScene {
   const std::vector<PathPoint>* path=nullptr;
   const Vehicle* vehicle=nullptr;
   bool top_view=false;
+  bool ground_completion=false;
 };
 void showVtk(const VtkScene& scene,const std::string& title,const std::string& screenshot="",bool interactive=true);
-void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const Vehicle& vehicle,const std::string& title,const std::string& frame_path);
+void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const PipelineOptions& options,const PlannerOptions& planner,const std::string& title,const std::string& frame_path);
+std::string waypointChecksJson(const std::vector<WaypointCheck>& checks);
+std::string planResultJson(const PlanResult& plan);
+bool exportPlanForUi(const PlanResult& plan,const std::string& directory,std::string& error);
 bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& ground,const DebugStages& stages,const PipelineOptions& options,const std::string& directory,std::string& error);
 } // namespace pcdnav

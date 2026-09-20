@@ -20,22 +20,34 @@ class Element {
     this.onclick = null;
     this.onchange = null;
     this.listeners = new Map();
+    this.rect = { width: 640, height: 480, left: 0, top: 0 };
+    this.labels = [];
+    this.polygons = [];
+    this.rectangles = [];
+    this.paints = [];
     this.classList = { add() {}, remove() {} };
     this.dataset = {};
     this.selectedOptions = [{ text: '原始点云' }];
     this.width = canvas ? 640 : 0;
     this.height = canvas ? 480 : 0;
     this.context = {
-      setTransform() {}, fillRect() {}, createImageData(width, height) {
+      setTransform() {}, fillRect: (...args) => {
+        this.rectangles.push(args); this.paints.push({ color: this.context.fillStyle, args });
+      }, createImageData(width, height) {
         return { data: new Uint8ClampedArray(width * height * 4) };
       },
-      putImageData() {}, drawImage() {}, beginPath() {}, moveTo() {}, lineTo() {},
+      putImageData() {}, drawImage() {}, beginPath: () => { this.currentPath = []; },
+      moveTo: (x, y) => this.currentPath.push([x, y]), lineTo: (x, y) => this.currentPath.push([x, y]),
+      closePath: () => this.polygons.push(this.currentPath), setLineDash() {},
       stroke() {}, arc() {}, fill() {},
+      save() {}, restore() {},
+      fillText: (text) => this.labels.push(text), strokeText() {},
+      measureText: (text) => ({ width: text.length * 8 }),
     };
   }
 
   addEventListener(name, callback) { this.listeners.set(name, callback); }
-  getBoundingClientRect() { return { width: 640, height: 480, left: 0, top: 0 }; }
+  getBoundingClientRect() { return this.rect; }
   getContext() { return this.context; }
   removeAttribute(name) { if (name === 'src') this.src = ''; }
   setPointerCapture() {}
@@ -48,12 +60,17 @@ function rendererContext(picked) {
     'goal', 'via', 'inspect', 'roi', 'statusNav', 'pickMode', 'btnPick', 'btnRun',
     'btnBuild', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
-    'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset',
+    'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
   ];
   const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg')]));
   elements.get('stageSel').value = 'costmap';
   elements.get('smooth').checked = true;
+  elements.get('showCompletion').checked = true;
   elements.get('obstacleGroundRadius').value = '3';
+  elements.get('veh').value = '2,1,1.5,0.5';
+  elements.get('margin').value = '0.2';
+  elements.get('btnRun').textContent = '开始路径规划';
+  elements.get('btnBuild').textContent = '构建代价地图';
   const regions = Array.from({ length: 8 }, (_, value) => {
     const input = new Element(`region-${value}`);
     input.checked = true;
@@ -71,6 +88,7 @@ function rendererContext(picked) {
     getElementById(id) { return elements.get(id); },
     querySelectorAll(selector) {
       if (selector === 'button') return [...elements.values()].filter((element) => element.id.startsWith('btn'));
+      if (selector === 'button,input,select,textarea') return [...elements.values()];
       if (selector === '[data-region]') return regions;
       if (selector === '[data-overlay]') return overlays;
       if (selector === '[data-region],[data-overlay]') return [...regions, ...overlays];
@@ -93,10 +111,18 @@ function rendererContext(picked) {
     },
   };
   class ResizeObserver { constructor(callback) { this.callback = callback; } observe() {} }
+  const timers = new Map();
+  let timerId = 0;
   const context = vm.createContext({
     console, document, window, devicePixelRatio: 1, Uint8ClampedArray, ResizeObserver,
+    setTimeout(callback) { timers.set(++timerId, callback); return timerId; },
+    clearTimeout(id) { timers.delete(id); },
   });
-  return { context, elements, vtk };
+  const flushTimers = () => {
+    const callbacks = [...timers.values()]; timers.clear();
+    return Promise.all(callbacks.map(callback => callback()));
+  };
+  return { context, elements, vtk, flushTimers };
 }
 
 function loadRenderer(context) {
@@ -164,6 +190,124 @@ async function testRendererEmbeddedVtk() {
   vtk.frames[0]({ image: 'data:image/png;base64,event', sequence: 9 });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,event',
                      '异步 VTK 帧必须更新同一个内嵌图像');
+  vtk.frames[0]({ image: 'data:image/png;base64,old-session', sequence: 20, generation: 1 });
+  vtk.frames[0]({ image: 'data:image/png;base64,new-session', sequence: 1, generation: 2 });
+  assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
+    '新地图会话序号从1开始时必须接受新帧，不得保留旧地图');
+  vtk.frames[0]({ image: 'data:image/png;base64,late-old', sequence: 21, generation: 1 });
+  assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
+    '旧地图会话的晚到高序号帧不得覆盖新地图');
+  vtk.frames[0]({ image: 'data:image/png;base64,late-new', sequence: 0, generation: 2 });
+  assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
+    '同一会话仍须拒绝晚到的旧序号帧');
+}
+
+async function testManualMapPicking() {
+  const { context, elements } = rendererContext({ value: null });
+  context.devicePixelRatio = 1.25;
+  const canvas = elements.get('cvNav');
+  canvas.rect = { width: 641.3, height: 479.7, left: 17, top: 31 };
+  loadRenderer(context);
+  const count = 40 * 60;
+  const map = {
+    rows: 40, cols: 60, path: [], baseRegion: Array(count).fill(0),
+    inflated: Array(count).fill(0), lethal: Array(count).fill(0),
+    meta: { rows: 40, cols: 60, resolution: 0.2, origin_x: -3.1234567, origin_y: -2.2345678,
+      ground_z: Array(count).fill(1.25), ceiling_z: Array(count).fill(null),
+      cost: Array(count).fill(0), vehicle_height: 1.5 },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null}); resizeAll();`, context);
+  const click = (x, y, mode) => {
+    if (mode) elements.get('pickMode').value = mode;
+    const [px, py] = vm.runInContext(`worldToPix(${x},${y})`, context);
+    canvas.listeners.get('click')({ clientX: canvas.rect.left + px * canvas.rect.width / canvas.width,
+      clientY: canvas.rect.top + py * canvas.rect.height / canvas.height });
+  };
+  click(-0.12349999, 1.23456789, 'start');
+  const point = elements.get('start').value.split(',').map(Number);
+  assert(Math.abs(point[0] + 0.12349999) < 1e-10 && Math.abs(point[1] - 1.23456789) < 1e-10,
+    '非整数DPI和CSS尺寸下，点击坐标必须完整保留，不能四舍五入跨格');
+  assert.equal(elements.get('pickMode').value, 'goal', '选择起点后应切换到终点');
+  assert(canvas.labels.some(text => text.includes('起点')), '点选后必须立即绘制起点标记');
+  click(4, 3, 'goal');
+  click(1, 2, 'via'); click(2, 2, 'via');
+  assert.equal(elements.get('via').value.split('\n').length, 2, '中间点必须按点击顺序追加');
+  elements.get('btnViaUndo').onclick();
+  assert.equal(elements.get('via').value.split('\n').length, 1, '删除末点不得清空前面的点');
+  elements.get('btnViaClear').onclick();
+  assert.equal(elements.get('via').value, '', '清空中间点必须生效');
+  const saved = elements.get('start').value;
+  click(-100, -100, 'start');
+  assert.equal(elements.get('start').value, saved, '地图外点击不得改写起点');
+  const beforeZoom = vm.runInContext('cssToWorldNav(200,150)', context);
+  canvas.listeners.get('wheel')({ clientX: 217, clientY: 181, deltaY: -240, preventDefault() {} });
+  const afterZoom = vm.runInContext('cssToWorldNav(200,150)', context);
+  assert(Math.hypot(beforeZoom[0] - afterZoom[0], beforeZoom[1] - afterZoom[1]) < 1e-9,
+    '滚轮缩放必须保持鼠标下的地图位置');
+  click(2.12345678, 1.87654321, 'goal');
+  assert(Math.abs(Number(elements.get('goal').value.split(',')[0]) - 2.12345678) < 1e-10,
+    '缩放后点选坐标必须一致');
+  canvas.rect.width = 803.7; canvas.rect.height = 523.1;
+  vm.runInContext('resizeAll()', context);
+  click(2.12345678, 1.87654321, 'goal');
+  assert(Math.abs(Number(elements.get('goal').value.split(',')[1]) - 1.87654321) < 1e-10,
+    '窗口缩放后点选坐标必须一致');
+  const oldStart = elements.get('start').value;
+  const oldPosition = vm.runInContext('cssToWorldNav(200,150)', context);
+  canvas.listeners.get('pointerdown')({ pointerId: 1, button: 0, shiftKey: true,
+    clientX: 217, clientY: 181, preventDefault() {} });
+  canvas.listeners.get('pointermove')({ pointerId: 1, clientX: 257, clientY: 201 });
+  canvas.listeners.get('pointerup')({ pointerId: 1, type: 'pointerup' });
+  click(1, 1, 'start');
+  assert.equal(elements.get('start').value, oldStart, '平移结束产生的click不得设置路径点');
+  const movedPosition = vm.runInContext('cssToWorldNav(200,150)', context);
+  assert(Math.hypot(movedPosition[0] - oldPosition[0], movedPosition[1] - oldPosition[1]) > 0.1,
+    '平移必须改变视图中的世界坐标');
+  elements.get('btnNavFit').onclick();
+  click(1.01234567, 2.12345678, 'start');
+  assert(Math.abs(Number(elements.get('start').value.split(',')[0]) - 1.01234567) < 1e-10,
+    '适配全图后点选仍须正确');
+  let calls = 0;
+  context.window.pcdnav.runPipeline = async () => { calls++; return {}; };
+  elements.get('pcd').value = '真实地图.pcd';
+  elements.get('start').value = '';
+  await elements.get('btnRun').onclick();
+  assert.equal(calls, 0, '手动规划缺少起点时不得隐式调用自动选点');
+  elements.get('start').value = '0,1'; elements.get('goal').value = '';
+  await elements.get('btnRun').onclick();
+  assert.equal(calls, 0, '手动规划缺少终点时不得开始');
+  elements.get('goal').value = '4,1';
+  elements.get('goal').listeners.get('input')();
+  assert(elements.get('statusNav').textContent.includes('起终点已设置'),
+    '补全点位后不得继续显示缺少起终点的旧提示');
+  let finish;
+  context.window.pcdnav.runPipeline = () => new Promise(resolve => { finish = resolve; });
+  const pending = elements.get('btnRun').onclick();
+  assert.equal(elements.get('btnRun').textContent, '规划中…', '主操作必须明确显示正在规划');
+  assert(elements.get('statusNav').textContent.includes('参数一致时复用已建地图'),
+    '规划状态必须说明复用已建地图的条件');
+  assert(vm.runInContext('__mapState().navView !== null', context), '规划期间必须保留地图');
+  assert(elements.get('start').disabled && elements.get('pickMode').disabled && elements.get('via').disabled,
+    '运行中必须锁定选点相关输入，防止界面点位与当前计算不一致');
+  finish({}); await pending;
+  assert.equal(elements.get('btnRun').textContent, '开始路径规划', '完成后恢复启动按钮');
+  assert.equal(elements.get('logPanel').open, true, '执行失败必须展开错误日志');
+  elements.get('log').scrollHeight = 500;
+  elements.get('logPanel').listeners.get('toggle')();
+  assert.equal(elements.get('log').scrollTop, 500, '展开日志必须能看到最新错误');
+  assert(elements.get('planHint').textContent.includes('点击顶部'), '有起终点时应指引启动规划');
+  assert(!elements.get('start').disabled && !elements.get('pickMode').disabled,
+    '流程结束后必须恢复输入');
+  elements.get('log').textContent = '';
+  context.window.pcdnav.runPipeline = async () => ({ ok: true, payload: {
+    ...map, meta: { ...map.meta, path_count: 0, path_length: 0 },
+    result: { message: '吸附验证', waypoints: [{ x: 0.3, y: 1 }, { x: 4, y: 1 }] },
+  } });
+  await elements.get('btnRun').onclick();
+  assert(elements.get('log').textContent.includes('起点吸附') &&
+    elements.get('log').textContent.includes('0.300 m'), '规划吸附必须报告实际采用坐标及偏移');
+  assert(!elements.get('log').textContent.includes('终点吸附'), '未吸附点无需报告偏移');
+  assert.equal(elements.get('start').value, '0,1', '吸附提示不得修改用户请求点');
 }
 
 async function testMainPickHandler() {
@@ -203,6 +347,167 @@ async function testMainPickHandler() {
                      '成功选择新 PCD 必须使旧导出失效');
 }
 
+async function testWaypointPrecheck() {
+  const { context, elements, flushTimers } = rendererContext({ value: null });
+  loadRenderer(context);
+  const map = {
+    rows: 8, cols: 8, path: [{ x: 1, y: 1 }, { x: 6, y: 6 }], baseRegion: Array(64).fill(0),
+    ceilingKnown: Array(64).fill(1), lethal: Array(64).fill(0),
+    meta: { rows: 8, cols: 8, resolution: 1, origin_x: 0, origin_y: 0,
+      ground_z: Array(64).fill(2), ceiling_z: Array(64).fill(null), cost: Array(64).fill(0),
+      vehicle_height: 1.5, headroom: 0.5, path_count: 2, path_length: 7 },
+    result: { success: true, message: '旧路线' },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null}); resizeAll();`, context);
+  elements.get('pcd').value = '真实地图.pcd';
+  elements.get('start').value = '2,2';
+  elements.get('goal').value = '5,5';
+  let finishOld;
+  context.window.pcdnav.checkWaypoints = () => new Promise(resolve => { finishOld = resolve; });
+  elements.get('start').listeners.get('input')();
+  const oldCheck = flushTimers();
+  assert.equal(vm.runInContext('__mapState().navView.path.length', context), 0, '修改点位必须清除旧二维路径');
+  assert.equal(vm.runInContext('__mapState().navView.meta.path_count', context), 0, '修改点位必须清除旧路径计数');
+  assert.equal(vm.runInContext('overlayMask() & (8|16)', context), 0, '修改点位必须隐藏过期的三维路径与车体');
+  elements.get('start').value = '2.1,2';
+  elements.get('via').value = '4,4';
+  const checks = [
+    { requested: { x: 2.1, y: 2, yaw: Math.PI / 2, z: 2 }, accepted: { x: 2.6, y: 2.1, yaw: 0, z: 2 },
+      valid: true, requested_valid: false, explicit_yaw: false, reason: '偏好方向与低障冲突', blocked_cells: [[2, 2]] },
+    { requested: { x: 4, y: 4, yaw: 0, z: 2 }, valid: false, requested_valid: false,
+      explicit_yaw: false, reason: '2 米内无有效位姿', blocked_cells: [[4, 4]] },
+    { requested: { x: 5, y: 5, yaw: 0, z: 2 }, accepted: { x: 5, y: 5, yaw: 0, z: 2 },
+      valid: true, requested_valid: true, explicit_yaw: false, reason: '', blocked_cells: [] },
+  ];
+  let checkedOptions, checkCalls = 0;
+  context.window.pcdnav.checkWaypoints = async options => {
+    checkCalls++; checkedOptions = options; return { ok: true, checks };
+  };
+  elements.get('start').listeners.get('input')();
+  elements.get('via').listeners.get('input')();
+  const canvas = elements.get('cvNav');
+  canvas.polygons = [];
+  await flushTimers();
+  assert.equal(checkCalls, 1, '连续输入必须去抖为一次原生整车预检');
+  assert(elements.get('waypointStatus').textContent.includes('中间点 1 (4.000, 4.000)：未找到有效整车位姿'),
+    '必须显示原生失败点的准确角色、坐标和原因');
+  assert(elements.get('waypointStatus').textContent.includes('偏移 0.510 m'), '自动朝向候选必须显示真实位移');
+  const corners = canvas.polygons[0].map(([x, y]) => vm.runInContext(`cssToWorldNav(${x},${y})`, context));
+  assert(Math.abs(Math.max(...corners.map(p => p[0])) - Math.min(...corners.map(p => p[0])) - 1.4) < 1e-9 &&
+    Math.abs(Math.max(...corners.map(p => p[1])) - Math.min(...corners.map(p => p[1])) - 2.4) < 1e-9,
+    '足迹必须按原生朝向旋转并包含车辆长宽两侧安全余量');
+  assert(canvas.rectangles.some(rect => Math.abs(rect[2] - vm.runInContext('T.scale', context)) < 1e-9),
+    '原生冲突格必须画在地图上');
+  finishOld({ ok: false, requiresRebuild: true, message: '过期的旧检查' });
+  await oldCheck;
+  assert(!elements.get('waypointStatus').textContent.includes('过期'), '迟到的旧点位结果不得覆盖新预检');
+  assert.equal(vm.runInContext('mapNeedsRebuild', context), false, '过期预检不得把新地图错误标为失效');
+  let runOptions;
+  context.window.pcdnav.runPipeline = async options => {
+    runOptions = options;
+    return { ok: false, reusedMap: true, payload: { ...map, path: [],
+      meta: { ...map.meta, path_count: 0, path_length: 0 },
+      result: { message: '中间点无法放置整车', checks, failed_waypoint: 1, failed_segment: -1 } } };
+  };
+  await elements.get('btnRun').onclick();
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(runOptions)), JSON.parse(JSON.stringify(checkedOptions)),
+    '预检与真正规划必须使用完全相同的参数收集');
+  assert(elements.get('statusNav').textContent.includes('复用已建地图'), '规划响应必须如实显示复用状态');
+  assert(elements.get('log').textContent.includes('失败点：中间点 1'), '规划失败必须明确具体点位角色');
+  assert(vm.runInContext('__mapState().navView !== null', context), '失败必须保留地图供调整');
+
+  elements.get('pickMode').value = 'inspect';
+  const [px, py] = vm.runInContext('worldToPix(1,1)', context);
+  canvas.listeners.get('click')({ clientX: px, clientY: py });
+  assert(elements.get('log').textContent.includes('顶部检查高度（含余量）4.000 m'),
+    '顶部检查高度必须包含局部地面、固定车高与顶部余量');
+  assert(elements.get('log').textContent.includes('开放，未检测到顶部实体'), 'ceilingKnown开放状态不可误报未知');
+  assert(!elements.get('log').textContent.includes('规划阻挡：否'), '单格空闲不可误报为整车可通行');
+
+  await elements.get('btnRun').onclick();
+  elements.get('start').listeners.get('input')();
+  assert.equal(vm.runInContext('overlayMask() & (8|16)', context), 16,
+    '规划失败但已导出有效inspect时，修改路径点只隐藏旧路径，须保留独立检查车体');
+  elements.get('inspect').value = '2,1';
+  elements.get('inspect').listeners.get('input')();
+  assert.equal(vm.runInContext('overlayMask() & 16', context), 0, '修改inspect自身必须隐藏旧检查车体');
+  await elements.get('btnRun').onclick();
+
+  context.window.pcdnav.checkWaypoints = async () => ({ ok: false, requiresRebuild: true, message: '建图参数不一致，请重建' });
+  elements.get('res').value = '0.4';
+  elements.get('res').listeners.get('input')();
+  assert.equal(vm.runInContext('overlayMask() & 16', context), 0, '修改建图参数必须使独立检查车体失效');
+  assert(elements.get('planHint').textContent.includes('旧地图'), '建图参数改变必须立即标明显示的是旧地图');
+  await flushTimers();
+  assert.equal(vm.runInContext('waypointChecks.length', context), 0, '参数不一致不得在旧地图显示预检结果');
+  assert(elements.get('waypointStatus').textContent.includes('请重建'), '原生要求重建必须明确呈现');
+}
+
+async function testGroundCompletionEvidence() {
+  const { context, elements, vtk } = rendererContext({ value: null });
+  loadRenderer(context);
+  const evidence = (index, kind, ceiling_z = null) => ({
+    index, kind, source_cells: [0, 5], observed_point: kind === 1 ? [1.5, 0.5, 1.02] : null,
+    max_prediction_error: 0.025, max_support_distance: 0.4, clearance_inferred: true,
+    original_ground_z: null, original_ceiling_z: null, ground_z: 1, ceiling_z,
+  });
+  const map = {
+    rows: 2, cols: 3, path: [], baseRegion: [0, 0, 0, 0, 5, 3],
+    layerMask: [1, 1, 1, 1, 32, 9], lethal: [0, 0, 0, 0, 1, 0],
+    completionKind: [0, 1, 2, 2, 0, 0], ceilingKnown: [1, 3, 3, 4, 0, 2],
+    groundCompletions: [evidence(1, 1), evidence(2, 2), evidence(3, 2, 3.5)],
+    meta: { rows: 2, cols: 3, resolution: 1, origin_x: 0, origin_y: 0,
+      ground_z: [1, 1, 1, 1, null, 1], ceiling_z: [null, null, null, 3.5, null, 4],
+      cost: [0, 0, 0, 0, 100, 15], vehicle_height: 1.5, headroom: 0.5 },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null}); resizeAll();`, context);
+  const canvas = elements.get('cvNav');
+  const colors = () => canvas.paints.filter(p => p.color === '#39cbd5' || p.color === '#ffd75a');
+  assert.equal(colors().length, 3, '默认必须标明真实点回收与无点补全格的位置');
+  assert.equal(colors().filter(p => p.color === '#39cbd5').length, 1, '真实点回收使用青色');
+  assert.equal(colors().filter(p => p.color === '#ffd75a').length, 2, '无点补全使用黄色');
+  const before = JSON.stringify(vm.runInContext('__mapState().navView', context));
+  canvas.paints = [];
+  elements.get('showCompletion').checked = false;
+  elements.get('showCompletion').listeners.get('change')();
+  assert.equal(colors().length, 0, '关闭补全标记必须恢复原类别显示');
+  assert.equal(JSON.stringify(vm.runInContext('__mapState().navView', context)), before,
+    '补全标记显隐不得改写地面、净空、阻挡或路径');
+  elements.get('showCompletion').checked = true;
+  for (const layer of context.document.querySelectorAll('[data-region]')) layer.checked = false;
+  canvas.paints = [];
+  vm.runInContext('drawNav()', context);
+  assert.equal(colors().length, 0, '关闭地图图层时不得泄露对应补全标记');
+  for (const layer of context.document.querySelectorAll('[data-region]')) layer.checked = true;
+  elements.get('pickMode').value = 'inspect';
+  const inspect = index => {
+    elements.get('log').textContent = '';
+    const [x, y] = vm.runInContext(`worldToPix(${index % 3 + .5},${Math.floor(index / 3) + .5})`, context);
+    canvas.listeners.get('click')({ clientX: x, clientY: y });
+    return elements.get('log').textContent;
+  };
+  assert(inspect(0).includes('原有局部面支撑'), '原支撑地面与新增补全必须明确区分');
+  const recovered = inspect(1);
+  assert(recovered.includes('真实近地点回收') && recovered.includes('(1.500, 0.500, 1.020) m'),
+    '真实点回收必须显示原始观测坐标');
+  assert(recovered.includes('补全来源格（行,列）：(0,0)、(1,2)') && recovered.includes('0.025 m'),
+    '点击补全格必须显示来源格与预测分歧证据');
+  const inferred = inspect(2);
+  assert(inferred.includes('无点孔洞补全') && inferred.includes('推断开放') && inferred.includes('非本格净空观测'),
+    '无点补全的地面与开放净空都必须标明推断');
+  assert(!inferred.includes('回收的真实近地点') && !inferred.includes('开放，未检测到顶部实体'),
+    '无点补全不可冒充目标格真实点或观测开放净空');
+  assert(inspect(3).includes('推断有限顶面 3.500 m（非本格净空观测）'),
+    '推断有限顶面不能误称本格最近非地面观测点');
+  assert(inspect(4).includes('无可靠地面支撑（未补全）'), '未补全未知格仍须保持未知语义');
+  assert(inspect(5).includes('有限，最近非地面点 4.000 m'), '原有限顶部观测不得被改成推断');
+  await new Promise(resolve => setImmediate(resolve));
+  elements.get('stageSel').value = 'ground_completion';
+  elements.get('stageSel').onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(vtk.commands.at(-1).startsWith('view ground_completion '), '补全阶段必须调用内嵌VTK的新证据阶段');
+}
+
 (async () => {
   const { context } = rendererContext({ value: null });
   loadRenderer(context);
@@ -218,6 +523,9 @@ async function testMainPickHandler() {
       '关闭待定高度占据后应显示同格高空');
     await testRendererMapSwitch();
   await testRendererEmbeddedVtk();
+  await testManualMapPicking();
+  await testWaypointPrecheck();
+  await testGroundCompletionEvidence();
   await testMainPickHandler();
   console.log('地图切换状态回归通过');
 })().catch((error) => {

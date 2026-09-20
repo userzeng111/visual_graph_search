@@ -1468,6 +1468,125 @@ void testWallDoesNotBiasGroundAndClearance() {
   require(!map.isLethal(high_row, high_col), "高于车辆净空的点被误判致命");
 }
 
+struct CompletionFixture {
+  CloudPtr cloud = makeCloud();
+  GroundResult ground = onePlaneGround(4.0,0.3,0.1,0.2);
+  PipelineOptions options = testOptions();
+};
+
+CompletionFixture completionFixture(const std::vector<std::array<int,2>>& holes) {
+  CompletionFixture fixture;
+  fixture.options.ground.voxel_xy = 4.0;
+  fixture.options.ground.support_radius = 0.05;
+  addPoint(fixture.cloud,0.0,0.0,0.2);
+  addPoint(fixture.cloud,4.0,4.0,1.8);
+  for (int row = 1; row <= 20; ++row) for (int col = 1; col <= 20; ++col) {
+    if (std::find(holes.begin(),holes.end(),std::array<int,2>{row,col}) != holes.end()) continue;
+    const double x = col * 0.2 - 0.1,y = row * 0.2 - 0.1;
+    const double z = fixture.ground.patches[0].plane.height(x,y);
+    addPoint(fixture.cloud,x,y,z);addPoint(fixture.ground.ground,x,y,z);
+  }
+  return fixture;
+}
+
+void testSmallHoleCompletionKeepsMeasuredEvidence() {
+  const std::vector<std::array<int,2>> holes{{9,9},{9,10},{10,9},{10,10}};
+  auto fixture = completionFixture(holes);
+  // 该保留实测点原先落入residual分支，被跳过后留下纯未知；无须新拟合或扩大半径。
+  const double px = 1.71,py = 1.70;
+  const double pz = fixture.ground.patches[0].plane.height(px,py) + 0.005;
+  addPoint(fixture.cloud,px,py,pz);addPoint(fixture.ground.obstacles,px,py,pz);
+  fixture.options.enable_ground_completion = false;
+  const auto baseline = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+  fixture.options.enable_ground_completion = true;
+  const auto completed = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+  require(completed.ground_completions.size() == holes.size(), "可靠坡面围住的小孔未完成逐格审核");
+  int recovered = 0,inferred = 0;
+  for (const auto& evidence : completed.ground_completions) {
+    const int id = evidence.index;
+    require(baseline.region[id] == 5 && std::isnan(baseline.ground_z[id]) &&
+                std::isnan(baseline.ceiling_z[id]) && completed.region[id] == 0 &&
+                completed.lethal[id] == 0 && evidence.clearance_inferred,
+            "补全只能改原始纯未知，并须明确推断净空来源");
+    double x = 0.0,y = 0.0;completed.cellToWorld(id / completed.cols,id % completed.cols,x,y);
+    require(std::fabs(completed.ground_z[id] - fixture.ground.patches[0].plane.height(x,y)) < 1e-6,
+            "坡面补全被压平或把邻边真实高差错误当成台阶");
+    for (int source : evidence.source_cells) {
+      require(std::isfinite(baseline.ground_z[source]) && baseline.occupied[source] == 0,
+              "补全格被循环用作新的支撑证据");
+    }
+    if (evidence.kind == 1) {
+      ++recovered;
+      require(completed.ground_patch[id] == 0 && evidence.source_patch == 0 &&
+                  std::fabs(evidence.observed_point[0] - px) < 1e-5 &&
+                  evidence.max_support_distance <= fixture.options.ground.support_radius,
+              "真实近地点恢复丢失观测和来源面，或越过原支撑半径");
+    } else {
+      ++inferred;
+      require(evidence.kind == 2 && completed.ground_patch[id] == -1 &&
+                  completed.ground_surface[id] == -1 && std::isnan(evidence.observed_point[0]),
+              "纯孔洞推断伪造了真实地面点来源");
+    }
+  }
+  require(recovered == 1 && inferred == 3,"未先恢复真实点，再标记余下无点孔洞");
+  for (std::size_t id = 0; id < baseline.ground_z.size(); ++id) {
+    if (std::isfinite(baseline.ground_z[id])) {
+      require(baseline.ground_z[id] == completed.ground_z[id] &&
+                  baseline.ground_patch[id] == completed.ground_patch[id] &&
+                  baseline.region[id] == completed.region[id],"补全改动了原有限实测高程或分类");
+    }
+    require(baseline.occupied[id] == completed.occupied[id] &&
+                baseline.unclassified[id] == completed.unclassified[id],"补全移除了实体或待定层");
+  }
+  fixture.options.enable_ground_completion = false;
+  const auto disabled = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+  require(disabled.ground_completions.empty() && disabled.region == baseline.region &&
+              disabled.lethal == baseline.lethal && disabled.layer_mask == baseline.layer_mask &&
+              disabled.ground_patch == baseline.ground_patch,
+          "关闭补全开关后未恢复原始代价地图");
+}
+
+void testSmallHoleCompletionRejectsUnreliableRegions() {
+  const std::vector<std::array<int,2>> holes{{9,9},{9,10},{10,9},{10,10}};
+  const auto rejected = [](CompletionFixture& fixture,const std::string& message) {
+    const auto map = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+    require(map.ground_completions.empty(),message);
+  };
+  auto external = holes;
+  for (int i = 1; i <= 8; ++i) external.push_back({i,i});
+  auto fixture = completionFixture(external);
+  rejected(fixture,"8邻域斜连到外缘的未知区域被补全");
+  std::vector<std::array<int,2>> large;
+  for (int row = 8; row <= 10; ++row) for (int col = 8; col <= 11; ++col) large.push_back({row,col});
+  fixture = completionFixture(large);
+  rejected(fixture,"大孔被拆成小块或通过循环生长绕过9格上限");
+  std::vector<std::array<int,2>> long_hole;
+  for (int col = 7; col <= 12; ++col) long_hole.push_back({9,col});
+  fixture = completionFixture(long_hole);
+  rejected(fixture,"少于9格但跨度超过1米的缺口被放行");
+  fixture = completionFixture(holes);
+  const double wall_x = 1.7,wall_y = 1.5;
+  const double wall_z = fixture.ground.patches[0].plane.height(wall_x,wall_y) + 0.5;
+  addPoint(fixture.cloud,wall_x,wall_y,wall_z);addPoint(fixture.ground.obstacles,wall_x,wall_y,wall_z);
+  rejected(fixture,"接触真实墙体的缺口被放行");
+  for (double step : {0.5,0.1}) {
+    fixture = completionFixture({{9,10},{9,11},{10,10},{10,11}});
+    LocalPlane patch = fixture.ground.patches[0];
+    fixture.ground.patches.clear();fixture.options.ground.voxel_xy = 2.0;
+    for (int row = 0; row < 2; ++row) for (int col = 0; col < 2; ++col) {
+      auto tile = patch;tile.x = col * 2.0;tile.y = row * 2.0;tile.size = 2.0;
+      if (col == 1) tile.plane.c += step;
+      fixture.ground.patches.push_back(tile);
+    }
+    for (auto& point : fixture.ground.ground->points) if (point.x >= 2.0F) point.z += static_cast<float>(step);
+    rejected(fixture,"不同道路或同一道路分量中预测冲突的边界被合并放行");
+  }
+  fixture = completionFixture(holes);
+  const double x = 1.76,y = 1.70,z = fixture.ground.patches[0].plane.height(x,y);
+  addPoint(fixture.cloud,x,y,z);addPoint(fixture.ground.obstacles,x,y,z);
+  rejected(fixture,"有保留实测点但超出原支撑半径的格被冒充无点孔洞推断");
+}
+
 void testNoGroundAndUnknownGap() {
   auto vertical = makeCloud();
   for (double y = 0.0; y <= 2.0; y += 0.1) {
@@ -1499,6 +1618,8 @@ int main() {
   try {
     testFlatGround();
     testDefaultPipelineSafetyOptions();
+    testSmallHoleCompletionKeepsMeasuredEvidence();
+    testSmallHoleCompletionRejectsUnreliableRegions();
     testIsolatedNoiseFilter();
     testLowObstacleIsNotGround();
     testObstacleUsesNeighbourPlaneWithoutMakingGroundFree();

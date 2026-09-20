@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>内部小孔补全 · ROI 阶段验收</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { margin: 0; background: #f2f5f8; color: #182533; font: 16px/1.65 "Microsoft YaHei", sans-serif; }
+    main { max-width: 1480px; margin: auto; padding: 30px 24px 60px; }
+    h1 { margin: 0 0 8px; font-size: 30px; }
+    h2 { margin: 0; font-size: 22px; }
+    p { margin: 8px 0; }
+    a { color: #135d98; text-underline-offset: 3px; }
+    .intro { color: #48596b; }
+    .counts, .pair { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .counts { margin: 24px 0 18px; }
+    .card, section, .evidence { border: 1px solid #d4dde5; border-radius: 10px; background: white; }
+    .card { padding: 18px 22px; }
+    .card h2 { font-size: 17px; color: #48596b; }
+    .number { display: block; font-size: 30px; font-weight: 700; color: #134f3f; }
+    .note { padding: 14px 18px; border-left: 4px solid #3a8c74; background: #e4f1ec; }
+    .pending { border-left-color: #b87b19; background: #fff3dc; }
+    nav { display: flex; flex-wrap: wrap; gap: 9px 18px; margin: 20px 0; }
+    section { margin: 22px 0; padding: 20px; scroll-margin-top: 16px; }
+    section > p { color: #48596b; margin: 6px 0 16px; }
+    figure { margin: 0; min-width: 0; }
+    figcaption { display: flex; justify-content: space-between; gap: 12px; margin-bottom: 8px; font-weight: 600; }
+    figcaption a { font-size: 14px; font-weight: 400; }
+    img { display: block; width: 100%; height: auto; border: 1px solid #293444; border-radius: 5px; background: #111827; }
+    .swatch { display: inline-block; width: 12px; height: 12px; border-radius: 2px; margin: 0 5px 0 12px; border: 1px solid #263545; }
+    .evidence { padding: 18px 22px; margin-top: 24px; }
+    .evidence ul { margin: 8px 0 0; padding-left: 22px; }
+    code { overflow-wrap: anywhere; font-size: 14px; }
+    @media (max-width: 850px) { .counts, .pair { grid-template-columns: 1fr; } main { padding: 22px 12px; } section { padding: 14px; } h1 { font-size: 24px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>内部小孔补全 · ROI 阶段验收</h1>
+    <p class="intro">真实地图 <strong>lio_garden_GlobalMap.pcd</strong> · 六个处理阶段左右对照 · 2026-09-20</p>
+    <p class="intro">两次均构建完整地图，仅切换补全开关；相机固定聚焦 <code>X=35.55456619, Y=-124.1837891</code>，垂直视野 <strong>2.6 米</strong>。下面直接引用原始 VTK 截图，点击图片可打开原图。</p>
+    <p class="intro">当前窗口为 <strong>3.9 × 2.6 米</strong>：完整显示 <strong>185 个原始点</strong>，去噪后保留 <strong>176 点</strong>、剔除 <strong>9 点</strong>；分离为 <strong>141 个地面点</strong>和 <strong>35 个非地面点</strong>。补全前后这些数量一致。</p>
+  </header>
+  <div class="counts">
+    <div class="card">
+      <h2>全图结果</h2>
+      <span class="number">41 格补全</span>
+      <p>7 格由真实近地点恢复，34 格为有界小缺口推断。</p>
+      <p>其余 <strong>1,268,380 格</strong>保持不变；实体占据及实体点云校验一致。</p>
+    </div>
+    <div class="card">
+      <h2>本页中央示例孔洞</h2>
+      <span class="number">7 格：未知 → 可行地面</span>
+      <p><strong>6 格</strong>由真实近地点恢复，<strong>1 格</strong>为缺口推断；共 <strong>0.28 平方米</strong>。</p>
+      <p>这些是地图格数量；6 格恢复并不表示新增了 6 个实测点。补全净空保留推断来源标记。</p>
+    </div>
+  </div>
+  <p class="note">观察重点：中央 7 格完成恢复；右侧大块缺测区域、左侧紧邻低障的小未知区域仍保留。恢复局部地面后，车辆足迹与整条路线仍须单独通过规划检查。</p>
+  <p class="note pending"><strong>导航状态：</strong>原五个路径点的首段规划仍然失败。本页验证小孔补全及实体保持，不表示原五点全程已规划成功。</p>
+  <nav aria-label="验收阶段导航">
+    <a href="#raw">① 原始点云</a><a href="#filtered">② 去噪</a><a href="#patches">③ 局部面</a>
+    <a href="#segmentation">④ 地面分离</a><a href="#completion">⑤ 补全来源</a><a href="#top">⑥ 代价地图</a>
+  </nav>
+  <section id="raw">
+    <h2>① 原始点云</h2>
+    <p>核对同一位置的原始形态。显示时先从完整点云中选择当前 XY 窗口，再采用每图层 220,000 点的显示上限；上限只影响绘制，不裁切建图输入或修改原始 PCD。此窗口的 185 个原始点已由全量二进制 PCD 逐点核对，低于上限，完整显示。</p>
+    <div class="pair">
+      <figure><figcaption>补全前 <a href="before/roi_01_raw.png">打开原图</a></figcaption><a href="before/roi_01_raw.png"><img src="before/roi_01_raw.png" alt="补全前同 ROI 的原始点云"></a></figure>
+      <figure><figcaption>补全后 <a href="after/roi_01_raw.png">打开原图</a></figcaption><a href="after/roi_01_raw.png"><img src="after/roi_01_raw.png" alt="补全后同 ROI 的原始点云"></a></figure>
+    </div>
+  </section>
+  <section id="filtered">
+    <h2>② 去噪后点云</h2>
+    <p>青蓝显示保留点，红色显示孤立点剔除结果。补全不会把已去噪的点重新写回原始点云。</p>
+    <div class="pair">
+      <figure><figcaption>补全前 <a href="before/roi_02_filtered.png">打开原图</a></figcaption><a href="before/roi_02_filtered.png"><img src="before/roi_02_filtered.png" alt="补全前同 ROI 的去噪保留点和剔除点"></a></figure>
+      <figure><figcaption>补全后 <a href="after/roi_02_filtered.png">打开原图</a></figcaption><a href="after/roi_02_filtered.png"><img src="after/roi_02_filtered.png" alt="补全后同 ROI 的去噪保留点和剔除点"></a></figure>
+    </div>
+  </section>
+  <section id="patches">
+    <h2>③ 已有局部地面模型</h2>
+    <p>核对局部面及其范围。恢复使用已有局部面的高度证据，保留实际起伏，没有合并成全局平面。</p>
+    <div class="pair">
+      <figure><figcaption>补全前 <a href="before/roi_03_patches.png">打开原图</a></figcaption><a href="before/roi_03_patches.png"><img src="before/roi_03_patches.png" alt="补全前同 ROI 的局部面"></a></figure>
+      <figure><figcaption>补全后 <a href="after/roi_03_patches.png">打开原图</a></figcaption><a href="after/roi_03_patches.png"><img src="after/roi_03_patches.png" alt="补全后同 ROI 的局部面"></a></figure>
+    </div>
+  </section>
+  <section id="segmentation">
+    <h2>④ 地面与非地面分离</h2>
+    <p>绿色为地面点，红色为非地面点。两类均先选择当前窗口内的完整点云，再应用显示上限；此窗口的两类显示点数之和须与去噪保留点数一致。补全不会修改这一阶段的点云分类。</p>
+    <div class="pair">
+      <figure><figcaption>补全前 <a href="before/roi_04_segmentation.png">打开原图</a></figcaption><a href="before/roi_04_segmentation.png"><img src="before/roi_04_segmentation.png" alt="补全前同 ROI 的地面分离"></a></figure>
+      <figure><figcaption>补全后 <a href="after/roi_04_segmentation.png">打开原图</a></figcaption><a href="after/roi_04_segmentation.png"><img src="after/roi_04_segmentation.png" alt="补全后同 ROI 的地面分离"></a></figure>
+    </div>
+  </section>
+  <section id="completion">
+    <h2>⑤ 地面补全来源</h2>
+    <p>此阶段按实际地图分辨率逐格绘制，没有跳格显示。中央缺口恢复 6 个青色格、1 个黄色格。<br>
+      <span class="swatch" style="background:#3fba7d"></span>原地面支撑
+      <span class="swatch" style="background:#39cbd5"></span>真实近地点恢复
+      <span class="swatch" style="background:#ffd75a"></span>缺口推断</p>
+    <div class="pair">
+      <figure><figcaption>补全前：中央缺口保留 <a href="before/roi_05_ground_completion.png">打开原图</a></figcaption><a href="before/roi_05_ground_completion.png"><img src="before/roi_05_ground_completion.png" alt="补全前中央七格未知"></a></figure>
+      <figure><figcaption>补全后：来源分别着色 <a href="after/roi_05_ground_completion.png">打开原图</a></figcaption><a href="after/roi_05_ground_completion.png"><img src="after/roi_05_ground_completion.png" alt="补全后中央六格真实点恢复及一格推断"></a></figure>
+    </div>
+  </section>
+  <section id="top">
+    <h2>⑥ 最终代价地图</h2>
+    <p>中央原 7 格未知已成为可行地面；周围不符合补全约束的未知格和真实障碍保持原状。代价地图颜色与补全来源颜色承担不同含义，可结合上一阶段查看。</p>
+    <div class="pair">
+      <figure><figcaption>补全前 <a href="before/roi_06_top.png">打开原图</a></figcaption><a href="before/roi_06_top.png"><img src="before/roi_06_top.png" alt="补全前同 ROI 的最终代价地图"></a></figure>
+      <figure><figcaption>补全后 <a href="after/roi_06_top.png">打开原图</a></figcaption><a href="after/roi_06_top.png"><img src="after/roi_06_top.png" alt="补全后同 ROI 的最终代价地图，外部未知与障碍保留"></a></figure>
+    </div>
+  </section>
+  <aside class="evidence" aria-label="验收证据">
+    <h2>数量依据与可追溯结果</h2>
+    <p>全量读取原始 <strong>3,351,739 点</strong> PCD：中央 7 格共有 5 个原始点，其中 3 个经去噪剔除，另 2 个保留的近地点用于恢复支撑；有 3 格本身没有原始点。没有用抽样显示文件推断“无观测”。</p>
+    <ul>
+      <li><a href="after/ground_completion_check.json">前后全图检查结果：41 格改变，其余格和实体保持</a></li>
+      <li><a href="after/ground_completion.json">逐格补全记录：实测来源、边界格、局部面误差和净空来源</a></li>
+      <li>局部显示点数与交互检查：<a href="before/roi_display_check.json">补全前</a> · <a href="after/roi_display_check.json">补全后</a>；切阶段保留聚焦，复位恢复全图，平移、旋转、缩放均通过。</li>
+      <li><a href="original_pcd_check.json">原始 PCD 全量核验：每格点数、最近点距离及去噪证据</a></li>
+      <li><a href="analysis.json">未知连通块与原首段直线扫掠诊断</a> · <a href="../garden_waypoints_20260920/session_verified/session_check.json">原五点规划失败记录</a></li>
+      <li><a href="before/embedded.log">补全前原生日志</a> · <a href="after/embedded.log">补全后原生日志</a></li>
+      <li>主窗口验证：<a href="ui_03_inferred.png">推断来源选点</a> · <a href="ui_04_vtk_completion.png">内嵌 VTK 补全阶段</a> · <a href="ui_06_reused_route.png">安全短段复用规划</a> · <a href="ui_check.json">操作检查记录</a></li>
+    </ul>
+  </aside>
+</main>
+</body>
+</html>

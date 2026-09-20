@@ -1,0 +1,67 @@
+[1] 原始点云 3351739
+[2] 未降采样（保留原始点） 3351739
+[2.1] 孤立点去噪 保留 3306066 剔除 45673
+[3] 局部平面 191/548（低分位恢复 54，区域生长局部面 31728）地面点 588374 非地面点 2717692
+[5.1] 地面补全：真实点回收 0 格，内部缺口推断 0 格；净空推断单独标记
+[6] 代价地图 1309x969 图层位统计（同一格可共存）：可行 105530 车体障碍 26151 低障 24642 高空 62803 膨胀 0 未知空间 1071885 地形超限 0 已占据待定 43204；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 80374/1268421
+[7] 代价地图构建完成，未请求路径规划 路径点 0
+导出目录：D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\validation\interior_unknown_20260920\before
+总耗时 25312 ms
+@@NAV_READY 1
+@@VTK_READY
+@@VTK_FRAME 1
+@@VTK_FRAME 2
+@@VTK_FRAME 3
+@@VTK_FRAME 4
+@@VTK_FRAME 5
+@@VTK_FRAME 6
+@@VTK_FRAME 7
+@@VTK_FRAME 8
+@@VTK_FRAME 9
+@@VTK_FRAME 10
+@@VTK_FRAME 11
+@@VTK_FRAME 12
+@@VTK_FRAME 13
+@@VTK_FRAME 14
+@@VTK_FRAME 15
+@@VTK_FRAME 16
+@@VTK_FRAME 17
+@@VTK_FRAME 18
+@@VTK_FRAME 19
+@@VTK_FRAME 20
+@@VTK_FRAME 21
+@@VTK_FRAME 22
+@@VTK_FRAME 23
+[VTK ROI] 地面补全来源验证：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 24
+[VTK ROI] 原始点云：窗口内显示点云 185，地面 0，剔除/非地面 0
+@@VTK_FRAME 25
+[VTK ROI] 原始点云：窗口内显示点云 185，地面 0，剔除/非地面 0
+@@VTK_FRAME 26
+[VTK ROI] 去噪后保留点与剔除点：窗口内显示点云 176，地面 0，剔除/非地面 9
+@@VTK_FRAME 27
+[VTK ROI] 去噪后保留点与剔除点：窗口内显示点云 176，地面 0，剔除/非地面 9
+@@VTK_FRAME 28
+[VTK ROI] 粗候选与连续局部地面：窗口内显示点云 11，地面 0，剔除/非地面 0
+@@VTK_FRAME 29
+[VTK ROI] 粗候选与连续局部地面：窗口内显示点云 11，地面 0，剔除/非地面 0
+@@VTK_FRAME 30
+[VTK ROI] 地面与非地面分离：窗口内显示点云 0，地面 141，剔除/非地面 35
+@@VTK_FRAME 31
+[VTK ROI] 地面与非地面分离：窗口内显示点云 0，地面 141，剔除/非地面 35
+@@VTK_FRAME 32
+[VTK ROI] 地面补全来源验证：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 33
+[VTK ROI] 地面补全来源验证：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 34
+[VTK ROI] 代价地图俯视：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 35
+[VTK ROI] 代价地图俯视：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 36
+@@VTK_FRAME 37
+[VTK ROI] 代价地图俯视：窗口内显示点云 0，地面 0，剔除/非地面 0
+@@VTK_FRAME 38
+@@VTK_FRAME 39
+@@VTK_FRAME 40
+@@VTK_FRAME 41
+@@VTK_FRAME 42

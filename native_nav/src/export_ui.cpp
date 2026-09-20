@@ -2,6 +2,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <sstream>
 #include <stdexcept>
 
 namespace pcdnav {
@@ -26,15 +27,50 @@ static std::string quoted(const std::string& s) {
 static void number(std::ostream& f,double value) {
   if(std::isfinite(value)) f<<value; else f<<"null";
 }
+static void point(std::ostream& f,const PathPoint& p) {
+  f<<"{\"x\":";number(f,p.x);f<<",\"y\":";number(f,p.y);
+  f<<",\"yaw\":";number(f,p.yaw);f<<",\"z\":";number(f,p.z);f<<'}';
+}
 static void points(std::ostream& f,const std::vector<PathPoint>& path) {
   f<<'[';
   for(size_t i=0;i<path.size();++i) {
     if(i) f<<',';
-    const auto& p=path[i];
-    f<<"{\"x\":"<<p.x<<",\"y\":"<<p.y<<",\"yaw\":"<<p.yaw<<",\"z\":";
-    number(f,p.z);f<<'}';
+    point(f,path[i]);
   }
   f<<']';
+}
+std::string waypointChecksJson(const std::vector<WaypointCheck>& checks) {
+  std::ostringstream f;f<<std::setprecision(17)<<'[';
+  for(size_t i=0;i<checks.size();++i) {
+    if(i)f<<',';
+    const auto& check=checks[i];
+    f<<"{\"requested\":";point(f,check.requested);
+    f<<",\"accepted\":";point(f,check.accepted);
+    f<<",\"valid\":"<<(check.valid?"true":"false")
+     <<",\"requested_valid\":"<<(check.requested_valid?"true":"false")
+     <<",\"explicit_yaw\":"<<(check.explicit_yaw?"true":"false")
+     <<",\"reason\":"<<quoted(check.reason)<<",\"blocked_cells\":[";
+    for(size_t j=0;j<check.blocked_cells.size();++j) {
+      if(j)f<<',';
+      f<<'['<<check.blocked_cells[j][0]<<','<<check.blocked_cells[j][1]<<']';
+    }
+    f<<"]}";
+  }
+  f<<']';return f.str();
+}
+std::string planResultJson(const PlanResult& plan) {
+  std::ostringstream f;f<<std::setprecision(17);
+  f<<"{\"success\":"<<(plan.success?"true":"false")<<",\"fallback\":"<<(plan.fallback?"true":"false")
+   <<",\"message\":"<<quoted(plan.message)<<",\"failed_segment\":"<<plan.failed_segment
+   <<",\"failed_waypoint\":"<<plan.failed_waypoint<<",\"points\":";
+  points(f,plan.path);f<<",\"waypoints\":";points(f,plan.waypoints);
+  f<<",\"checks\":"<<waypointChecksJson(plan.checks)<<'}';return f.str();
+}
+bool exportPlanForUi(const PlanResult& plan,const std::string& directory,std::string& error) {
+  try {
+    auto f=output(fs::u8path(directory)/"path.json");f<<planResultJson(plan);f.close();
+    error.clear();return true;
+  } catch(const std::exception& ex) {error=std::string("路径导出失败：")+ex.what();return false;}
 }
 static void xyz(const CloudPtr& cloud,const fs::path& p) {
   auto f=output(p);
@@ -62,10 +98,43 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
       auto f=output(dir/item.first);
       f.write(reinterpret_cast<const char*>(item.second->data()),static_cast<std::streamsize>(item.second->size()));f.close();
     }
-    auto f=output(dir/"path.json");
-    f<<"{\"success\":"<<(plan.success?"true":"false")<<",\"fallback\":"<<(plan.fallback?"true":"false")
-     <<",\"message\":"<<quoted(plan.message)<<",\"failed_segment\":"<<plan.failed_segment<<",\"points\":";
-    points(f,plan.path);f<<",\"waypoints\":";points(f,plan.waypoints);f<<'}';f.close();
+    // 净空来源：0未知，1原地面开放，2原有限顶面，3推断开放，4推断有限。
+    std::vector<uint8_t> ceiling_known(cm.ceiling_z.size()),completion_kind(cm.ceiling_z.size(),0);
+    for(size_t i=0;i<cm.ceiling_z.size();++i) {
+      const double ceiling=cm.ceiling_z[i];
+      ceiling_known[i]=std::isfinite(ceiling)?2:(std::isinf(ceiling)&&ceiling>0?1:0);
+    }
+    size_t recovered_cells=0,inferred_cells=0;
+    auto f=output(dir/"ground_completion.json");f<<std::setprecision(17)<<'[';
+    for(size_t i=0;i<cm.ground_completions.size();++i) {
+      const auto& record=cm.ground_completions[i];
+      if(record.index<0||static_cast<size_t>(record.index)>=completion_kind.size()||
+          record.kind<1||record.kind>2||completion_kind[record.index])
+        throw std::runtime_error("地面补全记录索引或类型无效");
+      const size_t index=static_cast<size_t>(record.index);
+      completion_kind[index]=record.kind;
+      if(record.clearance_inferred&&ceiling_known[index])ceiling_known[index]+=2;
+      if(record.kind==1)++recovered_cells;else ++inferred_cells;
+      if(i)f<<',';
+      f<<"{\"index\":"<<index<<",\"kind\":"<<static_cast<int>(record.kind)<<",\"source_cells\":[";
+      for(size_t j=0;j<record.source_cells.size();++j){if(j)f<<',';f<<record.source_cells[j];}
+      f<<"],\"source_patch\":"<<record.source_patch<<",\"source_surface\":"<<record.source_surface<<",\"observed_point\":";
+      if(std::all_of(record.observed_point.begin(),record.observed_point.end(),[](double v){return std::isfinite(v);}))
+        f<<'['<<record.observed_point[0]<<','<<record.observed_point[1]<<','<<record.observed_point[2]<<']';
+      else f<<"null";
+      f<<",\"max_prediction_error\":";number(f,record.max_prediction_error);
+      f<<",\"max_support_distance\":";number(f,record.max_support_distance);
+      f<<",\"clearance_inferred\":"<<(record.clearance_inferred?"true":"false")
+       <<",\"original_ground_z\":null,\"original_ceiling_z\":null,\"ground_z\":";
+      number(f,cm.ground_z[index]);f<<",\"ceiling_z\":";number(f,cm.ceiling_z[index]);f<<'}';
+    }
+    f<<']';f.close();
+    for(const auto& item:std::vector<std::pair<std::string,const std::vector<uint8_t>*>>{
+        {"ceiling_known.raw",&ceiling_known},{"completion_kind.raw",&completion_kind}}) {
+      f=output(dir/item.first);
+      f.write(reinterpret_cast<const char*>(item.second->data()),static_cast<std::streamsize>(item.second->size()));f.close();
+    }
+    if(!exportPlanForUi(plan,directory,error))return false;
     double length=0;for(size_t i=1;i<plan.path.size();++i)length+=std::hypot(plan.path[i].x-plan.path[i-1].x,plan.path[i].y-plan.path[i-1].y);
     const size_t recovered_ground_patches=static_cast<size_t>(std::count_if(
         ground.patches.begin(),ground.patches.end(),[](const LocalPlane& patch){
@@ -95,7 +164,10 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
      <<",\"occupied_cells\":"<<markedCells(cm.occupied)<<",\"pending_cells\":"<<markedCells(cm.unclassified)
      <<",\"recovered_ground_patches\":"<<recovered_ground_patches
      <<",\"local_surface_cells\":"<<local_surface_cells
-     <<",\"ground_model\":"<<quoted("粗 RANSAC 严格种子与区域生长局部面保留实际高程；地面高度由支撑半径内真实地面点的来源面提供，ground_surface=-1 表示粗种子来源")
+     <<",\"ground_completion_enabled\":"<<(options.enable_ground_completion?"true":"false")
+     <<",\"ground_completion_cells\":"<<cm.ground_completions.size()<<",\"ground_recovered_cells\":"<<recovered_cells
+     <<",\"ground_inferred_cells\":"<<inferred_cells
+     <<",\"ground_model\":"<<quoted("粗 RANSAC 种子与区域生长保留局部高程；补全记录区分真实点回收和有界缺口推断，净空推断单独标记；ground_surface=-1表示粗种子来源")
      <<",\"vehicle_height\":"<<options.vehicle.height<<",\"headroom\":"<<options.vehicle.headroom<<",\"has_debug_stages\":true"
      <<",\"ground_z\":[";
     for(size_t i=0;i<cm.ground_z.size();++i){if(i)f<<',';number(f,cm.ground_z[i]);}

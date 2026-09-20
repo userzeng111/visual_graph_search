@@ -30,6 +30,7 @@ function writeExport(exportDir, includeLayerMask, normalHigh = false) {
     fs.writeFileSync(path.join(exportDir, name), Buffer.from([legacyRegion]));
   }
   if (includeLayerMask) {
+    fs.writeFileSync(path.join(exportDir, 'ceiling_known.raw'), Buffer.from([1]));
     fs.writeFileSync(path.join(exportDir, 'layer_mask.raw'), Buffer.from([normalHigh ? 0x08 : 0x20]));
     fs.writeFileSync(path.join(exportDir, 'unclassified.raw'), Buffer.from([normalHigh ? 0 : 1]));
     fs.writeFileSync(path.join(exportDir, 'occupied.raw'), Buffer.from([1]));
@@ -56,6 +57,24 @@ class MockChild extends EventEmitter {
         if (command.startsWith('view ') || command.startsWith('focus ') || command === 'reset') {
           this.frame(this.nextSequence++);
         }
+        if (/^(check|plan) /.test(command) && !this.holdNavigation) {
+          const parts = command.split(' ');
+          const checks = Array.from({ length: Number(parts[9]) }, (_, index) => {
+            const offset = 10 + index * 3;
+            const requested = { x: Number(parts[offset]), y: Number(parts[offset + 1]),
+              yaw: parts[offset + 2] === 'auto' ? 0 : Number(parts[offset + 2]), z: 0 };
+            return { requested, accepted: requested, valid: true, requested_valid: true,
+              explicit_yaw: parts[offset + 2] !== 'auto', reason: '车辆位姿有效', blocked_cells: [] };
+          });
+          const result = parts[0] === 'check' ? { ok: true, checks } : {
+            ok: true, success: !this.planFails, fallback: false, message: this.planFails ? '测试路线无可用路径' : '测试规划成功',
+            checks, failed_waypoint: -1, failed_segment: this.planFails ? 0 : -1,
+            waypoints: checks.map((check) => check.accepted),
+            points: this.planFails ? [] : checks.map((check) => check.accepted), elapsed_ms: 3,
+          };
+          if (parts[0] === 'plan') this.frame(this.nextSequence++);
+          process.nextTick(() => this.stdout.write(`@@NAV_RESULT ${parts[1]} ${JSON.stringify(result)}\n`));
+        }
         callback();
       },
     });
@@ -80,7 +99,8 @@ class MockChild extends EventEmitter {
   }
 }
 
-function makeHarness(missingInitialFrame = false, includeLayerMask = true, normalHigh = false) {
+function makeHarness(missingInitialFrame = false, includeLayerMask = true, normalHigh = false,
+                     environment = process.env, exitBeforeReady = null) {
   const handlers = new Map();
   const children = [];
   const electron = {
@@ -89,15 +109,17 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     ipcMain: { handle(name, callback) { handlers.set(name, callback); } },
     dialog: {},
   };
-  const spawn = (_executable, argv) => {
+  const spawn = (_executable, argv, options) => {
     const exportDir = argv[argv.indexOf('--export-dir') + 1];
     writeExport(exportDir, includeLayerMask, normalHigh);
     if (missingInitialFrame) fs.rmSync(path.join(exportDir, 'vtk_frame.png'));
     const child = new MockChild(exportDir);
     child.argv = argv;
+    child.env = options.env;
     children.push(child);
     process.nextTick(() => {
-      child.stdout.write('准备完成\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
+      if (exitBeforeReady !== null) { child.close(exitBeforeReady); return; }
+      child.stdout.write('准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
     });
     return child;
   };
@@ -111,11 +133,11 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     throw new Error(`不允许加载模块：${name}`);
   };
   const context = vm.createContext({
-    require: requireStub, process, console, __dirname, setTimeout, clearTimeout,
+    require: requireStub, process: { ...process, env: environment }, console, __dirname, setTimeout, clearTimeout,
   });
   const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
   vm.runInContext(source, context, { filename: 'main.js' });
-  return { handlers, children };
+  return { handlers, children, readExport: vm.runInContext('readExport', context) };
 }
 
 function sender() {
@@ -134,10 +156,54 @@ async function run() {
   const previousCli = process.env.PCDNAV_CLI;
   process.env.PCDNAV_CLI = executable;
   try {
-    const { handlers, children } = makeHarness();
+    const { handlers, children, readExport } = makeHarness();
     const runPipeline = handlers.get('run-pipeline');
     const vtkCommand = handlers.get('vtk-command');
     assert.ok(runPipeline && vtkCommand, 'main.js 必须注册运行与 VTK 命令处理器');
+    const completionDir = path.join(temporary, 'completion');
+    writeExport(completionDir, false);
+    assert.equal(readExport(completionDir).payload.completionKind, null, '旧地图不能伪造补全记录');
+    fs.writeFileSync(path.join(completionDir, 'meta.json'), JSON.stringify({
+      schema_version: 2, rows: 1, cols: 2, resolution: .2, origin_x: 0, origin_y: 0,
+      ground_z: [0, .01], ceiling_z: [null, null], cost: [0, 0],
+    }));
+    for (const name of ['region', 'base_region', 'lethal', 'inflated', 'occupied', 'unclassified']) {
+      fs.writeFileSync(path.join(completionDir, name + '.raw'), Buffer.from([0, 0]));
+    }
+    fs.writeFileSync(path.join(completionDir, 'layer_mask.raw'), Buffer.from([1, 1]));
+    fs.writeFileSync(path.join(completionDir, 'ceiling_known.raw'), Buffer.from([1, 3]));
+    fs.writeFileSync(path.join(completionDir, 'completion_kind.raw'), Buffer.from([0, 2]));
+    const completionRecords = [{ index: 1, kind: 2, source_cells: [0], observed_point: null,
+      clearance_inferred: true, original_ground_z: null, original_ceiling_z: null,
+      ground_z: .01, ceiling_z: null, max_prediction_error: .01, max_support_distance: .2 }];
+    fs.writeFileSync(path.join(completionDir, 'ground_completion.json'), JSON.stringify(completionRecords));
+    const completionPayload = readExport(completionDir).payload;
+    assert.deepStrictEqual(Array.from(completionPayload.completionKind), [0, 2]);
+    assert.equal(completionPayload.ceilingKnown[1], 3, '推断开放净空必须保留独立状态');
+    assert.equal(completionPayload.groundCompletions[0].source_cells[0], 0, '补全证据必须交给界面');
+    completionRecords[0].index = 2;
+    fs.writeFileSync(path.join(completionDir, 'ground_completion.json'), JSON.stringify(completionRecords));
+    assert.throws(() => readExport(completionDir), /补全记录/, '越界补全记录必须拒绝');
+
+    for (const key of ['Path', 'PATH']) {
+      const harness = makeHarness(false, true, false, {
+        PCDNAV_CLI: executable, [key]: 'C:\\原有运行库', PCDNAV_PCL_ROOT: 'D:\\自定义PCL',
+      });
+      await harness.handlers.get('run-pipeline')({ sender: sender() }, { pcd: 'test.pcd', debugVtk: true });
+      const env = harness.children[0].env;
+      assert.deepStrictEqual(Object.keys(env).filter(name => name.toLowerCase() === 'path'), ['PATH'],
+        '子进程环境只能有一个PATH键');
+      assert(env.PATH.split(path.delimiter).includes('C:\\原有运行库'), '复制环境后必须保留原始Path');
+      assert(env.PATH.includes(path.join('D:\\自定义PCL', '3rdParty', 'OpenNI2', 'Redist')),
+        'PCL运行环境必须包含OpenNI2依赖目录');
+      await harness.handlers.get('vtk-command')({ sender: sender() }, 'close');
+    }
+    const loadFailure = makeHarness(false, true, false, process.env, 0xC0000135);
+    const failedLoad = await loadFailure.handlers.get('run-pipeline')(
+      { sender: sender() }, { pcd: 'load-failure.pcd', debugVtk: true });
+    assert.equal(failedLoad.ok, false, 'DLL加载失败必须报告失败');
+    assert(failedLoad.log.includes('C0000135') && failedLoad.log.includes('缺少依赖 DLL'),
+      '无标准输出的原生加载失败也必须显示退出原因');
 
     const firstSender = sender();
     const first = await runPipeline({ sender: firstSender }, { pcd: 'first.pcd', debugVtk: true,
@@ -150,12 +216,16 @@ async function run() {
       '必须读取逐格未分类实体图层');
     assert.deepStrictEqual(Array.from(first.payload.occupied), [1],
       '必须读取已占据高度待定图层');
+    assert.deepStrictEqual(Array.from(first.payload.ceilingKnown), [1], '开放净空不得再显示成未知');
     assert.ok(children[0].commands.length === 0, '初始帧前不得预发视图命令');
     await waitFor(() => firstSender.events.some((event) =>
       event.channel === 'vtk-frame' && event.payload.sequence === 1), '同一输出块中的初始帧未送达');
 
     const viewAck = await vtkCommand({ sender: firstSender }, 'view costmap 127 63 640 480');
     assert.strictEqual(viewAck.sequence, 2, '首个 view 命令不得误确认启动帧');
+    assert.equal(viewAck.generation, 1, '视图确认必须带上当前地图会话编号');
+    assert(firstSender.events.filter(event => event.channel === 'vtk-frame')
+      .every(event => event.payload.generation === 1), '每张帧都必须关联原生地图会话');
     const allLayerAck = await vtkCommand({ sender: firstSender }, 'view costmap 255 63 640 480');
     assert.strictEqual(allLayerAck.ok, true, '第 8 个图层位必须允许显示');
     const focusAck = await vtkCommand(
@@ -176,12 +246,59 @@ async function run() {
       assert.strictEqual(children[0].argv[children[0].argv.indexOf(flag) + 1], value, `未转发参数 ${flag}`);
     }
     assert(!children[0].argv.includes('--inflate'), '主程序建图不得启用膨胀');
-    for (const stage of ['filtered', 'rejected']) {
+    for (const stage of ['filtered', 'rejected', 'ground_completion']) {
       const result = await vtkCommand({ sender: firstSender }, `view ${stage} 127 0 640 480`);
       assert.strictEqual(result.ok, true, `去噪阶段未放行：${stage}`);
     }
     await assert.rejects(vtkCommand({ sender: firstSender }, 'wheel 1001'), /允许范围/,
                          '滚轮值必须使用统一边界校验');
+
+    const checkWaypoints = handlers.get('check-waypoints');
+    const sameMap = { pcd: 'first.pcd', embeddedView: true, start: '0,0', goal: '3,4',
+      vehicle: '3,1,1.5,0.5', margin: '.3', radius: '5' };
+    const checked = await checkWaypoints({ sender: firstSender }, { ...sameMap, goal: undefined });
+    assert(checked.ok && checked.checks.length === 1, '只有起点也应直接在已有地图上检查车辆');
+    const planned = await runPipeline({ sender: firstSender }, sameMap);
+    assert(planned.ok && planned.reusedMap && children.length === 1,
+      '只改点位、平面车体尺寸或规划参数不得重新启动点云程序');
+    assert.equal(planned.payload.meta.path_count, 2);
+    assert.equal(planned.payload.meta.path_length, 5, '复用地图后路径统计必须更新');
+    children[0].planFails = true;
+    const noRoute = await runPipeline({ sender: firstSender }, sameMap);
+    assert(!noRoute.ok && noRoute.payload && noRoute.payload.path.length === 0,
+      '规划失败仍返回现有地图和新的诊断，不得遗留旧路线');
+    children[0].planFails = false;
+    const mismatch = await checkWaypoints({ sender: firstSender }, { ...sameMap, vehicle: '3,1,2,0.5' });
+    assert(mismatch.requiresRebuild, '车高影响障碍分类，修改后不得复用旧地图');
+    const completionChanged = await checkWaypoints({ sender: firstSender }, { ...sameMap, groundCompletion: false });
+    assert(completionChanged.requiresRebuild, '补全开关变化必须使旧地图失效');
+    const otherWindow = await checkWaypoints({ sender: sender() }, sameMap);
+    assert(otherWindow.requiresRebuild, '另一窗口不得操作当前地图会话');
+    const commandCount = children[0].commands.length;
+    for (const value of ['NaN,0', '1,2,', '1,2,0\nclose', '1,2,3,4']) {
+      const invalid = await checkWaypoints({ sender: firstSender }, { ...sameMap, start: value });
+      assert(!invalid.ok, '无效坐标必须在主进程边界拒绝');
+    }
+    assert.equal(children[0].commands.length, commandCount, '错误坐标不得写入子进程');
+
+    const changeHarness = makeHarness();
+    const owner = sender();
+    const changingMap = path.join(temporary, 'source.pcd');
+    fs.writeFileSync(changingMap, '旧地图');
+    const changeOptions = { ...sameMap, pcd: changingMap };
+    await changeHarness.handlers.get('run-pipeline')({ sender: owner }, { ...changeOptions, costmapOnly: true });
+    fs.appendFileSync(changingMap, '新内容');
+    const changed = await changeHarness.handlers.get('check-waypoints')({ sender: owner }, changeOptions);
+    assert(changed.requiresRebuild, '同路径PCD内容变化必须让会话失效');
+    await changeHarness.handlers.get('run-pipeline')({ sender: owner }, changeOptions);
+    assert.equal(changeHarness.children.length, 2, '源文件变化后必须重新建图');
+    const currentChild = changeHarness.children[1];
+    currentChild.holdNavigation = true;
+    const waiting = changeHarness.handlers.get('check-waypoints')({ sender: owner }, changeOptions);
+    await waitFor(() => currentChild.commands.some((cmd) => cmd.startsWith('check ')), '预检请求未发出');
+    await changeHarness.handlers.get('vtk-command')({ sender: owner }, 'close');
+    const cancelled = await waiting;
+    assert(!cancelled.ok && cancelled.message.includes('已关闭'), '关闭会话必须结束在途预检');
 
     const pendingDrag = vtkCommand({ sender: firstSender }, 'drag rotate 2 3');
     await waitFor(() => children[0].commands.includes('drag rotate 2 3'), '拖动命令未写入子进程');
@@ -191,6 +308,11 @@ async function run() {
     const second = await secondPromise;
     await assert.rejects(pendingDrag, /已关闭/, '新任务必须拒绝旧视图待确认命令');
     assert.strictEqual(second.ok, true, '重开嵌入视图必须成功');
+    await waitFor(() => secondSender.events.some(event => event.channel === 'vtk-frame'),
+      '新会话的初始帧必须送达');
+    assert(secondSender.events.filter(event => event.channel === 'vtk-frame')
+      .every(event => event.payload.generation > viewAck.generation),
+      '重新建图后即使帧号从头开始，也必须携带新的会话编号');
     assert.ok(children[0].commands.includes('close'), '新任务必须关闭旧嵌入视图');
     assert.ok(!secondSender.events.some((event) =>
       event.channel === 'vtk-frame' && event.payload.sequence === 99), '旧进程帧不得覆写新图');
@@ -214,6 +336,7 @@ async function run() {
       '旧版导出缺少 unclassified 时必须回退为空图层');
     assert.deepStrictEqual(Array.from(failedRun.payload.occupied), [1],
       '旧版导出必须从实体区域推导已占据高度待定图层');
+    assert.strictEqual(failedRun.payload.ceilingKnown, null, '旧导出没有净空状态时不得伪造开放空间');
     await assert.rejects(
       missingFrameHarness.handlers.get('vtk-command')({ sender: sender() }, 'reset'),
       /初始帧/,

@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <filesystem>
 #include <iomanip>
@@ -151,11 +152,15 @@ bool regionVisible(uint8_t region, uint8_t region_mask) {
 
 void addCloud(vtkRenderer* renderer, const CloudPtr& cloud, const Rgb& color,
               double opacity, int point_size, Bounds& bounds, size_t* shown = nullptr,
-              bool color_by_height = false) {
+              bool color_by_height = false, const Bounds* display_focus = nullptr) {
   if (shown) *shown = 0;
   if (!cloud || cloud->empty()) return;
 
-  const size_t stride = std::max<size_t>(1, (cloud->size() + kMaxCloudPoints - 1) / kMaxCloudPoints);
+  const auto visible = [&](const PointT& point) {
+    return std::isfinite(point.x) && std::isfinite(point.y) && std::isfinite(point.z) &&
+        (!display_focus || (point.x >= display_focus->min_x && point.x <= display_focus->max_x &&
+                            point.y >= display_focus->min_y && point.y <= display_focus->max_y));
+  };
   vtkNew<vtkPoints> points;
   vtkNew<vtkCellArray> vertices;
   vtkNew<vtkUnsignedCharArray> colors;
@@ -163,16 +168,21 @@ void addCloud(vtkRenderer* renderer, const CloudPtr& cloud, const Rgb& color,
   colors->SetName("颜色");
   double min_z = std::numeric_limits<double>::infinity();
   double max_z = -std::numeric_limits<double>::infinity();
-  if (color_by_height) {
+  size_t eligible = display_focus ? 0 : cloud->size();
+  if (color_by_height || display_focus) {
     for (const auto& point : cloud->points) {
-      if (!std::isfinite(point.z)) continue;
+      if (!visible(point)) continue;
+      if (display_focus) ++eligible;
       min_z = std::min(min_z, static_cast<double>(point.z));
       max_z = std::max(max_z, static_cast<double>(point.z));
     }
   }
-  for (size_t i = 0; i < cloud->size(); i += stride) {
+  // 先从完整阶段点云筛出当前XY窗口，再限制显示数量；全图保持原有抽样上限。
+  const size_t stride = std::max<size_t>(1, (eligible + kMaxCloudPoints - 1) / kMaxCloudPoints);
+  size_t selected = 0;
+  for (size_t i = 0; i < cloud->size(); i += display_focus ? 1 : stride) {
     const auto& point = cloud->points[i];
-    if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z)) continue;
+    if (!visible(point) || (display_focus && selected++ % stride != 0)) continue;
     const vtkIdType id = points->InsertNextPoint(point.x, point.y, point.z);
     vertices->InsertNextCell(1);
     vertices->InsertCellPoint(id);
@@ -298,9 +308,41 @@ double costmapFallbackHeight(const Costmap& costmap) {
   return fallback_z;
 }
 
+void addGroundCompletion(vtkRenderer* renderer, const Costmap& costmap, Bounds& bounds) {
+  if (costmap.rows <= 0 || costmap.cols <= 0) return;
+  std::vector<uint8_t> kinds(costmap.ground_z.size(), 0);
+  for (const auto& record : costmap.ground_completions) kinds.at(record.index) = record.kind;
+  const std::array<Rgb, 3> palette = {{{63, 186, 125}, {57, 203, 213}, {255, 215, 90}}};
+  vtkNew<vtkPoints> points;
+  vtkNew<vtkCellArray> quads;
+  vtkNew<vtkUnsignedCharArray> colors;
+  colors->SetNumberOfComponents(3);
+  // 此阶段按原分辨率画格，不能以显示抽样漏掉单格缺口；Z仍是各格实际局部高程。
+  for (size_t i = 0; i < costmap.ground_z.size(); ++i) {
+    if (!std::isfinite(costmap.ground_z[i])) continue;
+    const double x = costmap.origin_x + (i % costmap.cols) * costmap.resolution;
+    const double y = costmap.origin_y + (i / costmap.cols) * costmap.resolution;
+    const double z = costmap.ground_z[i] + .008;
+    const auto& color = palette.at(kinds[i]);
+    const vtkIdType first = points->GetNumberOfPoints();
+    points->InsertNextPoint(x, y, z);
+    points->InsertNextPoint(x + costmap.resolution, y, z);
+    points->InsertNextPoint(x + costmap.resolution, y + costmap.resolution, z);
+    points->InsertNextPoint(x, y + costmap.resolution, z);
+    quads->InsertNextCell(4);
+    for (int j = 0; j < 4; ++j) { quads->InsertCellPoint(first + j); colors->InsertNextTypedTuple(color.data()); }
+    bounds.add(x, y, z);bounds.add(x + costmap.resolution, y + costmap.resolution, z);
+  }
+  vtkNew<vtkPolyData> poly;
+  poly->SetPoints(points);poly->SetPolys(quads);poly->GetPointData()->SetScalars(colors);
+  vtkNew<vtkPolyDataMapper> mapper;mapper->SetInputData(poly);
+  vtkNew<vtkActor> actor;actor->SetMapper(mapper);actor->GetProperty()->LightingOff();
+  renderer->AddActor(actor);
+}
+
 void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
                 std::array<size_t, 8>& counts, uint8_t region_mask = 0xff,
-                bool use_base_region = false) {
+                bool use_base_region = false, const Bounds* display_focus = nullptr) {
   counts.fill(0);
   if (!costmap || costmap->rows <= 0 || costmap->cols <= 0) return;
   const double fallback_z = costmapFallbackHeight(*costmap);
@@ -361,7 +403,7 @@ void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
     if (!regionVisible(region, region_mask)) return;
     size_t point_count = 0;
     addCloud(renderer, cloud, color, .98, region == 7U ? 4 : 5,
-             bounds, &point_count);
+             bounds, &point_count, false, display_focus);
     counts[region] += point_count;
   };
   // 点云均为原始地图绝对 XYZ，因而同一 XY 的低障、车体高度障碍、高空点和
@@ -371,7 +413,7 @@ void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
   add_height_layer(3, costmap->high_points, regionColor(3));
   // 归一后的零散地面点保留实测XYZ，随地面图层显隐，不重新投影高度。
   if (regionVisible(0, region_mask)) {
-    addCloud(renderer, costmap->normalized_ground_points, regionColor(0), .98, 4, bounds);
+    addCloud(renderer, costmap->normalized_ground_points, regionColor(0), .98, 4, bounds, nullptr, false, display_focus);
   }
   // 第 7 位表示实际观测到、但无法可靠估算相对高度的实体，不能与空未知格混淆。
   add_height_layer(7, costmap->unclassified_points, regionColor(7));
@@ -553,24 +595,29 @@ void addOverlay(vtkRenderer* renderer, const VtkScene& scene, const std::array<s
                 int window_height = 820) {
   std::ostringstream legend;
   legend << "图例\n";
-  if (scene.cloud && scene.rejected) {
-    legend << "青蓝: 去噪保留点  红: 去噪剔除点\n";
+  if (scene.ground_completion) {
+    legend << "绿=原地面支撑，青=真实近地点回收，黄=内部缺口推断\n"
+           << "原始点云未改写；补全净空为推断来源，地面支撑不等同整车可通行\n";
   } else {
-    legend << "彩色: 当前阶段点云  绿: 地面/内点  红: 剔除/外点\n";
-  }
-  legend << "代价图实体: 红=致命障碍  橙=低障（同样阻挡）  紫=高空  亮灰=待定高度占据（不可通行）\n"
-         << "亮青面: 连续验收局部地面  暗青细框: 粗候选范围  青线: 三维路径\n"
-         << "坐标轴: 红=X  绿=Y  蓝=Z\n"
-         << "代价图底图格/实体点: ";
-  for (uint8_t region = 0; region <= 7; ++region) {
-    if (region) legend << "  ";
-    legend << regionName(region) << '=' << counts[region];
-  }
-  legend << "\n显示采样: 点云=" << cloud_points << "，地面=" << highlight_points
-         << "，剔除=" << rejected_points;
-  if (scene.costmap && scene.costmap->rows > 0) {
-    legend << "\n代价图网格=" << scene.costmap->cols << 'x' << scene.costmap->rows
-           << "，未知无高程使用场景基准高度显示";
+    if (scene.cloud && scene.rejected) {
+      legend << "青蓝: 去噪保留点  红: 去噪剔除点\n";
+    } else {
+      legend << "彩色: 当前阶段点云  绿: 地面/内点  红: 剔除/外点\n";
+    }
+    legend << "代价图实体: 红=致命障碍  橙=低障（同样阻挡）  紫=高空  亮灰=待定高度占据（不可通行）\n"
+           << "亮青面: 连续验收局部地面  暗青细框: 粗候选范围  青线: 三维路径\n"
+           << "坐标轴: 红=X  绿=Y  蓝=Z\n"
+           << "代价图底图格/实体点: ";
+    for (uint8_t region = 0; region <= 7; ++region) {
+      if (region) legend << "  ";
+      legend << regionName(region) << '=' << counts[region];
+    }
+    legend << "\n显示采样: 点云=" << cloud_points << "，地面=" << highlight_points
+           << "，剔除=" << rejected_points;
+    if (scene.costmap && scene.costmap->rows > 0) {
+      legend << "\n代价图网格=" << scene.costmap->cols << 'x' << scene.costmap->rows
+             << "，未知无高程使用场景基准高度显示";
+    }
   }
 
   vtkNew<vtkTextActor> legend_actor;
@@ -689,7 +736,7 @@ void savePng(vtkRenderWindow* window, const std::string& screenshot) {
   }
 }
 
-enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Segmentation, Relative, Ground, Obstacles, Costmap, Top };
+enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion };
 
 struct EmbeddedState {
   EmbeddedStage stage = EmbeddedStage::Costmap;
@@ -697,6 +744,7 @@ struct EmbeddedState {
   uint8_t overlay_mask = 27;
   int width = 1280;
   int height = 820;
+  Bounds focus; // 仅限制显示点云的XY窗口；从不裁切参与计算或导出的原始数据。
 };
 
 const char* embeddedStageName(EmbeddedStage stage) {
@@ -712,17 +760,18 @@ const char* embeddedStageName(EmbeddedStage stage) {
     case EmbeddedStage::Obstacles: return "非地面点";
     case EmbeddedStage::Costmap: return "三维代价地图";
     case EmbeddedStage::Top: return "代价地图俯视";
+    case EmbeddedStage::GroundCompletion: return "地面补全来源验证";
   }
   return "未知阶段";
 }
 
 bool parseEmbeddedStage(const std::string& text, EmbeddedStage& stage) {
-  static const std::array<std::pair<const char*, EmbeddedStage>, 11> kStages = {{{"raw", EmbeddedStage::Raw},
+  static const std::array<std::pair<const char*, EmbeddedStage>, 12> kStages = {{{"raw", EmbeddedStage::Raw},
       {"filtered", EmbeddedStage::Filtered}, {"rejected", EmbeddedStage::Rejected},
       {"voxel", EmbeddedStage::Voxel}, {"patches", EmbeddedStage::Patches},
       {"segmentation", EmbeddedStage::Segmentation}, {"relative", EmbeddedStage::Relative},
       {"ground", EmbeddedStage::Ground}, {"obstacles", EmbeddedStage::Obstacles},
-      {"costmap", EmbeddedStage::Costmap}, {"top", EmbeddedStage::Top}}};
+      {"costmap", EmbeddedStage::Costmap}, {"top", EmbeddedStage::Top}, {"ground_completion", EmbeddedStage::GroundCompletion}}};
   for (const auto& item : kStages) {
     if (text == item.first) {
       stage = item.second;
@@ -760,7 +809,7 @@ void embeddedError(const std::string& message) {
   std::cout << "@@VTK_ERROR " << message << '\n' << std::flush;
 }
 
-bool isTopStage(EmbeddedStage stage) { return stage == EmbeddedStage::Top; }
+bool isTopStage(EmbeddedStage stage) { return stage == EmbeddedStage::Top || stage == EmbeddedStage::GroundCompletion; }
 bool isCostmapStage(EmbeddedStage stage) {
   return stage == EmbeddedStage::Costmap || stage == EmbeddedStage::Top;
 }
@@ -832,6 +881,13 @@ void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, Embedde
     if (stage == EmbeddedStage::Patches) {
       text << "\n亮青面=连续局部地面，暗青框=粗候选范围；无亮面处未生成局部面";
     }
+    if (stage == EmbeddedStage::GroundCompletion) {
+      const auto recovered = std::count_if(costmap.ground_completions.begin(), costmap.ground_completions.end(),
+          [](const GroundCompletion& record) { return record.kind == 1; });
+      text << "\n全图统计：绿=原地面，青=真实点回收 " << recovered << " 格，黄=缺口推断 "
+           << costmap.ground_completions.size() - static_cast<size_t>(recovered)
+           << " 格；净空推断独立标记，原始点云不变";
+    }
     if (!path.empty()) {
       double ground = path.front().z;
       if (!std::isfinite(ground)) ground = costmap.groundAt(path.front().x, path.front().y);
@@ -869,57 +925,67 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   const bool show_patches = (state.overlay_mask & 4U) != 0;
   const bool show_path = (state.overlay_mask & 8U) != 0;
   const bool show_vehicle = (state.overlay_mask & 16U) != 0;
+  Bounds focus = state.focus;
+  if (focus.valid()) {
+    const double center_x = (focus.min_x + focus.max_x) * .5;
+    const double half_width = (focus.max_y - focus.min_y) * .5 * state.width / state.height;
+    focus.min_x = center_x - half_width;focus.max_x = center_x + half_width;
+  }
+  const Bounds* display_focus = focus.valid() ? &focus : nullptr;
 
   if (costmap_stage) {
     if ((state.overlay_mask & 32U) != 0) {
-      addCloud(renderer, stages.raw, {105, 145, 170}, .30, 1, bounds, &cloud_points, true);
+      addCloud(renderer, stages.raw, {105, 145, 170}, .30, 1, bounds, &cloud_points, true, display_focus);
     }
     if (top_view) {
       addTopCostmapImage(renderer, costmap, bounds, counts, state.region_mask);
     } else {
-      addCostmap(renderer, &costmap, bounds, counts, state.region_mask, true);
+      addCostmap(renderer, &costmap, bounds, counts, state.region_mask, true, display_focus);
     }
   } else {
     switch (state.stage) {
       case EmbeddedStage::Raw:
-        addCloud(renderer, stages.raw, {105, 145, 170}, .72, 2, bounds, &cloud_points, true);
+        addCloud(renderer, stages.raw, {105, 145, 170}, .72, 2, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Filtered:
-        addCloud(renderer, stages.filtered, {70, 185, 230}, .88, 3, bounds, &cloud_points);
-        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points);
+        addCloud(renderer, stages.filtered, {70, 185, 230}, .88, 3, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points, false, display_focus);
         break;
       case EmbeddedStage::Rejected:
-        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points);
+        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points, false, display_focus);
         // 代价地图剔除的疑似残影保留原始XYZ，便于在主窗口复查。
         {
           size_t ghost_points = 0;
           addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, .95, 5,
-                   bounds, &ghost_points);
+                   bounds, &ghost_points, false, display_focus);
           rejected_points += ghost_points;
         }
         break;
       case EmbeddedStage::Voxel:
-        addCloud(renderer, stages.voxel, {105, 145, 170}, .78, 2, bounds, &cloud_points, true);
+        addCloud(renderer, stages.voxel, {105, 145, 170}, .78, 2, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Patches:
-        addCloud(renderer, stages.candidates, {105, 145, 170}, .65, 2, bounds, &cloud_points, true);
+        addCloud(renderer, stages.candidates, {105, 145, 170}, .65, 2, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Segmentation:
         if ((state.overlay_mask & 1U) != 0) {
-          addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points);
+          addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points, false, display_focus);
         }
         if ((state.overlay_mask & 2U) != 0) {
-          addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points);
+          addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
         }
         break;
       case EmbeddedStage::Relative:
-        addCloud(renderer, stages.relative, {105, 145, 170}, .84, 3, bounds, &cloud_points, true);
+        addCloud(renderer, stages.relative, {105, 145, 170}, .84, 3, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Ground:
-        addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points);
+        addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points, false, display_focus);
         break;
       case EmbeddedStage::Obstacles:
-        addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points);
+        addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
+        break;
+      case EmbeddedStage::GroundCompletion:
+        addGroundCompletion(renderer, costmap, bounds);
         break;
       case EmbeddedStage::Costmap:
       case EmbeddedStage::Top:
@@ -938,7 +1004,12 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   axes->AxisLabelsOff();
   renderer->AddActor(axes);
   addEmbeddedOverlay(renderer, title, state.stage, costmap, path, vehicle, state.height, relative_stage);
-  if (reset_camera) setEmbeddedCamera(renderer, bounds, top_view);
+  if (display_focus) {
+    focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
+        (focus.min_x + focus.max_x) * .5, (focus.min_y + focus.max_y) * .5, focus.max_y - focus.min_y);
+    std::cout << "[VTK ROI] " << embeddedStageName(state.stage) << "：窗口内显示点云 " << cloud_points
+              << "，地面 " << highlight_points << "，剔除/非地面 " << rejected_points << '\n';
+  } else if (reset_camera) setEmbeddedCamera(renderer, bounds, top_view);
   else renderer->ResetCameraClippingRange();
   return bounds;
 }
@@ -1009,7 +1080,9 @@ void showVtk(const VtkScene& scene, const std::string& title, const std::string&
 
   Bounds bounds;
   std::array<size_t, 8> region_counts{};
-  if (scene.top_view && scene.costmap && hasLayerMask(*scene.costmap)) {
+  if (scene.ground_completion && scene.costmap) {
+    addGroundCompletion(renderer, *scene.costmap, bounds);
+  } else if (scene.top_view && scene.costmap && hasLayerMask(*scene.costmap)) {
     addTopCostmapImage(renderer, *scene.costmap, bounds, region_counts, 0xff);
   } else {
     addCostmap(renderer, scene.costmap, bounds, region_counts);
@@ -1071,9 +1144,12 @@ void showVtk(const VtkScene& scene, const std::string& title, const std::string&
 }
 
 void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, const Costmap& costmap,
-                     const std::vector<PathPoint>& path, const Vehicle& vehicle,
+                     const std::vector<PathPoint>& initial_path, const PipelineOptions& options,
+                     const PlannerOptions& initial_planner,
                      const std::string& title, const std::string& frame_path) {
   if (frame_path.empty()) throw std::runtime_error("内嵌VTK缺少帧图像路径");
+  auto path = initial_path;
+  auto vehicle = options.vehicle;
   vtkNew<vtkRenderer> renderer;
   renderer->SetBackground(.035, .045, .070);
   renderer->SetBackground2(.10, .12, .17);
@@ -1103,6 +1179,12 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
     window->Finalize();
     return;
   }
+  const auto restore_full_clouds = [&]() {
+    if (!state.focus.valid()) return;
+    state.focus = Bounds{};
+    // 保留当前相机；平移、旋转、缩放恢复全图演员，避免离开局部窗口后只见空白。
+    bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
+  };
 
   std::string line;
   while (std::getline(std::cin, line)) {
@@ -1110,6 +1192,88 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
     std::string command;
     if (!(input >> command)) {
       embeddedError("命令为空");
+      continue;
+    }
+    if (command == "check" || command == "plan") {
+      // 同一地图会话仅调整规划参数，车高和净空仍取建图时的固定值。
+      std::string id_text;
+      std::uint64_t id = 0;
+      const auto fail = [&](const std::string& message) {
+        PlanResult result;result.message = message;
+        std::cout << "@@NAV_RESULT " << id << " {\"ok\":false,"
+                  << planResultJson(result).substr(1) << '\n' << std::flush;
+      };
+      if (!(input >> id_text) || id_text.empty() ||
+          id_text.find_first_not_of("0123456789") != std::string::npos) {
+        fail("导航请求编号必须为正整数");continue;
+      }
+      try { id = std::stoull(id_text); } catch (const std::exception&) { id = 0; }
+      if (id == 0 || id > 9007199254740991ULL) {
+        id = 0;fail("导航请求编号超出有效范围");continue;
+      }
+      auto requested_vehicle = options.vehicle;
+      auto planner = initial_planner;
+      const auto read_number = [&](double minimum, double maximum, double& value) {
+        std::string text;
+        return static_cast<bool>(input >> text) && parseEmbeddedNumber(text, minimum, maximum, value);
+      };
+      std::string reverse_text, smooth_text, count_text;
+      int count = 0;
+      if (!read_number(0, 100, requested_vehicle.length) || requested_vehicle.length <= 0 ||
+          !read_number(0, 100, requested_vehicle.width) || requested_vehicle.width <= 0 ||
+          !read_number(0, 10, requested_vehicle.safety_margin) ||
+          !read_number(0, 1000, requested_vehicle.min_turn_radius) || requested_vehicle.min_turn_radius <= 0 ||
+          !(input >> planner.planner >> reverse_text >> smooth_text >> count_text) ||
+          (planner.planner != "hybrid" && planner.planner != "grid") ||
+          (reverse_text != "0" && reverse_text != "1") ||
+          (smooth_text != "0" && smooth_text != "1") ||
+          !parseEmbeddedInteger(count_text, command == "check" ? 1 : 2, 256, count)) {
+        fail("导航格式应为 check|plan 编号 长 宽 安全余量 转弯半径 hybrid|grid 倒车0|1 平滑0|1 点数 X Y yaw|auto…");
+        continue;
+      }
+      planner.allow_reverse = reverse_text == "1";
+      planner.smooth = smooth_text == "1";
+      std::vector<PathPoint> waypoints;
+      for (int i = 0; i < count; ++i) {
+        PathPoint point;std::string yaw_text;
+        if (!read_number(-1000000, 1000000, point.x) ||
+            !read_number(-1000000, 1000000, point.y) || !(input >> yaw_text)) break;
+        if (yaw_text == "auto") point.yaw = missingHeight;
+        else if (!parseEmbeddedNumber(yaw_text, -1000000, 1000000, point.yaw)) break;
+        waypoints.push_back(point);
+      }
+      std::string extra;
+      if (waypoints.size() != static_cast<size_t>(count) || (input >> extra)) {
+        fail("路径点数量或坐标无效；坐标、航向必须为有限数值，未指定航向应填写 auto");continue;
+      }
+      if (options.enable_inflation &&
+          (requested_vehicle.length != options.vehicle.length ||
+           requested_vehicle.width != options.vehicle.width ||
+           requested_vehicle.safety_margin != options.vehicle.safety_margin)) {
+        fail("已启用地图膨胀，修改车长、车宽或安全余量后需要重新构建代价地图");continue;
+      }
+      try {
+        const auto started = std::chrono::steady_clock::now();
+        if (command == "check") {
+          const auto checks = checkWaypoints(costmap, requested_vehicle, waypoints, planner);
+          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"checks\":"
+                    << waypointChecksJson(checks) << "}\n" << std::flush;
+        } else {
+          const auto result = planWaypoints(costmap, requested_vehicle, waypoints, planner);
+          const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - started).count();
+          std::string error;
+          if (!exportPlanForUi(result, std::filesystem::u8path(frame_path).parent_path().u8string(), error)) {
+            fail(error);continue;
+          }
+          path = result.path;
+          vehicle = requested_vehicle;
+          bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
+          if (!render_frame()) { fail("路径计算已完成，但刷新内嵌视图失败");continue; }
+          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"elapsed_ms\":" << elapsed << ','
+                    << planResultJson(result).substr(1) << '\n' << std::flush;
+        }
+      } catch (const std::exception& error) { fail(std::string("导航请求失败：") + error.what()); }
       continue;
     }
     if (command == "view") {
@@ -1160,10 +1324,12 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
         embeddedError("focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000");
         continue;
       }
-      if (!focusEmbeddedCamera(renderer, bounds, x, y, world_height)) {
-        embeddedError("当前阶段没有可聚焦的有效数据范围");
-        continue;
-      }
+      state.focus = bounds;
+      if (!bounds.valid()) state.focus.min_z = state.focus.max_z = costmapFallbackHeight(costmap);
+      const double half_width = world_height * .5 * state.width / state.height;
+      state.focus.min_x = x - half_width;state.focus.max_x = x + half_width;
+      state.focus.min_y = y - world_height * .5;state.focus.max_y = y + world_height * .5;
+      bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
       render_frame();
       continue;
     }
@@ -1180,13 +1346,14 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
         embeddedError("drag 格式应为：drag rotate|pan|zoom dx dy，数值范围为 -1000 到 1000");
         continue;
       }
-      if (mode == "rotate") rotateEmbeddedCamera(renderer, dx, dy);
-      else if (mode == "pan") panEmbeddedCamera(renderer, state, dx, dy);
-      else if (mode == "zoom") zoomEmbeddedCamera(renderer, std::exp(-dy * .01));
-      else {
+      if (mode != "rotate" && mode != "pan" && mode != "zoom") {
         embeddedError("drag 模式只能是 rotate、pan 或 zoom");
         continue;
       }
+      restore_full_clouds();
+      if (mode == "rotate") rotateEmbeddedCamera(renderer, dx, dy);
+      else if (mode == "pan") panEmbeddedCamera(renderer, state, dx, dy);
+      else zoomEmbeddedCamera(renderer, std::exp(-dy * .01));
       render_frame();
       continue;
     }
@@ -1199,6 +1366,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
         embeddedError("wheel 格式应为：wheel deltaY，范围为 -1000 到 1000");
         continue;
       }
+      restore_full_clouds();
       zoomEmbeddedCamera(renderer, std::exp(-delta * .0015));
       render_frame();
       continue;
@@ -1209,6 +1377,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
         embeddedError("reset 不接受参数");
         continue;
       }
+      restore_full_clouds();
       setEmbeddedCamera(renderer, bounds, isTopStage(state.stage));
       render_frame();
       continue;
@@ -1221,7 +1390,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
       }
       break;
     }
-    embeddedError("未知命令，仅支持 view、focus、drag、wheel、reset、close");
+    embeddedError("未知命令，仅支持 check、plan、view、focus、drag、wheel、reset、close");
   }
   window->Finalize();
 }

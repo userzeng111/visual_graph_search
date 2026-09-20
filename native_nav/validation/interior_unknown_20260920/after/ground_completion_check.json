@@ -1,0 +1,10 @@
+{
+  "success": true,
+  "completed": 41,
+  "recovered": 7,
+  "inferred": 34,
+  "original_cells_unchanged": 1268380,
+  "occupied_layers_unchanged": true,
+  "before": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\interior_unknown_20260920\\before",
+  "after": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\interior_unknown_20260920\\after"
+}

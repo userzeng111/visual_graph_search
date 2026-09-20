@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.16)
+project(garden_snap_audit LANGUAGES CXX)
+get_filename_component(REPO "${CMAKE_CURRENT_SOURCE_DIR}/../../../.." ABSOLUTE)
+include("${REPO}/native_nav/cmake/PcdNavSetup.cmake")
+add_executable(garden_snap_audit audit.cpp)
+target_include_directories(garden_snap_audit PRIVATE "${REPO}/native_nav/include" ${PCL_INCLUDE_DIRS} ${VTK_INCLUDE_DIRS})
+target_link_libraries(garden_snap_audit PRIVATE "${REPO}/native_nav/build/lib/Release/pcdnav_core.lib" pcdnav_build_options ${PCL_LIBRARIES} ${VTK_LIBRARIES})

@@ -1493,6 +1493,8 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     double relative = missingHeight;
   };
   std::unordered_map<int, std::vector<PendingObservation>> pending_by_cell;
+  // 只记录去噪后仍存在、已由现有道路参考认定贴地、但尚无支撑的真实点。
+  std::unordered_map<int, std::vector<PointT>> residual_by_cell;
   pending_by_cell.reserve(std::min<std::size_t>(count / 32U + 1U, 1048576U));
   std::vector<double> reference_distance(count,
                                          std::numeric_limits<double>::infinity());
@@ -1550,7 +1552,12 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         map.reference_ground_z[static_cast<std::size_t>(id)] = reference;
         reference_distance[static_cast<std::size_t>(id)] = distance;
       }
-      if (band == ObstacleBand::residual) continue;
+      if (band == ObstacleBand::residual) {
+        if (options.enable_ground_completion && !std::isfinite(map.ground_z[id])) {
+          residual_by_cell[id].push_back(point);
+        }
+        continue;
+      }
       if (band == ObstacleBand::pending) {
         markPending(id, point);
         continue;
@@ -1836,6 +1843,173 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     if (map.lethal[id] != 0) map.layer_mask[id] &= static_cast<std::uint8_t>(~layerBit(0));
   }
 
+  if (options.enable_ground_completion) {
+    // 冻结原图后整块审核：8邻域外连未知、大孔、实体接触区都不补。
+    // 回收真实点与纯孔洞推断共用此掩码，任何补出格都不会成为新的道路证据。
+    const auto pureUnknown = [&](int id) {
+      return map.region[id] == 5 && map.layer_mask[id] == layerBit(5) &&
+             map.occupied[id] == 0 && map.unclassified[id] == 0 &&
+             std::isnan(map.ground_z[id]) && std::isnan(map.ceiling_z[id]);
+    };
+    const auto reliableBoundary = [&](int id) {
+      return map.region[id] == 0 && map.lethal[id] == 0 && map.occupied[id] == 0 &&
+             map.unclassified[id] == 0 && std::isfinite(map.ground_z[id]) &&
+             map.ground_patch[id] >= 0 && road_component[id] >= 0 &&
+             !std::isnan(map.ceiling_z[id]);
+    };
+    const auto sourcePlane = [&](int id) -> const Plane& {
+      const auto& patch = ground.patches[map.ground_patch[id]];
+      const int surface = map.ground_surface[id];
+      return surface >= 0 ? patch.local_surfaces[surface].plane : patch.plane;
+    };
+    struct ProposedCompletion {
+      GroundCompletion evidence;
+      double ground = missingHeight,ceiling = missingHeight;
+    };
+    std::vector<ProposedCompletion> proposed;
+    std::vector<std::uint8_t> visited(count, 0);
+    for (std::size_t start = 0; start < count; ++start) {
+      if (visited[start] || !pureUnknown(static_cast<int>(start))) continue;
+      std::vector<int> cells{static_cast<int>(start)};
+      visited[start] = 1;
+      bool touches_edge = false;
+      int min_row = map.rows,max_row = -1,min_col = map.cols,max_col = -1;
+      for (std::size_t head = 0; head < cells.size(); ++head) {
+        const int row = cells[head] / map.cols,col = cells[head] % map.cols;
+        min_row = std::min(min_row,row);max_row = std::max(max_row,row);
+        min_col = std::min(min_col,col);max_col = std::max(max_col,col);
+        if (row == 0 || col == 0 || row + 1 == map.rows || col + 1 == map.cols) touches_edge = true;
+        for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+          const int rr = row + dr,cc = col + dc;
+          if (!map.inBounds(rr,cc)) continue;
+          const int next = map.index(rr,cc);
+          if (visited[next] || !pureUnknown(next)) continue;
+          visited[next] = 1;
+          cells.push_back(next);
+        }
+      }
+      if (touches_edge || cells.size() > 9U ||
+          (max_row - min_row + 1) * map.resolution > 1.0 + 1e-9 ||
+          (max_col - min_col + 1) * map.resolution > 1.0 + 1e-9) continue;
+      std::vector<int> boundary;
+      bool valid = true;
+      int component = -1;
+      double ceiling = std::numeric_limits<double>::infinity();
+      for (int id : cells) {
+        const int row = id / map.cols,col = id % map.cols;
+        for (int dr = -1; dr <= 1; ++dr) for (int dc = -1; dc <= 1; ++dc) {
+          const int other = map.index(row + dr,col + dc);
+          if (std::find(cells.begin(),cells.end(),other) != cells.end()) continue;
+          if (!reliableBoundary(other) ||
+              (component >= 0 && road_component[other] != component)) {
+            valid = false;
+            continue;
+          }
+          component = road_component[other];
+          ceiling = std::min(ceiling,map.ceiling_z[other]);
+          if (std::find(boundary.begin(),boundary.end(),other) == boundary.end()) boundary.push_back(other);
+        }
+      }
+      if (!valid || boundary.empty()) continue;
+      for (int first : boundary) for (int second : boundary) {
+        if (!sourcePlane(first).valid ||
+            planeNormalDot(sourcePlane(first),sourcePlane(second)) < options.ground.min_normal_z) valid = false;
+      }
+      if (!valid) continue;
+      // 所有局部面在同一XY位置投影后才比较残差，坡面自身的高程变化不会被当作台阶。
+      const auto predict = [&](double x,double y,double& height,double& error,double& distance) {
+        double weighted = 0.0,weights = 0.0;
+        distance = 0.0;
+        for (int source : boundary) {
+          double sx = 0.0,sy = 0.0;
+          map.cellToWorld(source / map.cols,source % map.cols,sx,sy);
+          const double d = std::hypot(x - sx,y - sy);
+          const double weight = 1.0 / std::max(d * d,map.resolution * map.resolution * 0.25);
+          const double prediction = sourcePlane(source).height(x,y);
+          if (!std::isfinite(prediction)) return false;
+          weighted += weight * prediction;weights += weight;
+          distance = std::max(distance,d);
+        }
+        height = weighted / weights;
+        error = 0.0;
+        for (int source : boundary) error = std::max(error,std::fabs(sourcePlane(source).height(x,y) - height));
+        return std::isfinite(height) && error <= options.ground.classification_threshold;
+      };
+      struct RecoveredPoint { PointT point; int patch,surface; };
+      std::vector<RecoveredPoint> recovered;
+      for (int id : cells) {
+        const auto found = residual_by_cell.find(id);
+        if (found == residual_by_cell.end()) continue;
+        for (const auto& point : found->second) {
+          double prediction = 0.0,error = 0.0,distance = 0.0;
+          if (!predict(point.x,point.y,prediction,error,distance)) {valid = false;break;}
+          bool matches = true;
+          for (int source : boundary) {
+            if (std::fabs(point.z - sourcePlane(source).height(point.x,point.y)) >
+                options.ground.classification_threshold) matches = false;
+          }
+          if (!matches) {valid = false;break;}
+          // 沿用现有参考选择的道路冲突判定，且来源必须真的位于已审核的孔洞边界。
+          const auto choice = selectReference(point.x,point.y,id / map.cols,id % map.cols,
+                                               options.obstacle_ground_radius);
+          if (!choice.valid || std::find(boundary.begin(),boundary.end(),choice.support) == boundary.end() ||
+              road_component[choice.support] != component) {valid = false;break;}
+          recovered.push_back({point,choice.patch,choice.surface});
+        }
+        if (!valid) break;
+      }
+      if (!valid) continue;
+      std::vector<ProposedCompletion> local;
+      for (int id : cells) {
+        double x = 0.0,y = 0.0;
+        map.cellToWorld(id / map.cols,id % map.cols,x,y);
+        ProposedCompletion candidate;
+        auto& evidence = candidate.evidence;
+        evidence.index = id;evidence.kind = 2;evidence.source_cells = boundary;
+        if (!predict(x,y,candidate.ground,evidence.max_prediction_error,evidence.max_support_distance)) {
+          valid = false;break;
+        }
+        const RecoveredPoint* nearest = nullptr;
+        double nearest_distance = std::numeric_limits<double>::infinity();
+        for (const auto& point : recovered) {
+          const double d = std::hypot(x - point.point.x,y - point.point.y);
+          if (d <= options.ground.support_radius && d < nearest_distance) {
+            nearest = &point;nearest_distance = d;
+          }
+        }
+        if (nearest) {
+          const auto& patch = ground.patches[nearest->patch];
+          const double height = patch.heightFromSurface(x,y,nearest->surface);
+          double error = 0.0;
+          for (int source : boundary) error = std::max(error,std::fabs(sourcePlane(source).height(x,y) - height));
+          if (std::isfinite(height) && error <= options.ground.classification_threshold) {
+            candidate.ground = height;evidence.kind = 1;
+            evidence.observed_point = {nearest->point.x,nearest->point.y,nearest->point.z};
+            evidence.source_patch = nearest->patch;evidence.source_surface = nearest->surface;
+            evidence.max_prediction_error = error;evidence.max_support_distance = nearest_distance;
+          }
+        }
+        // 有保留实测点的格必须由该观测恢复，不能在点不一致时退成“无点孔洞”。
+        if (residual_by_cell.find(id) != residual_by_cell.end() && evidence.kind != 1) {
+          valid = false;break;
+        }
+        candidate.ceiling = ceiling;
+        if (std::isnan(ceiling) || ceiling < candidate.ground + options.vehicle.lethalHeight()) {
+          valid = false;break;
+        }
+        local.push_back(std::move(candidate));
+      }
+      if (valid) proposed.insert(proposed.end(),local.begin(),local.end());
+    }
+    for (const auto& candidate : proposed) {
+      const auto& evidence = candidate.evidence;
+      const int id = evidence.index;
+      map.ground_z[id] = candidate.ground;map.ceiling_z[id] = candidate.ceiling;
+      map.ground_patch[id] = evidence.source_patch;map.ground_surface[id] = evidence.source_surface;
+      map.region[id] = 0;map.lethal[id] = 0;map.cost[id] = 0.0;map.layer_mask[id] = layerBit(0);
+      map.ground_completions.push_back(evidence);
+    }
+  }
   map.base_region = map.region;
   if (!options.enable_inflation) return map;
   const int inflate_cells = static_cast<int>(

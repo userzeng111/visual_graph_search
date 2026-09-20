@@ -1,0 +1,28 @@
+{
+  "focus": [
+    35.55456619,
+    -124.1837891,
+    2.6
+  ],
+  "original_pcd_points": 185,
+  "raw": {
+    "stage": "原始点云",
+    "cloud": 185,
+    "ground": 0,
+    "rejected": 0
+  },
+  "filtered": {
+    "stage": "去噪后保留点与剔除点",
+    "cloud": 176,
+    "ground": 0,
+    "rejected": 9
+  },
+  "segmentation": {
+    "stage": "地面与非地面分离",
+    "cloud": 0,
+    "ground": 141,
+    "rejected": 35
+  },
+  "stage_focus_preserved": true,
+  "reset_and_interaction_passed": true
+}

@@ -5,51 +5,93 @@
   <title>PCD 车辆导航</title>
   <style>
     * { box-sizing: border-box; }
-    body { margin:0; font-family:"Microsoft YaHei",sans-serif; background:#12151a; color:#e8eef5; height:100vh; overflow:hidden; }
-    .wrap { display:flex; height:100vh; }
-    .side { width:320px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; }
-    .main { flex:1; display:flex; flex-direction:column; min-width:0; }
-    .tabs { display:flex; background:#161b24; border-bottom:1px solid #2a3342; }
-    .tab { padding:10px 18px; cursor:pointer; font-size:13px; color:#9ab; border-bottom:2px solid transparent; }
+    body { margin:0; font-family:"Microsoft YaHei",sans-serif; background:#12151a; color:#e8eef5; height:100vh; overflow:hidden; display:flex; flex-direction:column; }
+    .app-header { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:12px 16px; background:#1c2532; border-bottom:1px solid #354255; flex-shrink:0; flex-wrap:wrap; }
+    .app-header h1 { margin:0 0 4px; }
+    .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .actions button { width:auto; margin:0; padding:10px 18px; font-weight:600; }
+    .wrap { display:flex; flex:1; min-height:0; }
+    .side { width:304px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; border-right:1px solid #2a3342; }
+    .main { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
+    .tabs { display:flex; background:#161b24; border-bottom:1px solid #2a3342; flex-shrink:0; }
+    .tab { width:auto; margin:0; border-radius:0; padding:10px 18px; cursor:pointer; font-size:13px; color:#9ab; background:transparent; border-bottom:2px solid transparent; }
     .tab.active { color:#e8eef5; border-bottom-color:#2f7fbf; background:#1a2030; }
     .panel { flex:1; display:none; flex-direction:column; min-height:0; }
     .panel.active { display:flex; }
-    .toolbar { padding:6px 12px; background:#141920; font-size:12px; color:#9ab; display:flex; gap:12px; align-items:center; flex-wrap:wrap; }
-    canvas { flex:1; width:100%; height:100%; background:#0d1014; display:block; }
-    #cvNav { cursor:crosshair; }
-    #cvDbg { flex:1; min-height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
+    .toolbar { padding:8px 12px; background:#141920; font-size:12px; color:#b0bfd0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex-shrink:0; }
+    canvas { flex:1; width:100%; height:0; background:#0d1014; display:block; }
+    #cvNav { cursor:crosshair; min-height:0; touch-action:none; }
+    #cvDbg { flex:1; min-height:0; height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
     h1 { font-size:15px; margin:0 0 8px; }
+    h2 { font-size:13px; margin:0 0 10px; color:#e8eef5; }
+    .section { padding-bottom:12px; margin-bottom:12px; border-bottom:1px solid #354052; }
+    .hint { font-size:12px; color:#b0bfd0; line-height:1.6; }
+    #planHint { margin:6px 0; color:#97caff; }
+    #waypointStatus { white-space:pre-line; max-height:180px; overflow:auto; color:#e8c897; }
     button { width:100%; margin:4px 0; padding:8px; border:0; border-radius:6px; background:#2a3342; color:#e8eef5; cursor:pointer; font-size:13px; }
-    button.primary { background:#2f7fbf; }
+    button.primary { background:#236eaf; }
     button.ghost { background:transparent; border:1px solid #3a4558; }
+    button:hover:not(:disabled) { filter:brightness(1.18); }
+    button:disabled, input:disabled, select:disabled, textarea:disabled { opacity:0.5; cursor:wait; }
+    :focus-visible { outline:2px solid #8dcaff; outline-offset:2px; }
     input, select, textarea { width:100%; box-sizing:border-box; padding:6px; margin:2px 0 6px; border-radius:4px; border:1px solid #3a4558; background:#0f1319; color:#e8eef5; }
-    label { font-size:12px; color:#9ab; }
-    #log { height:120px; overflow:auto; font-family:Consolas,monospace; font-size:11px; white-space:pre-wrap; background:#0d1014; padding:6px; margin-top:6px; border-radius:4px; }
-    .legend { display:flex; flex-wrap:wrap; gap:6px; font-size:11px; margin-top:6px; }
+    label { font-size:12px; color:#b0bfd0; }
+    textarea { resize:vertical; }
+    details { border:1px solid #354052; border-radius:6px; margin:8px 0; }
+    summary { cursor:pointer; padding:9px; font-size:12px; color:#c3d2e4; }
+    .settings { padding:0 10px 8px; }
+    .statusbar { border-top:1px solid #354052; padding:9px 12px; font-size:12px; line-height:1.5; background:#1c2532; flex-shrink:0; overflow-wrap:anywhere; }
+    #logPanel { margin:0; border:0; border-top:1px solid #2a3342; border-radius:0; flex-shrink:0; }
+    #logPanel summary { padding:6px 12px; }
+    #log { height:110px; overflow:auto; font-family:Consolas,monospace; font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; background:#0d1014; padding:8px 12px; }
+    .legend { display:flex; flex-wrap:wrap; gap:6px 10px; font-size:11px; padding:7px 12px; border-top:1px solid #2a3342; flex-shrink:0; }
     .sw { display:inline-block; width:11px; height:11px; border-radius:2px; margin-right:3px; }
     .row { display:flex; gap:6px; }
-    .row > div { flex:1; }
+    .row > div, .row > button { flex:1; min-width:0; }
     .toolbar button { width:auto; margin:0; padding:5px 8px; }
-    .vtk-layers { padding:6px 12px; background:#161b24; border-bottom:1px solid #2a3342; display:flex; flex-wrap:wrap; gap:6px 10px; }
+    #stageSel { width:auto; max-width:100%; margin:0; }
+    .vtk-layers { padding:6px 12px; background:#161b24; border-bottom:1px solid #2a3342; display:flex; flex-wrap:wrap; gap:6px 10px; flex-shrink:0; }
     .vtk-layers label { display:flex; gap:4px; align-items:center; white-space:nowrap; }
     .vtk-layers input { width:auto; margin:0; }
+    @media (max-width:1050px) { .side { width:280px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
   </style>
 </head>
 <body>
+<header class="app-header">
+  <div><h1>PCD 离线地图导航</h1><div class="hint">选择地图 → 构建代价地图 → 设置路径点 → 开始规划</div></div>
+  <div class="actions" aria-label="主要操作">
+    <button class="ghost" id="btnBuild">构建代价地图</button>
+    <button class="primary" id="btnRun">开始路径规划</button>
+  </div>
+</header>
 <div class="wrap">
-  <div class="side">
-    <h1>PCD 车辆导航</h1>
-    <label>点云地图</label>
+  <aside class="side" aria-label="地图与路径设置">
+    <section class="section">
+    <h2>1 · 地图来源</h2>
+    <label for="pcd">点云文件</label>
     <input id="pcd" readonly placeholder="选择 .pcd" />
     <div id="mapName" style="font-size:13px;overflow-wrap:anywhere;margin-bottom:6px">尚未选择地图</div>
-    <button id="btnPick">选择 PCD</button>
+    <button id="btnPick">选择 PCD 文件</button>
+    </section>
+    <section class="section">
+    <h2>2 · 路径点</h2>
+    <label for="pickMode">在地图上点选</label>
+    <select id="pickMode"><option value="start">设置起点</option><option value="goal">设置终点</option><option value="via">追加中间点</option><option value="inspect">VTK 车高检查位置</option></select>
+    <label for="start">起点</label><input id="start" placeholder="x,y 或在地图上点选" />
+    <label for="goal">终点</label><input id="goal" placeholder="x,y 或在地图上点选" />
+    <label for="via">中间点（每行 x,y，按顺序经过）</label>
+    <textarea id="via" rows="2" aria-label="中间点"></textarea>
+    <div class="row"><button id="btnViaUndo">删除末点</button><button id="btnViaClear">清空中间点</button></div>
+    <div id="planHint" class="hint" role="status">先选择 PCD 并构建代价地图，再设置路径点。</div>
+    <div id="waypointStatus" class="hint" role="status" aria-live="polite"></div>
+    <div class="hint">点选后自动检查整车足迹；参数一致时直接在已建地图上规划。未填朝向时搜索可用方向，位姿可用仍需验证全程可达。</div>
+    </section>
+    <details id="mapSettings"><summary>建图参数 · 地面与去噪</summary><div class="settings">
     <label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" />
     <div class="row">
       <div><label>分辨率</label><input id="res" value="0.2" /></div>
       <div><label for="voxel">降采样体素（0为关闭）</label><input id="voxel" value="0" /></div>
     </div>
-    <label>车辆 长,宽,高,头碰</label>
-    <input id="veh" value="2,1,1.5,0.5" />
     <div class="row">
       <div><label for="groundVoxel">地面块尺寸（米）</label><input id="groundVoxel" value="6" /></div>
       <div><label for="groundInlier">拟合容差（米）</label><input id="groundInlier" value="0.12" /></div>
@@ -65,6 +107,10 @@
       <div><label for="maxStep">地面块一致性阈值（米）</label><input id="maxStep" value="0.2" /></div>
     </div>
     <label for="obstacleGroundRadius">障碍地面参考半径（米）</label><input id="obstacleGroundRadius" value="3" />
+    </div></details>
+    <details id="vehicleSettings"><summary>车辆与规划参数</summary><div class="settings">
+    <label for="veh">车辆长、宽、高、顶部余量（米）</label>
+    <input id="veh" value="2,1,1.5,0.5" />
     <div class="row">
       <div><label for="radius">最小转弯半径（米）</label><input id="radius" value="4" /></div>
       <div><label for="margin">安全余量（米）</label><input id="margin" value="0.2" /></div>
@@ -73,22 +119,24 @@
     <select id="planner"><option value="hybrid">车辆 Hybrid A*</option><option value="grid">栅格 A* 参考路径</option></select>
     <label><input id="reverse" type="checkbox" style="width:auto" />允许倒车</label>
     <label><input id="smooth" type="checkbox" style="width:auto" checked />路径平滑</label>
-    <div class="row">
-      <div><label>起点</label><input id="start" placeholder="x,y 或点图" /></div>
-      <div><label>终点</label><input id="goal" placeholder="x,y 或点图" /></div>
-    </div>
-    <label for="pickMode">地图点选用途</label>
-    <select id="pickMode"><option value="start">起点</option><option value="goal">终点</option><option value="via">追加中间点</option><option value="inspect">VTK 车高检查位置</option></select>
-    <label for="via">中间点（每行 x,y，按顺序经过）</label>
-    <textarea id="via" rows="2" style="width:100%;box-sizing:border-box" aria-label="中间点"></textarea>
-    <div class="row"><button id="btnViaUndo">删除末点</button><button id="btnViaClear">清空中间点</button></div>
+    </div></details>
+    <details><summary>车高检查与自动演示</summary><div class="settings">
     <label for="inspect">VTK 车高检查位置（可选 x,y）</label><input id="inspect" placeholder="点选地图设置" />
-    <button class="primary" id="btnBuild">生成代价地图</button>
-    <button id="btnRun">运行全流程 / 规划路径</button>
-    <button id="btnAuto">自动起终点规划</button>
+    <button id="btnAuto">自动选点规划演示</button>
+    <div class="hint">自动选择局部安全路段，会替换手动起终点。</div>
     <button class="ghost" id="btnVtk">查看内嵌 VTK</button>
+    </div></details>
     <button id="btnSave">保存代价地图 PNG</button>
-    <div class="legend">
+  </aside>
+  <main class="main">
+    <div class="tabs" aria-label="地图视图">
+      <button class="tab active" data-panel="nav">代价地图导航</button>
+      <button class="tab" data-panel="dbg">内嵌 VTK · 阶段验证</button>
+    </div>
+    <div class="panel active" id="panel-nav">
+      <div class="toolbar"><button id="btnNavFit">适配全图</button><span>左键设置路径点 · 滚轮缩放 · Shift＋左键或中键平移</span><label><input id="showCompletion" type="checkbox" style="width:auto;margin:0 4px 0 0" checked />补全标记</label><span>整车含余量：蓝框可放置 · 红框/格冲突 · 蓝虚框为候选</span></div>
+      <canvas id="cvNav" aria-label="可点选的代价地图"></canvas>
+      <div class="legend" aria-label="代价地图图例">
       <span><i class="sw" style="background:#46be73"></i>空闲</span>
       <span><i class="sw" style="background:#f5a336"></i>低障</span>
       <span><i class="sw" style="background:#ee4e46"></i>致命</span>
@@ -98,17 +146,9 @@
       <span><i class="sw" style="background:#3e4652"></i>未确定空间</span>
       <span><i class="sw" style="background:#bcc6d4"></i>已占据·高度待定</span>
       <span><i class="sw" style="background:#d24bbe"></i>地形超限</span>
-    </div>
-    <div id="log">就绪</div>
-  </div>
-  <div class="main">
-    <div class="tabs">
-      <div class="tab active" data-panel="nav">代价地图导航</div>
-      <div class="tab" data-panel="dbg">调试可视化</div>
-    </div>
-    <div class="panel active" id="panel-nav">
-      <div class="toolbar" id="statusNav">未运行</div>
-      <canvas id="cvNav"></canvas>
+      <span><i class="sw" style="background:#39cbd5"></i>真实近地点回收</span>
+      <span><i class="sw" style="background:#ffd75a"></i>无点孔洞推断</span>
+      </div>
     </div>
     <div class="panel" id="panel-dbg">
       <div class="toolbar">
@@ -123,6 +163,7 @@
           <option value="relative">5 非地面相对高度</option>
           <option value="ground">地面点</option>
           <option value="obstacles">非地面点</option>
+          <option value="ground_completion">5a 地面补全证据（青=近地点，黄=无点推断）</option>
           <option value="costmap" selected>6 三维代价地图</option>
           <option value="top">7 代价地图顶视</option>
         </select>
@@ -146,10 +187,12 @@
         <label><input type="checkbox" data-overlay="16" checked />车体</label>
         <label><input type="checkbox" data-overlay="32" />原始点云</label>
       </div>
-      <div class="toolbar">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维实体保留真实高度；顶视关闭致命层可查看同格高空层。显隐不改变计算结果。</div>
+      <div class="toolbar">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维保留真实高度；关闭致命层可查看同格高空。补全证据：原地面绿、近地点回收青、无点推断黄；推断净空不代表本格观测。显隐不改变计算结果。</div>
       <img id="cvDbg" alt="内嵌 VTK 视图" draggable="false" />
     </div>
-  </div>
+    <div class="statusbar" id="statusNav" role="status">就绪 · 请选择 PCD 文件</div>
+    <details id="logPanel"><summary>运行日志与错误详情</summary><div id="log">就绪&#10;</div></details>
+  </main>
 </div>
 <script src="renderer.js"></script>
 </body>

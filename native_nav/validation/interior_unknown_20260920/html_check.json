@@ -1,0 +1,13 @@
+{
+  "sections": 6,
+  "images": 12,
+  "image_size": [
+    960,
+    640
+  ],
+  "links": 43,
+  "desktop_overflow": false,
+  "mobile_overflow": false,
+  "errors": [],
+  "visible_user_window": false
+}

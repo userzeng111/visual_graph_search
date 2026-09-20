@@ -46,6 +46,11 @@ function parseXyz(file, maxPoints = 120000) {
 function readExport(exportDir) {
   const meta = JSON.parse(fs.readFileSync(path.join(exportDir, 'meta.json'), 'utf8'));
   const result = JSON.parse(fs.readFileSync(path.join(exportDir, 'path.json'), 'utf8'));
+  const points = result.points || [];
+  // 会话规划只改写 path.json；地图元信息中的初次路径统计可能已经过期。
+  meta.path_count = points.length;
+  meta.path_length = points.reduce((sum, p, i) =>
+    sum + (i ? Math.hypot(p.x - points[i - 1].x, p.y - points[i - 1].y) : 0), 0);
   const region = fs.readFileSync(path.join(exportDir, 'region.raw'));
   const baseRegion = fs.readFileSync(path.join(exportDir, 'base_region.raw'));
   const lethal = fs.readFileSync(path.join(exportDir, 'lethal.raw'));
@@ -56,6 +61,13 @@ function readExport(exportDir) {
   const exportedUnclassified = fs.existsSync(unclassifiedPath) ? fs.readFileSync(unclassifiedPath) : null;
   const occupiedPath = path.join(exportDir, 'occupied.raw');
   const exportedOccupied = fs.existsSync(occupiedPath) ? fs.readFileSync(occupiedPath) : null;
+  const ceilingKnownPath = path.join(exportDir, 'ceiling_known.raw');
+  const ceilingKnown = fs.existsSync(ceilingKnownPath) ? fs.readFileSync(ceilingKnownPath) : null;
+  const completionKindPath = path.join(exportDir, 'completion_kind.raw');
+  const completionKind = fs.existsSync(completionKindPath) ? fs.readFileSync(completionKindPath) : null;
+  const completionPath = path.join(exportDir, 'ground_completion.json');
+  const groundCompletions = fs.existsSync(completionPath)
+    ? JSON.parse(fs.readFileSync(completionPath, 'utf8')) : [];
   const size = meta.rows * meta.cols;
   if (meta.schema_version !== 2 || !Number.isSafeInteger(meta.rows) ||
       !Number.isSafeInteger(meta.cols) || !Number.isSafeInteger(size) || size <= 0 ||
@@ -65,8 +77,31 @@ function readExport(exportDir) {
       (meta.reference_ground_z !== undefined && meta.reference_ground_z.length !== size) ||
       (exportedLayerMask !== null && exportedLayerMask.length !== size) ||
       (exportedUnclassified !== null && exportedUnclassified.length !== size) ||
-      (exportedOccupied !== null && exportedOccupied.length !== size)) {
+      (exportedOccupied !== null && exportedOccupied.length !== size) ||
+      (ceilingKnown !== null && ceilingKnown.length !== size) ||
+      (completionKind !== null && completionKind.length !== size)) {
     throw new Error('地图版本或图层长度不一致，请重新构建并运行 C++ 程序');
+  }
+  if (!Array.isArray(groundCompletions) || groundCompletions.length > size ||
+      (completionKind !== null) !== fs.existsSync(completionPath)) {
+    throw new Error('地面补全来源文件不一致，请重新构建地图');
+  }
+  const completed = new Set();
+  for (const record of groundCompletions) {
+    const i = record?.index;
+    if (!Number.isInteger(i) || i < 0 || i >= size || completed.has(i) ||
+        ![1, 2].includes(record.kind) || completionKind?.[i] !== record.kind ||
+        !Number.isFinite(meta.ground_z[i]) || ![3, 4].includes(ceilingKnown?.[i]) ||
+        record.clearance_inferred !== true || record.original_ground_z !== null ||
+        record.original_ceiling_z !== null || !Array.isArray(record.source_cells) ||
+        !record.source_cells.length || record.source_cells.some(cell =>
+          !Number.isInteger(cell) || cell < 0 || cell >= size)) {
+      throw new Error('地面补全记录或推断净空状态无效，请重新构建地图');
+    }
+    completed.add(i);
+  }
+  if (completionKind?.some((kind, i) => kind !== 0 && (!completed.has(i) || ![1, 2].includes(kind)))) {
+    throw new Error('地面补全标记缺少对应来源记录，请重新构建地图');
   }
   const layerMask = exportedLayerMask || region.map((value) =>
     value >= 0 && value <= 7 ? (1 << value) : (1 << 5));
@@ -80,7 +115,7 @@ function readExport(exportDir) {
   return {
     payload: {
       meta,
-      path: result.points || [],
+      path: points,
       rows: meta.rows,
       cols: meta.cols,
       region: Array.from(region),
@@ -90,6 +125,9 @@ function readExport(exportDir) {
       layerMask: Array.from(layerMask),
       unclassified: Array.from(unclassified),
       occupied: Array.from(occupied),
+      ceilingKnown: ceilingKnown ? Array.from(ceilingKnown) : null,
+      completionKind: completionKind ? Array.from(completionKind) : null,
+      groundCompletions,
       result,
     },
     stages: {
@@ -109,9 +147,18 @@ let running = false;
 let lastExport = null;
 let activeViewer = null;
 let viewerGeneration = 0;
+let navigationSequence = 0;
 
 function isActiveViewer(viewer) {
-  return activeViewer === viewer && !viewer.closed;
+  return !!viewer && activeViewer === viewer && !viewer.closed;
+}
+
+function rejectNavigation(viewer, reason) {
+  if (!viewer.navAck) return;
+  const ack = viewer.navAck;
+  viewer.navAck = null;
+  clearTimeout(ack.timeout);
+  ack.reject(new Error(reason));
 }
 
 function rejectFrameAck(viewer, reason) {
@@ -134,6 +181,7 @@ function closeViewer(viewer) {
   if (activeViewer === viewer) activeViewer = null;
   rejectInitialFrame(viewer, '嵌入式 VTK 视图已关闭');
   rejectFrameAck(viewer, '嵌入式 VTK 视图已关闭');
+  rejectNavigation(viewer, '地图会话已关闭');
   try {
     viewer.child.stdin.end('close\n');
   } catch (_) {
@@ -176,6 +224,7 @@ async function publishLatestFrame(viewer) {
         viewer.sender.send('vtk-frame', {
           image: `data:image/png;base64,${png.toString('base64')}`,
           sequence,
+          generation: viewer.generation,
         });
       }
       if (!viewer.initialFrameReady) {
@@ -186,7 +235,7 @@ async function publishLatestFrame(viewer) {
         const ack = viewer.frameAck;
         viewer.frameAck = null;
         clearTimeout(ack.timeout);
-        ack.resolve({ ok: true, sequence });
+        ack.resolve({ ok: true, sequence, generation: viewer.generation });
       }
     }
   } finally {
@@ -222,7 +271,7 @@ function validateVtkCommand(command) {
   if (typeof command !== 'string' || command.length > 256) throw new Error('VTK 命令无效');
   const parts = command.trim().split(/\s+/);
   const stages = new Set(['raw', 'voxel', 'filtered', 'rejected', 'patches',
-                          'segmentation', 'relative', 'ground', 'obstacles', 'costmap', 'top']);
+                          'segmentation', 'relative', 'ground', 'ground_completion', 'obstacles', 'costmap', 'top']);
   if (parts[0] === 'view' && parts.length === 6 && stages.has(parts[1])) {
     const regionMask = boundedNumber(parts[2], '区域掩码', 0, 255, true);
     const overlayMask = boundedNumber(parts[3], '覆盖层掩码', 0, 63, true);
@@ -278,6 +327,93 @@ function queueVtkCommand(viewer, command) {
   return queued;
 }
 
+function vehicleValues(options) {
+  const values = String(options.vehicle || '2,1,1.5,0.5').split(',').map((v) => v.trim());
+  if (values.length !== 4) throw new Error('车辆参数应为长、宽、高、顶部余量');
+  return values.map((v, i) => boundedNumber(v, ['车长', '车宽', '车高', '顶部余量'][i], i === 3 ? 0 : 0.001, 100));
+}
+
+// 仅对影响代价地图的参数和源文件身份建立签名；点位、转弯参数不触发重建。
+function mapSignature(options) {
+  const [length, width, height, headroom] = vehicleValues(options);
+  const pcd = path.resolve(String(options.pcd || ''));
+  let source = null;
+  try { const stat = fs.statSync(pcd); source = [stat.size, stat.mtimeMs]; } catch (_) { /* CLI 将报告文件读取失败。 */ }
+  const values = Object.entries({ resolution: .2, voxel: 0, groundVoxel: 6, groundInlier: .12,
+    groundClassify: .06, noiseRadius: .35, noiseNeighbors: 3, supportRadius: .35,
+    obstacleGroundRadius: 3, maxStep: .2, minInlierRatio: .5, minCoverageRatio: .2,
+    groundClusterTolerance: .4 }).map(([key, fallback]) => {
+    const value = options[key] ? Number(options[key]) : fallback;
+    if (!Number.isFinite(value)) throw new Error(`建图参数 ${key} 必须为有限数值`);
+    return value;
+  });
+  return JSON.stringify([pcd.toLowerCase(), source, values, String(options.roi || '').replace(/\s/g, ''),
+    height, headroom, !!options.terrainLimits, !!options.inflate, options.groundCompletion !== false,
+    options.inflate ? [length, width, Number(options.margin ?? .2)] : null]);
+}
+
+function navigationArguments(options, mode) {
+  const [length, width] = vehicleValues(options);
+  const margin = boundedNumber(String(options.margin ?? .2), '安全余量', 0, 10);
+  const radius = boundedNumber(String(options.radius || 4), '转弯半径', .001, 1000);
+  const planner = options.planner || 'hybrid';
+  if (!['hybrid', 'grid'].includes(planner)) throw new Error('未知规划器');
+  if (options.via !== undefined && !Array.isArray(options.via)) throw new Error('中间点应为坐标列表');
+  if (mode === 'plan' && (!options.start || !options.goal)) throw new Error('手动规划需要起点和终点');
+  const coordinates = [options.start, ...(options.via || []), options.goal].filter((v) => v !== undefined && v !== '');
+  if (coordinates.length < (mode === 'plan' ? 2 : 1) || coordinates.length > 256) {
+    throw new Error('路径点数量超出范围（预检至少1点，规划至少2点，最多256点）');
+  }
+  const points = coordinates.map((text) => {
+    if (typeof text !== 'string') throw new Error('路径点必须使用 x,y 或 x,y,yaw');
+    const values = text.split(',').map((v) => v.trim());
+    if (values.length < 2 || values.length > 3) throw new Error('路径点必须使用 x,y 或 x,y,yaw');
+    return [boundedNumber(values[0], '路径点 X', -1e6, 1e6),
+      boundedNumber(values[1], '路径点 Y', -1e6, 1e6),
+      values.length === 3 ? boundedNumber(values[2], '车头朝向', -1e6, 1e6) : 'auto'].join(' ');
+  });
+  return { count: points.length, text: [length, width, margin, radius, planner,
+    options.allowReverse ? 1 : 0, options.noSmooth ? 0 : 1, points.length, ...points].join(' ') };
+}
+
+function queueNavigation(viewer, mode, args) {
+  const execute = async () => {
+    if (!isActiveViewer(viewer) || !viewer.ready) throw new Error('地图会话已失效，请重新构建');
+    await viewer.initialFramePromise;
+    if (!isActiveViewer(viewer)) throw new Error('地图会话已关闭');
+    return new Promise((resolve, reject) => {
+      const id = ++navigationSequence;
+      const timeout = setTimeout(() => {
+        rejectNavigation(viewer, '等待原生规划响应超时，请重新构建地图');
+        closeViewer(viewer);
+      }, mode === 'check' ? 15000 : Math.max(30000, args.count * 7000));
+      viewer.navAck = { id, resolve, reject, timeout };
+      try {
+        viewer.child.stdin.write(`${mode} ${id} ${args.text}\n`, (error) => {
+          if (error) rejectNavigation(viewer, `发送规划请求失败：${error.message}`);
+        });
+      } catch (error) { rejectNavigation(viewer, `发送规划请求失败：${error.message}`); }
+    });
+  };
+  const queued = viewer.commandTail.then(execute, execute);
+  viewer.commandTail = queued.catch(() => {});
+  return queued;
+}
+
+ipcMain.handle('check-waypoints', async (event, options) => {
+  try {
+    if (!options || typeof options !== 'object') throw new Error('预检参数无效');
+    const viewer = activeViewer;
+    if (!isActiveViewer(viewer) || !viewer.ready || viewer.sender !== event.sender ||
+        viewer.mapSignature !== mapSignature(options)) {
+      return { ok: false, requiresRebuild: true, message: '当前参数或地图已改变，请重新构建代价地图后预检' };
+    }
+    if (!viewer.navSupported) return { ok: false, requiresRebuild: true, message: '请重新编译原生程序并构建地图，以启用车辆预检' };
+    if (running) return { ok: false, message: '正在规划，请等待完成后预检' };
+    return await queueNavigation(viewer, 'check', navigationArguments(options, 'check'));
+  } catch (error) { return { ok: false, message: error.message }; }
+});
+
 ipcMain.handle('pick-pcd', async () => {
   const selection = await dialog.showOpenDialog({
     properties: ['openFile'],
@@ -321,6 +457,33 @@ ipcMain.handle('vtk-command', async (_event, command) => {
 ipcMain.handle('run-pipeline', async (event, options) => {
   if (running) return { ok: false, log: '已有任务正在运行，请先完成当前任务。' };
   if (!options || typeof options !== 'object') return { ok: false, log: '运行参数无效' };
+  let signature;
+  try { signature = mapSignature(options); }
+  catch (error) { return { ok: false, log: error.message }; }
+  const current = activeViewer;
+  if (!options.costmapOnly && !options.autoGoals && !options.inspect &&
+      options.start && options.goal && isActiveViewer(current) && current.ready &&
+      current.navSupported && current.sender === event.sender && current.mapSignature === signature) {
+    running = true;
+    try {
+      const args = navigationArguments(options, 'plan');
+      relayLog(event.sender, '复用已构建代价地图，正在检查车辆位姿并规划路径…\n');
+      const result = await queueNavigation(current, 'plan', args);
+      if (!result.ok) throw new Error(result.message || '原生规划请求失败');
+      const payload = current.exported.payload;
+      payload.result = result;
+      payload.path = result.points || [];
+      payload.meta.path_count = payload.path.length;
+      payload.meta.path_length = payload.path.reduce((sum, p, i, all) =>
+        sum + (i ? Math.hypot(p.x - all[i - 1].x, p.y - all[i - 1].y) : 0), 0);
+      relayLog(event.sender, `${result.message}；规划耗时 ${result.elapsed_ms ?? '未知'} ms（未重建地图）\n`);
+      return { ok: !!result.success, payload, stages: current.exported.stages,
+        exportDir: current.exportDir, reusedMap: true };
+    } catch (error) {
+      relayLog(event.sender, `规划失败：${error.message}\n`);
+      return { ok: false, log: error.message, reusedMap: true };
+    } finally { running = false; }
+  }
   const executable = cliPath();
   if (!fs.existsSync(executable)) return { ok: false, log: `CLI 不存在: ${executable}` };
 
@@ -334,6 +497,7 @@ ipcMain.handle('run-pipeline', async (event, options) => {
   if (options.resolution) argv.push('--resolution', String(options.resolution));
   if (options.voxel) argv.push('--voxel', String(options.voxel));
   if (options.terrainLimits) argv.push('--terrain-limits');
+  if (options.groundCompletion === false) argv.push('--no-ground-completion');
   if (options.obstacleGroundRadius) argv.push('--obstacle-ground-radius', String(options.obstacleGroundRadius));
   if (options.noiseRadius) argv.push('--noise-radius', String(options.noiseRadius));
   if (options.noiseNeighbors) argv.push('--noise-min-neighbors', String(options.noiseNeighbors));
@@ -349,7 +513,7 @@ ipcMain.handle('run-pipeline', async (event, options) => {
   if (options.supportRadius) argv.push('--support-radius', String(options.supportRadius));
   if (options.maxStep) argv.push('--max-step', String(options.maxStep));
   if (options.radius) argv.push('--min-turn-radius', String(options.radius));
-  if (options.margin) argv.push('--safety-margin', String(options.margin));
+  if (options.margin !== undefined && options.margin !== '') argv.push('--safety-margin', String(options.margin));
   if (options.planner) argv.push('--planner', options.planner);
   if (options.allowReverse) argv.push('--allow-reverse');
   if (options.noSmooth) argv.push('--no-smooth');
@@ -362,11 +526,16 @@ ipcMain.handle('run-pipeline', async (event, options) => {
 
   const env = { ...process.env };
   const pclRoot = env.PCDNAV_PCL_ROOT || 'D:\\DevTools\\PCL 1.12.1';
+  // Windows 的 Path/PATH 在复制成普通对象后大小写敏感，合并后只传一个键。
+  const pathKeys = Object.keys(env).filter((key) => key.toLowerCase() === 'path');
+  const inheritedPath = pathKeys.map((key) => env[key]).filter(Boolean).join(path.delimiter);
+  for (const key of pathKeys) delete env[key];
   env.PATH = [
     path.join(pclRoot, 'bin'),
     path.join(pclRoot, '3rdParty', 'VTK', 'bin'),
     path.join(pclRoot, '3rdParty', 'Boost', 'bin'),
-    env.PATH || '',
+    path.join(pclRoot, '3rdParty', 'OpenNI2', 'Redist'),
+    inheritedPath,
   ].join(path.delimiter);
 
   running = true;
@@ -397,6 +566,10 @@ ipcMain.handle('run-pipeline', async (event, options) => {
         lastSeenSequence: -1,
         lastDeliveredSequence: -1,
         frameAck: null,
+        navAck: null,
+        navSupported: false,
+        mapSignature: signature,
+        exported: null,
         commandTail: Promise.resolve(),
       };
       if (embeddedView) activeViewer = viewer;
@@ -416,6 +589,7 @@ ipcMain.handle('run-pipeline', async (event, options) => {
         viewer.ready = true;
         try {
           const exported = readExport(exportDir);
+          viewer.exported = exported;
           viewer.payloadReady = true;
           if (fs.existsSync(path.join(exportDir, 'costmap.png'))) lastExport = exportDir;
           settle({
@@ -434,6 +608,23 @@ ipcMain.handle('run-pipeline', async (event, options) => {
         }
       };
       const handleOutputLine = (line) => {
+        if (line === '@@NAV_READY 1') { viewer.navSupported = true; return; }
+        const navigation = /^@@NAV_RESULT (\d+) (.*)$/.exec(line);
+        if (navigation) {
+          const ack = viewer.navAck;
+          if (isActiveViewer(viewer) && ack && ack.id === Number(navigation[1])) {
+            try {
+              const result = JSON.parse(navigation[2]);
+              if (!result || typeof result !== 'object' || typeof result.ok !== 'boolean') {
+                throw new Error('原生规划响应格式无效');
+              }
+              viewer.navAck = null;
+              clearTimeout(ack.timeout);
+              ack.resolve(result);
+            } catch (error) { rejectNavigation(viewer, `原生规划响应无效：${error.message}`); }
+          }
+          return;
+        }
         if (line === '@@VTK_READY') {
           activateEmbeddedViewer();
           return;
@@ -462,13 +653,19 @@ ipcMain.handle('run-pipeline', async (event, options) => {
         if (embeddedView) closeViewer(viewer);
         settle({ ok: false, log, exportDir, payload: null, stages: null });
       });
-      child.on('close', (code) => {
+      child.on('close', (code, signal) => {
+        if (!viewer.closed && code !== 0) {
+          const exit = code == null ? `信号 ${signal || '未知'}` : `${code}（0x${(code >>> 0).toString(16).toUpperCase()}）`;
+          const reason = (code >>> 0) === 0xC0000135 ? '：缺少依赖 DLL，请检查 PCL/OpenNI2 运行库路径' : '';
+          appendLog(`[原生程序退出] ${exit}${reason}\n`);
+        }
         if (embeddedView) {
           if (activeViewer === viewer) activeViewer = null;
           if (!viewer.closed) {
             viewer.closed = true;
             rejectInitialFrame(viewer, '嵌入式 VTK 进程已退出');
             rejectFrameAck(viewer, '嵌入式 VTK 进程已退出');
+            rejectNavigation(viewer, '原生地图进程已退出，请重新构建');
           }
           if (!viewer.ready) {
             settle({ ok: false, code, log, exportDir, payload: null, stages: null });

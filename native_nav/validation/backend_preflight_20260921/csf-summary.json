@@ -1,0 +1,26 @@
+{
+  "backend": "CSF",
+  "revision": "d5952dade8011136a40544d78d970c8c959a10ba",
+  "source_unmodified": true,
+  "generator": "Visual Studio 17 2022 x64",
+  "compiler": "MSVC 19.44.35219.0",
+  "configuration": "Release",
+  "openmp": true,
+  "configured": true,
+  "built": true,
+  "official_demo_exit_code": 0,
+  "input_points": 447,
+  "ground_points": 316,
+  "nonground_points": 131,
+  "cloth_nodes": 805,
+  "input_count_preserved": true,
+  "source_library": "C:\\Windows\\Temp\\pcdnav-backend-preflight-20260921\\csf-build\\src\\Release\\CSF.lib",
+  "scope": "上游未修改源码编译与真实park显示导出ROI子集烟雾运行，仅证明本机可调用，不代表完整PCD或UI验收",
+  "remaining": [
+    "grid_map实际移植构建",
+    "完整PCD后端接入",
+    "统一车辆分类与来源转换",
+    "主窗口二维及VTK接入",
+    "两张真实地图效果与交互验证"
+  ]
+}

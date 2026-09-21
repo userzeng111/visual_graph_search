@@ -811,6 +811,8 @@ void makeUnknownCostmap(Costmap& map) {
   map.cost.assign(1, 100.0);
   map.ground_patch.assign(1, -1);
   map.ground_surface.assign(1, -1);
+  map.ground_model_cell.assign(1, -1);
+  map.ground_evidence.assign(1, 0);
   map.low_points = makeCloud();
   map.body_points = makeCloud();
   map.high_points = makeCloud();
@@ -1088,8 +1090,8 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
   return result;
 }
 
-Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
-                          const PipelineOptions& options) {
+Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& ground,
+                               const PipelineOptions& options) {
   if (!std::isfinite(options.resolution) || options.resolution <= 0.0 ||
       !std::isfinite(options.ground.voxel_xy) || options.ground.voxel_xy <= 0.0 ||
       !std::isfinite(options.ground.classification_threshold) ||
@@ -1116,15 +1118,17 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
 
   map.origin_x = bounds.min_x - map.resolution;
   map.origin_y = bounds.min_y - map.resolution;
-  map.cols = std::max(1, static_cast<int>(
-      std::ceil((bounds.max_x - map.origin_x) / map.resolution)) + 1);
-  map.rows = std::max(1, static_cast<int>(
-      std::ceil((bounds.max_y - map.origin_y) / map.resolution)) + 1);
-  const std::size_t count = static_cast<std::size_t>(map.rows) *
-                            static_cast<std::size_t>(map.cols);
-  if (count > 100000000U) {
+  const double cols = std::ceil((bounds.max_x - map.origin_x) / map.resolution) + 1.0;
+  const double rows = std::ceil((bounds.max_y - map.origin_y) / map.resolution) + 1.0;
+  // 先检查浮点尺寸，防止极小分辨率在转换为整数时溢出并绕过范围上限。
+  if (!std::isfinite(cols) || !std::isfinite(rows) || cols < 1.0 || rows < 1.0 ||
+      cols * rows > 100000000.0) {
     throw std::runtime_error("代价地图范围过大，请增大分辨率");
   }
+  map.cols = static_cast<int>(cols);
+  map.rows = static_cast<int>(rows);
+  const std::size_t count = static_cast<std::size_t>(map.rows) *
+                            static_cast<std::size_t>(map.cols);
 
   map.region.assign(count, 5);
   map.lethal.assign(count, 1);
@@ -1135,6 +1139,8 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
   map.cost.assign(count, 100.0);
   map.ground_patch.assign(count, -1);
   map.ground_surface.assign(count, -1);
+  map.ground_model_cell.assign(count, -1);
+  map.ground_evidence.assign(count, 0);
   map.layer_mask.assign(count, layerBit(5));
   map.unclassified.assign(count, 0);
   map.occupied.assign(count, 0);
@@ -1147,14 +1153,79 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
 
   std::vector<std::uint8_t> supported(count, 0);
   // 每格高程来自距离最近的真实地面点的模型；绝不由无观测目标格自行补面。
-  std::vector<int>& support_patch = map.ground_patch;
+  const bool external = static_cast<bool>(ground.terrain);
+  if (external) {
+    const auto& terrain = *ground.terrain;
+    if (terrain.rows != map.rows || terrain.cols != map.cols ||
+        !std::isfinite(terrain.resolution) ||
+        std::fabs(terrain.resolution - map.resolution) > 1e-9 ||
+        !std::isfinite(terrain.origin_x) || !std::isfinite(terrain.origin_y) ||
+        std::fabs(terrain.origin_x - map.origin_x) > 1e-6 ||
+        std::fabs(terrain.origin_y - map.origin_y) > 1e-6 ||
+        terrain.height.size() != count || terrain.observed.size() != count) {
+      throw std::invalid_argument("外部地面模型的坐标、尺寸或有效掩码与代价地图不一致");
+    }
+  }
+  // 内部来源索引统一参与后处理，导出仍分开记录平面块和外部模型格。
+  std::vector<int>& support_patch = external ? map.ground_model_cell : map.ground_patch;
   std::vector<int>& support_surface = map.ground_surface;
   std::vector<double> support_distance(count, std::numeric_limits<double>::infinity());
   const int support_cells = static_cast<int>(
       std::ceil(options.ground.support_radius / map.resolution));
   const PatchIndex patch_index = makePatchIndex(
       ground.patches, bounds, options.ground.voxel_xy);
+  const auto sourceValid = [&](int source) {
+    if (source < 0) return false;
+    if (external) {
+      return static_cast<std::size_t>(source) < count &&
+             ground.terrain->observed[source] != 0 &&
+             std::isfinite(ground.terrain->height[source]);
+    }
+    return static_cast<std::size_t>(source) < ground.patches.size() &&
+           ground.patches[source].plane.valid;
+  };
+  const auto sourceModel = [&](int source,int surface) {
+    Plane model;
+    if (!sourceValid(source)) return model;
+    if (!external) {
+      const auto& patch = ground.patches[source];
+      if (surface >= 0 && static_cast<std::size_t>(surface) < patch.local_surfaces.size() &&
+          patch.local_surfaces[surface].plane.valid) return patch.local_surfaces[surface].plane;
+      return patch.plane;
+    }
+    const auto& raster = *ground.terrain;
+    const int row = source / map.cols,col = source % map.cols;
+    const double height = raster.height[source];
+    // 仅对原生高程场求局部差分，用于有限距离高度查询，不重新拟合地面。
+    const auto gradient = [&](int dr,int dc) {
+      double difference = 0.0;
+      int samples = 0;
+      for (int sign : {-1,1}) {
+        const int rr = row + sign * dr,cc = col + sign * dc;
+        if (!map.inBounds(rr,cc)) continue;
+        const int other_id = map.index(rr,cc);
+        const double other = raster.height[other_id];
+        if (raster.observed[other_id] != 0 && std::isfinite(other) &&
+            std::fabs(other-height) <= options.ground.max_step) {
+          difference += (other-height) / (sign * map.resolution);
+          ++samples;
+        }
+      }
+      return samples ? difference / samples : 0.0;
+    };
+    double x=0.0,y=0.0;
+    map.cellToWorld(row,col,x,y);
+    model.a=gradient(0,1);model.b=gradient(1,0);
+    model.c=height-model.a*x-model.b*y;model.valid=true;
+    return model;
+  };
   const auto sourcePatchAt = [&](const PointT& point) {
+    if (external) {
+      int row=0,col=0;map.worldToCell(point.x,point.y,row,col);
+      if (!map.inBounds(row,col)) return -1;
+      const int source=map.index(row,col);
+      return sourceValid(source)?source:-1;
+    }
     const int bx = static_cast<int>(std::floor(
         (static_cast<double>(point.x) - bounds.min_x) / options.ground.voxel_xy));
     const int by = static_cast<int>(std::floor(
@@ -1197,11 +1268,12 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
   if (ground.ground) {
     for (const auto& point : ground.ground->points) {
       const int source_patch = sourcePatchAt(point);
-      if (source_patch < 0 || !usable_patch[static_cast<std::size_t>(source_patch)]) {
+      if (!sourceValid(source_patch) ||
+          (!external && !usable_patch[static_cast<std::size_t>(source_patch)])) {
         continue;
       }
-      const auto& source_plane = ground.patches[static_cast<std::size_t>(source_patch)];
-      const int source_surface = source_plane.surfaceIndexAt(point.x, point.y);
+      const int source_surface = external ? -1 :
+          ground.patches[static_cast<std::size_t>(source_patch)].surfaceIndexAt(point.x, point.y);
       int row = 0;
       int col = 0;
       map.worldToCell(point.x, point.y, row, col);
@@ -1229,24 +1301,32 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
 
   for (std::size_t id = 0; id < count; ++id) {
     const int patch_id = support_patch[id];
-    if (!supported[id] || patch_id < 0 ||
-        static_cast<std::size_t>(patch_id) >= ground.patches.size()) {
+    if (!supported[id] || !sourceValid(patch_id)) {
       continue;
     }
-    const auto& patch = ground.patches[static_cast<std::size_t>(patch_id)];
     double x = 0.0;
     double y = 0.0;
     const int row = static_cast<int>(id / static_cast<std::size_t>(map.cols));
     const int col = static_cast<int>(id % static_cast<std::size_t>(map.cols));
     map.cellToWorld(row, col, x, y);
     // 使用源地面点所属细面（或严格粗种子）外推，不能被目标空细格替换或清除。
-    map.ground_z[id] = patch.heightFromSurface(x, y, support_surface[id]);
+    map.ground_z[id] = sourceModel(patch_id,support_surface[id]).height(x,y);
+    map.ground_evidence[id] = 2;
     map.reference_ground_z[id] = map.ground_z[id];
     map.ceiling_z[id] = std::numeric_limits<double>::infinity();
     map.region[id] = 0;
     map.lethal[id] = 0;
     map.cost[id] = 0.0;
     map.layer_mask[id] = layerBit(0);
+  }
+
+  if (ground.ground) for (const auto& point : ground.ground->points) {
+    int row=0,col=0;map.worldToCell(point.x,point.y,row,col);
+    if (!map.inBounds(row,col)) continue;
+    const int id=map.index(row,col),source=sourcePatchAt(point);
+    if (!std::isfinite(map.ground_z[id]) || !sourceValid(source) || support_patch[id]!=source) continue;
+    if (external || support_surface[id]==ground.patches[source].surfaceIndexAt(point.x,point.y))
+      map.ground_evidence[id]=1;
   }
 
   // 道路分量只由实际受支撑的地面格组成。相邻局部面只在公共边界高程连续时
@@ -1277,18 +1357,14 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     }
     const int first_patch = support_patch[static_cast<std::size_t>(first)];
     const int second_patch = support_patch[static_cast<std::size_t>(second)];
-    if (first_patch < 0 || second_patch < 0 ||
-        static_cast<std::size_t>(first_patch) >= ground.patches.size() ||
-        static_cast<std::size_t>(second_patch) >= ground.patches.size()) {
+    if (!sourceValid(first_patch) || !sourceValid(second_patch)) {
       return;
     }
-    const auto& first_plane = ground.patches[static_cast<std::size_t>(first_patch)];
-    const auto& second_plane = ground.patches[static_cast<std::size_t>(second_patch)];
-    const double first_height = first_plane.heightFromSurface(
-        boundary_x, boundary_y, support_surface[static_cast<std::size_t>(first)]);
-    const double second_height = second_plane.heightFromSurface(
-        boundary_x, boundary_y, support_surface[static_cast<std::size_t>(second)]);
-    if (!first_plane.plane.valid || !second_plane.plane.valid || !std::isfinite(first_height) ||
+    const Plane first_plane = sourceModel(first_patch,support_surface[first]);
+    const Plane second_plane = sourceModel(second_patch,support_surface[second]);
+    const double first_height = first_plane.height(boundary_x,boundary_y);
+    const double second_height = second_plane.height(boundary_x,boundary_y);
+    if (!first_plane.valid || !second_plane.valid || !std::isfinite(first_height) ||
         !std::isfinite(second_height) ||
         std::fabs(first_height - second_height) > options.ground.max_step) {
       return;
@@ -1331,6 +1407,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
   const double clearance = options.vehicle.lethalHeight();
   const double reference_padding = .5 * std::hypot(map.resolution, map.resolution);
   const auto localPatchAt = [&](const PointT& point) {
+    if (external) return sourcePatchAt(point);
     const int bx = static_cast<int>(std::floor(
         (static_cast<double>(point.x) - bounds.min_x) / options.ground.voxel_xy));
     const int by = static_cast<int>(std::floor(
@@ -1375,8 +1452,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         const int component = road_component[static_cast<std::size_t>(support)];
         const int patch = support_patch[static_cast<std::size_t>(support)];
         const int surface_id = support_surface[static_cast<std::size_t>(support)];
-        if (component < 0 || patch < 0 ||
-            static_cast<std::size_t>(patch) >= ground.patches.size()) {
+        if (component < 0 || !sourceValid(patch)) {
           continue;
         }
         double support_x = 0.0;
@@ -1384,9 +1460,9 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         map.cellToWorld(rr, cc, support_x, support_y);
         const double candidate_distance = std::hypot(support_x - query_x, support_y - query_y);
         if (candidate_distance > radius) continue;
-        const auto& surface = ground.patches[static_cast<std::size_t>(patch)];
-        const double candidate_height = surface.heightFromSurface(query_x, query_y, surface_id);
-        if (!surface.plane.valid ||
+        const Plane surface = sourceModel(patch,surface_id);
+        const double candidate_height = surface.height(query_x,query_y);
+        if (!surface.valid ||
             !std::isfinite(candidate_height)) continue;
         auto found = std::find_if(candidates.begin(), candidates.end(),
                                   [component](const ReferenceCandidate& candidate) {
@@ -1406,9 +1482,8 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
                                           const ReferenceCandidate& right) {
                                          return left.distance < right.distance;
                                        });
-    const auto& best_plane = ground.patches[static_cast<std::size_t>(best->patch)];
-    const double best_height = best_plane.heightFromSurface(
-        query_x, query_y, best->surface);
+    const Plane best_plane = sourceModel(best->patch,best->surface);
+    const double best_height = best_plane.height(query_x,query_y);
     const double tie_distance = std::max(map.resolution, 1e-6);
     const double cache_distance_uncertainty = std::hypot(map.resolution, map.resolution);
     for (const auto& candidate : candidates) {
@@ -1419,8 +1494,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         choice.needs_point_check = true;
       }
       if (candidate.distance > best->distance + tie_distance) continue;
-      const auto& plane = ground.patches[static_cast<std::size_t>(candidate.patch)];
-      const double height = plane.heightFromSurface(query_x, query_y, candidate.surface);
+      const double height = sourceModel(candidate.patch,candidate.surface).height(query_x,query_y);
       if (!std::isfinite(height) || !std::isfinite(best_height) ||
           std::fabs(height - best_height) > options.ground.max_step) {
         return choice;
@@ -1440,11 +1514,10 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     const int direct_patch = support_patch[static_cast<std::size_t>(id)];
     if (local_patch >= 0 && direct_patch == local_patch &&
         std::isfinite(map.ground_z[static_cast<std::size_t>(id)])) {
-      const auto& plane = ground.patches[static_cast<std::size_t>(direct_patch)];
-      reference = plane.heightFromSurface(
-          point.x, point.y, support_surface[static_cast<std::size_t>(id)]);
+      const Plane plane = sourceModel(direct_patch,support_surface[id]);
+      reference = plane.height(point.x,point.y);
       distance = 0.0;
-      return plane.plane.valid && std::isfinite(reference);
+      return plane.valid && std::isfinite(reference);
     }
     const BucketKey key = referenceCacheKey(id, local_patch);
     auto cached = reference_cache.find(key);
@@ -1475,14 +1548,13 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         choice.distance = exact_distance;
       }
     }
-    if (!choice.valid || choice.patch < 0 ||
-        static_cast<std::size_t>(choice.patch) >= ground.patches.size()) {
+    if (!choice.valid || !sourceValid(choice.patch)) {
       return false;
     }
-    const auto& plane = ground.patches[static_cast<std::size_t>(choice.patch)];
-    reference = plane.heightFromSurface(point.x, point.y, choice.surface);
+    const Plane plane = sourceModel(choice.patch,choice.surface);
+    reference = plane.height(point.x,point.y);
     distance = choice.distance;
-    return plane.plane.valid && std::isfinite(reference) &&
+    return plane.valid && std::isfinite(reference) &&
            distance <= options.obstacle_ground_radius;
   };
 
@@ -1529,10 +1601,10 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     double relative = missingHeight;
     const int patch_id = support_patch[index];
     const int surface_id = support_surface[index];
-    if (patch_id >= 0 && static_cast<std::size_t>(patch_id) < ground.patches.size()) {
-      const auto& patch = ground.patches[static_cast<std::size_t>(patch_id)];
-      const double ground_height = patch.heightFromSurface(point.x, point.y, surface_id);
-      if (patch.plane.valid && std::isfinite(ground_height)) {
+    if (sourceValid(patch_id)) {
+      const Plane model = sourceModel(patch_id,surface_id);
+      const double ground_height = model.height(point.x,point.y);
+      if (model.valid && std::isfinite(ground_height)) {
         relative = point.z - ground_height;
       }
     }
@@ -1664,7 +1736,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
         if (!map.inBounds(rr, cc)) continue;
         const std::size_t neighbour = static_cast<std::size_t>(map.index(rr, cc));
         if (map.unclassified[neighbour] != 0 || !std::isfinite(map.ground_z[neighbour]) ||
-            map.ground_patch[neighbour] < 0 || road_component[neighbour] != component_id ||
+            !sourceValid(support_patch[neighbour]) || road_component[neighbour] != component_id ||
             low[neighbour] != 0 || body[neighbour] != 0 ||
             (map.layer_mask[neighbour] & layerBit(6)) != 0) {
           continue;
@@ -1708,7 +1780,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
       const std::size_t index = static_cast<std::size_t>(id);
       const auto observations = pending_by_cell.find(id);
       point_count += observations->second.size();
-      if (!std::isfinite(map.ground_z[index]) || map.ground_patch[index] < 0 ||
+      if (!std::isfinite(map.ground_z[index]) || !sourceValid(support_patch[index]) ||
           low[index] != 0 || body[index] != 0 || road_component[index] < 0) {
         normalize = false;
         continue;
@@ -1749,7 +1821,7 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     for (int id : component_cells) {
       const std::size_t index = static_cast<std::size_t>(id);
       const auto observations = pending_by_cell.find(id);
-      if (!std::isfinite(map.ground_z[index]) || map.ground_patch[index] < 0 ||
+      if (!std::isfinite(map.ground_z[index]) || !sourceValid(support_patch[index]) ||
           low[index] != 0 || body[index] != 0 ||
           (map.layer_mask[index] & layerBit(6)) != 0 ||
           road_component[index] != road_id) {
@@ -1854,13 +1926,11 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     const auto reliableBoundary = [&](int id) {
       return map.region[id] == 0 && map.lethal[id] == 0 && map.occupied[id] == 0 &&
              map.unclassified[id] == 0 && std::isfinite(map.ground_z[id]) &&
-             map.ground_patch[id] >= 0 && road_component[id] >= 0 &&
+             sourceValid(support_patch[id]) && road_component[id] >= 0 &&
              !std::isnan(map.ceiling_z[id]);
     };
-    const auto sourcePlane = [&](int id) -> const Plane& {
-      const auto& patch = ground.patches[map.ground_patch[id]];
-      const int surface = map.ground_surface[id];
-      return surface >= 0 ? patch.local_surfaces[surface].plane : patch.plane;
+    const auto sourcePlane = [&](int id) {
+      return sourceModel(support_patch[id], support_surface[id]);
     };
     struct ProposedCompletion {
       GroundCompletion evidence;
@@ -1978,14 +2048,15 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
           }
         }
         if (nearest) {
-          const auto& patch = ground.patches[nearest->patch];
-          const double height = patch.heightFromSurface(x,y,nearest->surface);
+          const double height = sourceModel(nearest->patch,nearest->surface).height(x,y);
           double error = 0.0;
           for (int source : boundary) error = std::max(error,std::fabs(sourcePlane(source).height(x,y) - height));
           if (std::isfinite(height) && error <= options.ground.classification_threshold) {
             candidate.ground = height;evidence.kind = 1;
             evidence.observed_point = {nearest->point.x,nearest->point.y,nearest->point.z};
-            evidence.source_patch = nearest->patch;evidence.source_surface = nearest->surface;
+            evidence.source_patch = external ? -1 : nearest->patch;
+            evidence.source_model_cell = external ? nearest->patch : -1;
+            evidence.source_surface = nearest->surface;
             evidence.max_prediction_error = error;evidence.max_support_distance = nearest_distance;
           }
         }
@@ -2006,6 +2077,8 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
       const int id = evidence.index;
       map.ground_z[id] = candidate.ground;map.ceiling_z[id] = candidate.ceiling;
       map.ground_patch[id] = evidence.source_patch;map.ground_surface[id] = evidence.source_surface;
+      map.ground_model_cell[id] = evidence.source_model_cell;
+      map.ground_evidence[id] = evidence.kind == 1 ? 2 : 3;
       map.region[id] = 0;map.lethal[id] = 0;map.cost[id] = 0.0;map.layer_mask[id] = layerBit(0);
       map.ground_completions.push_back(evidence);
     }
@@ -2041,6 +2114,11 @@ Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
     }
   }
   return map;
+}
+
+Costmap buildLocalCostmap(const CloudPtr& cloud, const GroundResult& ground,
+                         const PipelineOptions& options) {
+  return CostmapAdapter::convert(cloud, ground, options);
 }
 
 }  // namespace pcdnav

@@ -1,0 +1,108 @@
+{
+  "schema_version": 1,
+  "title": "park 真实道路 ROI 的 grid_map 点密度核验",
+  "purpose": "量化 grid_map 每格和每簇最少点数对真实道路观测覆盖的影响；不改变车辆约束、未知区策略或地面语义判定。",
+  "input": {
+    "pcd": "PCD/maps/lio_park_GlobalMap.pcd",
+    "pcd_header_points": 3471203,
+    "local_reference_export": "native_nav/validation/backends_20260921/park_local",
+    "local_reference_backend": "local",
+    "pipeline_filtered_points": 3290840,
+    "costmap_geometry": {
+      "rows": 2428,
+      "cols": 1246,
+      "resolution_m": 0.2,
+      "origin_x": -49.24902267,
+      "origin_y": -120.4178345
+    }
+  },
+  "roi": {
+    "requested_camera_center": [103.9509773, 200.7821655],
+    "requested_width_m": 34.133,
+    "requested_height_m": 24.0,
+    "accounted_grid_bounds": {
+      "x": [86.75097733, 121.15097733],
+      "y": [188.5821655, 212.7821655],
+      "cells": 20812
+    },
+    "local_free_cells_layer_mask_bit0": 15112
+  },
+  "method": {
+    "cell_assignment": "按 local 导出代价图的 origin、resolution 与 row-major 索引，将原始 PCD 点落入相同 0.2m 格。",
+    "road_mask": "只统计 local 导出的 layer_mask.raw 中 bit0 为 1 的可行格；该掩码不用于放行 grid_map 输出。",
+    "near_ground_definition": "读取同一 local meta.json 的绝对 ground_z，计算 |point.z-ground_z| <= 0.12m。",
+    "threshold_counts": "统计每格原始点数或近地原始点数达到 1、2、4 的格数；它是每格/每簇点数门槛的必要条件，不替代上游欧氏聚类。"
+  },
+  "density_on_local_free_cells": {
+    "all_raw_points": {
+      "points": 58650,
+      "cells_ge_1": 13687,
+      "cells_ge_2": 11434,
+      "cells_ge_4": 6842
+    },
+    "near_local_ground_abs_z_delta_le_0_12m": {
+      "points": 54311,
+      "cells_ge_1": 13535,
+      "cells_ge_2": 11155,
+      "cells_ge_4": 6519
+    },
+    "coverage": {
+      "all_points_cells_ge_4_over_local_free": 0.4527,
+      "near_ground_cells_ge_2_over_local_free": 0.7382,
+      "near_ground_cells_ge_4_over_local_free": 0.4314,
+      "local_free_cells_rejected_by_total_point_count_lt_4": 8270,
+      "local_free_cells_rejected_by_total_point_count_lt_4_ratio": 0.5473
+    }
+  },
+  "full_map_regression": {
+    "common": {
+      "ground_backend": "grid_map",
+      "backend_revision": "cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4",
+      "resolution_m": 0.2,
+      "cluster_tolerance_m": 0.15,
+      "vehicle_constraints": "未降低；仍使用整车足迹、净空和未知不放行。"
+    },
+    "min_cluster_points_4": {
+      "export": "native_nav/validation/backends_20260921/park_grid_map_min4_failure.log",
+      "ground_points": 293867,
+      "model_points": 152977,
+      "terrain_observed_cells": 48252,
+      "free_cells": 88228,
+      "pending_cells": 256938,
+      "auto_goals": "失败：没有足够的车辆安全直线段"
+    },
+    "min_cluster_points_2": {
+      "export": "native_nav/validation/backends_20260921/park_grid_map_min2",
+      "ground_points": 563450,
+      "model_points": 297229,
+      "terrain_observed_cells": 138318,
+      "free_cells": 199498,
+      "pending_cells": 180558,
+      "hybrid_path": {
+        "success": true,
+        "length_m": 9.45,
+        "points": 5
+      }
+    }
+  },
+  "upstream_fixed_commit_evidence": {
+    "repository": "https://github.com/ANYbotics/grid_map",
+    "commit": "cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4",
+    "parameter_file": "grid_map_pcl/config/parameters.yaml",
+    "parameter_url": "https://github.com/ANYbotics/grid_map/blob/cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4/grid_map_pcl/config/parameters.yaml",
+    "parameters": {
+      "cluster_tolerance_m": 0.05,
+      "min_num_points_per_cluster": 4,
+      "min_num_points_per_cell": 4,
+      "resolution_m": 0.1
+    },
+    "interpretation": "本项目默认最少 2 点是针对当前离线地图密度的实测选择，不是上游参数的转述。"
+  },
+  "limitations": [
+    "ROI 点密度读取的是原始 PCD；实际管道先剔除 180363 个孤立点，因此该统计对去噪后覆盖率是上界。",
+    "近地判断引用 local 后端的 ground_z，仅用于道路密度比较，不能作为外部后端的地面真值或语义准确率。",
+    "点数达到门槛不保证同一欧氏簇连通；完整 map 的 min=2 回归结果才是参数选择的运行证据。",
+    "统计不填补无观测格；外部模型有限但 terrain_observed.raw 无真实支撑时，代价地图仍保持未知且不可通行。"
+  ],
+  "conclusion": "park 真实道路在 0.2m 格上经常只有 2 至 3 个近地回波。最少 4 点在进入聚类前已排除超过一半 local 可行道路格；使用 2 点恢复了原生模型和可行路段，同时保留原簇垂直跨度、二维邻域方向、真实观测、整车足迹、净空与未知区门槛。"
+}

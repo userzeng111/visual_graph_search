@@ -64,8 +64,9 @@ function rendererContext(picked) {
     'goal', 'via', 'inspect', 'roi', 'statusNav', 'pickMode', 'btnPick', 'btnRun',
     'btnBuild', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
+    'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution', 'csfThreshold', 'csfRigidness', 'csfIterations', 'csfSlopeSmoothing',
     'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
-    'settingsStatus', 'btnDefaults', 'mapSettings', 'vehicleSettings', 'inspectSettings', 'tab-nav', 'tab-dbg', 'panel-nav', 'panel-dbg',
+    'settingsStatus', 'btnDefaults', 'mapSettings', 'backendSettings', 'backendSettingsSummary', 'backendResult', 'vehicleSettings', 'inspectSettings', 'tab-nav', 'tab-dbg', 'panel-nav', 'panel-dbg',
   ];
   const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg')]));
   const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
@@ -76,9 +77,17 @@ function rendererContext(picked) {
   elements.get('tab-nav').classList.add('active');
   elements.get('panel-nav').classList.add('active');
   elements.get('planner').value = 'hybrid';
+  elements.get('groundBackend').value = 'local';
   elements.get('stageSel').value = 'costmap';
   elements.get('smooth').checked = true;
   elements.get('showCompletion').checked = true;
+  elements.get('csfSlopeSmoothing').checked = true;
+  elements.get('gridClusterTolerance').value = '.15';
+  elements.get('gridMinClusterPoints').value = '2';
+  elements.get('csfResolution').value = '.5';
+  elements.get('csfThreshold').value = '.12';
+  elements.get('csfRigidness').value = '2';
+  elements.get('csfIterations').value = '500';
   elements.get('obstacleGroundRadius').value = '3';
   elements.get('veh').value = '2,1,1.5,0.5';
   elements.get('margin').value = '0.2';
@@ -96,6 +105,12 @@ function rendererContext(picked) {
     input.dataset.overlay = String(value);
     return input;
   });
+  const backendFields = ['local', 'grid_map', 'csf'].map((value) => {
+    const field = new Element(`backend-${value}`);
+    field.dataset.groundBackend = value;
+    field.hidden = value !== 'local';
+    return field;
+  });
   const vtk = { commands: [], frames: [] };
   const document = {
     getElementById(id) { return elements.get(id); },
@@ -107,6 +122,7 @@ function rendererContext(picked) {
       if (selector === '[data-region]') return regions;
       if (selector === '[data-overlay]') return overlays;
       if (selector === '[data-region],[data-overlay]') return [...regions, ...overlays];
+      if (selector === '[data-ground-backend]') return backendFields;
       return [];
     },
     querySelector(selector) {
@@ -142,7 +158,7 @@ function rendererContext(picked) {
     const callbacks = [...timers.values()]; timers.clear();
     return Promise.all(callbacks.map(callback => callback()));
   };
-  return { context, elements, vtk, flushTimers };
+  return { context, elements, backendFields, vtk, flushTimers };
 }
 
 function loadRenderer(context) {
@@ -462,6 +478,10 @@ async function testWaypointPrecheck() {
   await flushTimers();
   assert.equal(vm.runInContext('waypointChecks.length', context), 0, '参数不一致不得在旧地图显示预检结果');
   assert(elements.get('waypointStatus').textContent.includes('请重建'), '原生要求重建必须明确呈现');
+  vm.runInContext('mapNeedsRebuild = false', context);
+  elements.get('csfSlopeSmoothing').checked = false;
+  elements.get('csfSlopeSmoothing').listeners.get('change')();
+  assert.equal(vm.runInContext('mapNeedsRebuild', context), true, 'CSF 坡面后处理变化必须立即使地图失效');
 }
 
 async function testGroundCompletionEvidence() {
@@ -530,15 +550,16 @@ async function testGroundCompletionEvidence() {
 }
 
 async function testSettingsPersistence() {
-  const { context, elements, flushTimers } = rendererContext({ value: null });
+  const { context, elements, backendFields, flushTimers } = rendererContext({ value: null });
   const clone = value => JSON.parse(JSON.stringify(value));
   const saved = [], flushCallbacks = [];
   let finishRead, failure = false, warning = '';
   const loaded = {
     values: { veh: '3,1.4,1.8,0.6', radius: '5', margin: '0', planner: 'grid', res: '0.4', voxel: '0',
-      stageSel: 'ground_completion', start: '不应恢复的坐标' },
-    checks: { reverse: true, smooth: false, showCompletion: false },
-    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { mapSettings: true, vehicleSettings: true, logPanel: false },
+      groundBackend: 'csf', csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
+      stageSel: 'terrain', start: '不应恢复的坐标' },
+    checks: { reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
+    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { mapSettings: true, backendSettings: true, vehicleSettings: true, logPanel: false },
   };
   context.window.pcdnav.getSettings = () => new Promise(resolve => { finishRead = resolve; });
   context.window.pcdnav.saveSettings = async (snapshot, closeAfterSave) => {
@@ -559,6 +580,19 @@ async function testSettingsPersistence() {
   assert.equal(elements.get('veh').value, loaded.values.veh, '必须恢复车辆完整参数');
   assert.equal(elements.get('margin').value, '0', '有效零值不能被默认安全余量覆盖');
   assert.equal(elements.get('smooth').checked, false, '关闭状态不能被HTML默认勾选覆盖');
+  assert.equal(elements.get('groundBackend').value, 'csf', '必须恢复地面后端');
+  assert.equal(elements.get('csfIterations').value, '600', '必须恢复当前后端参数');
+  assert.equal(elements.get('csfSlopeSmoothing').checked, false, '必须恢复 CSF 坡面后处理开关');
+  assert(backendFields.find(field => field.dataset.groundBackend === 'csf').hidden === false &&
+    backendFields.find(field => field.dataset.groundBackend === 'local').hidden,
+    '恢复后只显示当前后端参数');
+  vm.runInContext("updateBackendResult({backend_id:'grid_map',backend_label:'grid_map 高程',backend_revision:'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4',backend_parameters:{cluster_tolerance:.15,min_cluster_points:2}})", context);
+  assert(elements.get('backendResult').textContent.includes('grid_map 高程') &&
+    elements.get('backendResult').textContent.includes('点簇 0.15m') &&
+    elements.get('backendResult').textContent.includes('≥2点') &&
+    !elements.get('backendResult').textContent.includes('CSF') &&
+    elements.get('backendResult').title.includes('cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4'),
+  '结果后端与参数必须读取导出元数据，不能使用当前下拉框或挤入完整版本号');
   assert.equal(vm.runInContext('regionMask()', context), 0, '全部图层关闭的零掩码必须恢复');
   assert(elements.get('tab-dbg').classList.contains('active') && elements.get('vehicleSettings').open,
     '必须恢复当前页面与参数折叠状态');
@@ -581,6 +615,9 @@ async function testSettingsPersistence() {
   assert.equal(saved.at(-1).snapshot.values.stageSel, 'top', '顶视按钮直接赋值的阶段也须保存');
   assert.equal(saved.at(-1).snapshot.panel, 'nav', '页面切换必须保存');
   assert(saved.at(-1).snapshot.details.inspectSettings, '检查折叠面板状态必须保存');
+  assert.equal(saved.at(-1).snapshot.values.groundBackend, 'csf', '后端必须进入配置白名单');
+  assert.equal(saved.at(-1).snapshot.values.csfThreshold, '.1', '后端参数必须进入配置白名单');
+  assert.equal(saved.at(-1).snapshot.checks.csfSlopeSmoothing, false, '后端开关必须进入配置白名单');
 
   elements.get('veh').value = '3.4,1.6,1.9,0.7';
   await flushCallbacks[0]();
@@ -592,6 +629,7 @@ async function testSettingsPersistence() {
   await vm.runInContext('settingsInitialized', reopened.context);
   assert.equal(reopened.elements.get('veh').value, elements.get('veh').value, '新窗口必须恢复前一个窗口实际保存的车辆参数');
   assert.equal(reopened.elements.get('stageSel').value, 'top', '新窗口必须恢复保存的显示设置');
+  assert.equal(reopened.elements.get('groundBackend').value, 'csf', '新窗口必须恢复后端选择');
 
   failure = true;
   elements.get('radius').value = '6';

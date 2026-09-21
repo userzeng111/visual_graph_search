@@ -736,7 +736,7 @@ void savePng(vtkRenderWindow* window, const std::string& screenshot) {
   }
 }
 
-enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion };
+enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Terrain, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion };
 
 struct EmbeddedState {
   EmbeddedStage stage = EmbeddedStage::Costmap;
@@ -754,6 +754,7 @@ const char* embeddedStageName(EmbeddedStage stage) {
     case EmbeddedStage::Rejected: return "被去噪剔除点与疑似残影";
     case EmbeddedStage::Voxel: return "体素降采样";
     case EmbeddedStage::Patches: return "粗候选与连续局部地面";
+    case EmbeddedStage::Terrain: return "原生地面模型与观测支撑";
     case EmbeddedStage::Segmentation: return "地面与非地面分离";
     case EmbeddedStage::Relative: return "非地面相对高度";
     case EmbeddedStage::Ground: return "地面点";
@@ -766,9 +767,10 @@ const char* embeddedStageName(EmbeddedStage stage) {
 }
 
 bool parseEmbeddedStage(const std::string& text, EmbeddedStage& stage) {
-  static const std::array<std::pair<const char*, EmbeddedStage>, 12> kStages = {{{"raw", EmbeddedStage::Raw},
+  static const std::array<std::pair<const char*, EmbeddedStage>, 13> kStages = {{{"raw", EmbeddedStage::Raw},
       {"filtered", EmbeddedStage::Filtered}, {"rejected", EmbeddedStage::Rejected},
       {"voxel", EmbeddedStage::Voxel}, {"patches", EmbeddedStage::Patches},
+      {"terrain", EmbeddedStage::Terrain},
       {"segmentation", EmbeddedStage::Segmentation}, {"relative", EmbeddedStage::Relative},
       {"ground", EmbeddedStage::Ground}, {"obstacles", EmbeddedStage::Obstacles},
       {"costmap", EmbeddedStage::Costmap}, {"top", EmbeddedStage::Top}, {"ground_completion", EmbeddedStage::GroundCompletion}}};
@@ -862,8 +864,8 @@ bool focusEmbeddedCamera(vtkRenderer* renderer, const Bounds& bounds,
 }
 
 void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, EmbeddedStage stage,
-                        const Costmap& costmap, const std::vector<PathPoint>& path,
-                        const Vehicle& vehicle, int height, bool relative_z) {
+                        const GroundResult& ground, const Costmap& costmap, const std::vector<PathPoint>& path,
+                        const Vehicle& vehicle, int height, bool relative_z, bool model_overlay) {
   std::ostringstream text;
   text << title << " | " << embeddedStageName(stage);
   if (relative_z) {
@@ -879,7 +881,23 @@ void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, Embedde
       text << "\n红=孤立噪声，橙=代价地图剔除的疑似残影（保留原始坐标）";
     }
     if (stage == EmbeddedStage::Patches) {
-      text << "\n亮青面=连续局部地面，暗青框=粗候选范围；无亮面处未生成局部面";
+      if (ground.backend_id == "local") {
+        text << "\n亮青面=连续局部地面，暗青框=粗候选范围；无亮面处未生成局部面";
+      } else {
+        text << "\n当前为 " << ground.backend_label
+             << " 原生模型/候选，不按 RANSAC 平面解释；绿点才是原始地面观测";
+      }
+    }
+    if (stage == EmbeddedStage::Terrain) {
+      if (ground.backend_id == "local") {
+        text << "\n亮青面=自实现连续局部地面，原始点与高程均为地图绝对坐标";
+      } else {
+        text << "\n按高程着色=上游模型；可叠加绿色原始地面点，模型存在不代表有观测或可通行";
+      }
+    }
+    if (model_overlay && ground.backend_id != "local" &&
+        stage != EmbeddedStage::Patches && stage != EmbeddedStage::Terrain) {
+      text << "\n按高程着色=原生地面模型，仅用于高度来源核查，不代表自由或可通行地面";
     }
     if (stage == EmbeddedStage::GroundCompletion) {
       const auto recovered = std::count_if(costmap.ground_completions.begin(), costmap.ground_completions.end(),
@@ -922,6 +940,7 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   const bool costmap_stage = isCostmapStage(state.stage);
   const bool top_view = isTopStage(state.stage);
   const bool relative_stage = state.stage == EmbeddedStage::Relative;
+  const bool terrain_stage = state.stage == EmbeddedStage::Terrain;
   const bool show_patches = (state.overlay_mask & 4U) != 0;
   const bool show_path = (state.overlay_mask & 8U) != 0;
   const bool show_vehicle = (state.overlay_mask & 16U) != 0;
@@ -965,7 +984,24 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
         addCloud(renderer, stages.voxel, {105, 145, 170}, .78, 2, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Patches:
-        addCloud(renderer, stages.candidates, {105, 145, 170}, .65, 2, bounds, &cloud_points, true, display_focus);
+        if (ground.backend_id == "local") {
+          addCloud(renderer, stages.candidates, {105, 145, 170}, .65, 2, bounds, &cloud_points, true, display_focus);
+        } else {
+          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, 3, bounds, &cloud_points, true, display_focus);
+          if ((state.overlay_mask & 1U) != 0) {
+            addCloud(renderer, stages.ground, {52, 228, 105}, .96, 4, bounds, &highlight_points, false, display_focus);
+          }
+        }
+        break;
+      case EmbeddedStage::Terrain:
+        if (ground.backend_id == "local") {
+          addCloud(renderer, stages.candidates, {105, 145, 170}, .60, 2, bounds, &cloud_points, true, display_focus);
+        } else {
+          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, 3, bounds, &cloud_points, true, display_focus);
+          if ((state.overlay_mask & 1U) != 0) {
+            addCloud(renderer, stages.ground, {52, 228, 105}, .96, 4, bounds, &highlight_points, false, display_focus);
+          }
+        }
         break;
       case EmbeddedStage::Segmentation:
         if ((state.overlay_mask & 1U) != 0) {
@@ -992,7 +1028,16 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
         break;
     }
   }
-  if (!relative_stage && show_patches) addPlanePatches(renderer, &ground.patches, bounds);
+  if (!relative_stage) {
+    if (ground.backend_id == "local" && (show_patches || terrain_stage)) {
+      addPlanePatches(renderer, &ground.patches, bounds);
+    } else if (ground.backend_id != "local" && show_patches &&
+               state.stage != EmbeddedStage::Patches && !terrain_stage) {
+      // 原生模型阶段已由各自的阶段分支显示；此处只把“地面模型”叠加到代价图等其他阶段。
+      addCloud(renderer, ground.model_points, {105, 145, 210}, .58, 2, bounds,
+               &cloud_points, true, display_focus);
+    }
+  }
   if (!relative_stage && show_path) addPath(renderer, &path, bounds);
   if (!relative_stage && show_vehicle) addVehicle(renderer, &path, &vehicle, &costmap, bounds);
 
@@ -1003,7 +1048,8 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   axes->SetShaftTypeToLine();
   axes->AxisLabelsOff();
   renderer->AddActor(axes);
-  addEmbeddedOverlay(renderer, title, state.stage, costmap, path, vehicle, state.height, relative_stage);
+  addEmbeddedOverlay(renderer, title, state.stage, ground, costmap, path, vehicle, state.height,
+                     relative_stage, show_patches);
   if (display_focus) {
     focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
         (focus.min_x + focus.max_x) * .5, (focus.min_y + focus.max_y) * .5, focus.max_y - focus.min_y);

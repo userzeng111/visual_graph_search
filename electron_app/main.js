@@ -116,6 +116,23 @@ function parseXyz(file, maxPoints = 120000) {
 
 function readExport(exportDir) {
   const meta = JSON.parse(fs.readFileSync(path.join(exportDir, 'meta.json'), 'utf8'));
+  // 旧导出没有后端字段时保持兼容；自实现后端没有上游提交号，允许空版本号。
+  if (meta.backend_id !== undefined) {
+    if (!['local', 'grid_map', 'csf'].includes(meta.backend_id)) {
+      throw new Error('地图后端元数据 backend_id 无效，请重新构建地图');
+    }
+    if (typeof meta.backend_label !== 'string' || !meta.backend_label.trim() || meta.backend_label.length > 128) {
+      throw new Error('地图后端元数据 backend_label 无效，请重新构建地图');
+    }
+    const revision = meta.backend_revision;
+    if (revision !== undefined && (typeof revision !== 'string' || revision.length > 128 ||
+        (revision.length > 0 && !/^[0-9a-f]{40}$/.test(revision)))) {
+      throw new Error('地图后端元数据 backend_revision 无效，请重新构建地图');
+    }
+    if (meta.backend_id !== 'local' && (typeof revision !== 'string' || !/^[0-9a-f]{40}$/.test(revision))) {
+      throw new Error('开源地图后端缺少可追溯版本，请重新构建地图');
+    }
+  }
   const result = JSON.parse(fs.readFileSync(path.join(exportDir, 'path.json'), 'utf8'));
   const points = result.points || [];
   // 会话规划只改写 path.json；地图元信息中的初次路径统计可能已经过期。
@@ -206,6 +223,7 @@ function readExport(exportDir) {
       voxel: parseXyz(path.join(exportDir, 'stage_voxel.xyz')),
       filtered: parseXyz(path.join(exportDir, 'stage_filtered.xyz')),
       rejected: parseXyz(path.join(exportDir, 'stage_rejected.xyz')),
+      terrain: parseXyz(path.join(exportDir, 'stage_terrain.xyz')),
       ground: parseXyz(path.join(exportDir, 'stage_ground.xyz')),
       candidates: parseXyz(path.join(exportDir, 'stage_candidates.xyz')),
       obstacles: parseXyz(path.join(exportDir, 'stage_obstacles.xyz')),
@@ -341,7 +359,7 @@ function boundedNumber(text, name, minimum, maximum, integer = false) {
 function validateVtkCommand(command) {
   if (typeof command !== 'string' || command.length > 256) throw new Error('VTK 命令无效');
   const parts = command.trim().split(/\s+/);
-  const stages = new Set(['raw', 'voxel', 'filtered', 'rejected', 'patches',
+  const stages = new Set(['raw', 'voxel', 'filtered', 'rejected', 'patches', 'terrain',
                           'segmentation', 'relative', 'ground', 'ground_completion', 'obstacles', 'costmap', 'top']);
   if (parts[0] === 'view' && parts.length === 6 && stages.has(parts[1])) {
     const regionMask = boundedNumber(parts[2], '区域掩码', 0, 255, true);
@@ -410,15 +428,31 @@ function mapSignature(options) {
   const pcd = path.resolve(String(options.pcd || ''));
   let source = null;
   try { const stat = fs.statSync(pcd); source = [stat.size, stat.mtimeMs]; } catch (_) { /* CLI 将报告文件读取失败。 */ }
-  const values = Object.entries({ resolution: .2, voxel: 0, groundVoxel: 6, groundInlier: .12,
-    groundClassify: .06, noiseRadius: .35, noiseNeighbors: 3, supportRadius: .35,
-    obstacleGroundRadius: 3, maxStep: .2, minInlierRatio: .5, minCoverageRatio: .2,
-    groundClusterTolerance: .4 }).map(([key, fallback]) => {
-    const value = options[key] ? Number(options[key]) : fallback;
-    if (!Number.isFinite(value)) throw new Error(`建图参数 ${key} 必须为有限数值`);
+  const backend = options.groundBackend === undefined ? 'local' : options.groundBackend;
+  if (!['local', 'grid_map', 'csf'].includes(backend)) throw new Error('未知地面后端');
+  const number = (key, fallback, minimum = 0, integer = false) => {
+    const raw = options[key];
+    const value = raw === undefined || raw === '' ? fallback : Number(raw);
+    if (!Number.isFinite(value) || value < minimum || (integer && !Number.isInteger(value))) {
+      throw new Error(`建图参数 ${key} 无效`);
+    }
     return value;
-  });
-  return JSON.stringify([pcd.toLowerCase(), source, values, String(options.roi || '').replace(/\s/g, ''),
+  };
+  const values = [
+    number('resolution', .2, .001), number('voxel', 0), number('groundVoxel', 6, .001),
+    number('groundInlier', .12, .001), number('groundClassify', .06, .001),
+    number('noiseRadius', .35, .001), number('noiseNeighbors', 3, 1, true),
+    number('supportRadius', .35), number('obstacleGroundRadius', 3, .001), number('maxStep', .2),
+    number('minInlierRatio', .5), number('minCoverageRatio', .2), number('groundClusterTolerance', .4, .001),
+    number('gridClusterTolerance', .15, .001), number('gridMinClusterPoints', 2, 1, true),
+    number('csfResolution', .5, .001), number('csfThreshold', .12, .001),
+    number('csfRigidness', 2, 1, true), number('csfIterations', 500, 1, true),
+  ];
+  if (options.csfSlopeSmoothing !== undefined && typeof options.csfSlopeSmoothing !== 'boolean') {
+    throw new Error('CSF 坡面后处理必须为布尔值');
+  }
+  return JSON.stringify([pcd.toLowerCase(), source, backend, values,
+    options.csfSlopeSmoothing !== false, String(options.roi || '').replace(/\s/g, ''),
     height, headroom, !!options.terrainLimits, !!options.inflate, options.groundCompletion !== false,
     options.inflate ? [length, width, Number(options.margin ?? .2)] : null]);
 }
@@ -565,6 +599,8 @@ ipcMain.handle('run-pipeline', async (event, options) => {
   const argv = ['--pcd', options.pcd, '--export-dir', exportDir,
                 '--save-png', path.join(exportDir, 'costmap.png')];
   if (embeddedView) argv.push('--embedded-view');
+  const groundBackend = options.groundBackend === undefined ? 'local' : options.groundBackend;
+  argv.push('--ground-backend', groundBackend);
   if (options.resolution) argv.push('--resolution', String(options.resolution));
   if (options.voxel) argv.push('--voxel', String(options.voxel));
   if (options.terrainLimits) argv.push('--terrain-limits');
@@ -576,6 +612,17 @@ ipcMain.handle('run-pipeline', async (event, options) => {
   if (options.minInlierRatio) argv.push('--min-inlier-ratio', String(options.minInlierRatio));
   if (options.minCoverageRatio) argv.push('--min-coverage-ratio', String(options.minCoverageRatio));
   if (options.groundClusterTolerance) argv.push('--ground-cluster-tolerance', String(options.groundClusterTolerance));
+  if (groundBackend === 'grid_map') {
+    if (options.gridClusterTolerance) argv.push('--grid-cluster-tolerance', String(options.gridClusterTolerance));
+    if (options.gridMinClusterPoints) argv.push('--grid-min-cluster-points', String(options.gridMinClusterPoints));
+  }
+  if (groundBackend === 'csf') {
+    if (options.csfResolution) argv.push('--csf-resolution', String(options.csfResolution));
+    if (options.csfThreshold) argv.push('--csf-threshold', String(options.csfThreshold));
+    if (options.csfRigidness) argv.push('--csf-rigidness', String(options.csfRigidness));
+    if (options.csfIterations) argv.push('--csf-iterations', String(options.csfIterations));
+    if (options.csfSlopeSmoothing === false) argv.push('--csf-no-slope-smoothing');
+  }
   if (options.start) argv.push('--start', options.start);
   if (options.goal) argv.push('--goal', options.goal);
   if (options.vehicle) argv.push('--vehicle', options.vehicle);

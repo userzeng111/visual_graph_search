@@ -28,11 +28,19 @@ let routeCurrent = true;
 let vtkVehicleCurrent = true;
 let establishedInspect = '';
 let precheckMessage = '';
+const groundBackends = {
+  local: '自实现局部平面',
+  grid_map: 'grid_map 高程',
+  csf: 'CSF 地面分离',
+};
 const mapParameterIds = ['res', 'voxel', 'groundVoxel', 'groundInlier', 'groundClassify',
-  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep'];
+  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
+  'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution',
+  'csfThreshold', 'csfRigidness', 'csfIterations'];
+const mapCheckIds = ['csfSlopeSmoothing'];
 const settingValueIds = ['veh', 'radius', 'margin', 'planner', ...mapParameterIds, 'stageSel'];
-const settingCheckIds = ['reverse', 'smooth', 'showCompletion'];
-const settingDetailIds = ['mapSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
+const settingCheckIds = ['reverse', 'smooth', 'showCompletion', 'csfSlopeSmoothing'];
+const settingDetailIds = ['mapSettings', 'backendSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
 let settingsPanel = document.querySelector?.('.tab.active')?.dataset.panel || 'nav';
 let settingsReady = false;
 let settingsTimer = null;
@@ -72,6 +80,71 @@ function applySettings(settings) {
     });
   }
   if (settings.panel === 'nav' || settings.panel === 'dbg') activatePanel(settings.panel);
+  updateGroundBackendControls();
+}
+
+function updateGroundBackendControls() {
+  const backend = groundBackends[$('groundBackend').value] ? $('groundBackend').value : 'local';
+  if ($('groundBackend').value !== backend) $('groundBackend').value = backend;
+  document.querySelectorAll('[data-ground-backend]').forEach((element) => {
+    element.hidden = element.dataset.groundBackend !== backend;
+  });
+  $('backendSettingsSummary').textContent = `当前后端参数 · ${groundBackends[backend]}`;
+}
+
+function backendParameterSummary(id, parameters) {
+  if (!parameters || typeof parameters !== 'object' || Array.isArray(parameters)) return '';
+  const number = (key) => Number.isFinite(parameters[key]) ? String(parameters[key]) : '';
+  if (id === 'local') {
+    const parts = [];
+    const voxel = number('voxel_xy');
+    const inlier = number('inlier_threshold');
+    const classify = number('classification_threshold');
+    if (voxel) parts.push(`块 ${voxel}m`);
+    if (inlier) parts.push(`拟合 ${inlier}m`);
+    if (classify) parts.push(`分类 ${classify}m`);
+    return parts.length ? ` · ${parts.join(' · ')}` : '';
+  }
+  if (id === 'grid_map') {
+    const tolerance = number('cluster_tolerance');
+    const points = number('min_cluster_points');
+    const parts = [];
+    if (tolerance) parts.push(`点簇 ${tolerance}m`);
+    if (points) parts.push(`≥${points}点`);
+    return parts.length ? ` · ${parts.join(' · ')}` : '';
+  }
+  if (id === 'csf') {
+    const parts = [];
+    const resolution = number('resolution');
+    const threshold = number('threshold');
+    const rigidness = number('rigidness');
+    const iterations = number('iterations');
+    if (resolution) parts.push(`布料 ${resolution}m`);
+    if (threshold) parts.push(`阈值 ${threshold}m`);
+    if (rigidness) parts.push(`刚性 ${rigidness}`);
+    if (iterations) parts.push(`${iterations}次`);
+    if (typeof parameters.slope_smoothing === 'boolean') {
+      parts.push(parameters.slope_smoothing ? '坡面后处理开' : '坡面后处理关');
+    }
+    return parts.length ? ` · ${parts.join(' · ')}` : '';
+  }
+  return '';
+}
+
+function updateBackendResult(meta) {
+  if (!meta) {
+    $('backendResult').textContent = '当前结果：尚未构建';
+    $('backendResult').title = '';
+    return;
+  }
+  const id = typeof meta.backend_id === 'string' ? meta.backend_id : '';
+  const label = typeof meta.backend_label === 'string' && meta.backend_label.trim()
+    ? meta.backend_label.trim() : groundBackends[id] || '旧导出未标注后端';
+  const revision = typeof meta.backend_revision === 'string' ? meta.backend_revision.trim() : '';
+  const revisionText = revision ? ` · 版本 ${revision.slice(0, 7)}` : '';
+  const parameters = backendParameterSummary(id, meta.backend_parameters);
+  $('backendResult').textContent = `当前结果：${label}${parameters}${revisionText}`;
+  $('backendResult').title = revision ? `实际后端：${label}\n上游版本：${revision}` : `实际后端：${label}`;
 }
 
 function saveSettingsSnapshot(snapshot, closeAfterSave = false) {
@@ -142,10 +215,16 @@ function collectPipelineOptions(useAuto = false, costmapOnly = false) {
     pcd: $('pcd').value, embeddedView: true,
     roi: $('roi').value.trim() || undefined, costmapOnly, autoGoals: useAuto,
     resolution: $('res').value, voxel: $('voxel').value, vehicle: $('veh').value,
+    groundBackend: $('groundBackend').value,
     groundVoxel: $('groundVoxel').value, groundInlier: $('groundInlier').value,
     groundClassify: $('groundClassify').value, noiseRadius: $('noiseRadius').value,
     noiseNeighbors: $('noiseNeighbors').value, supportRadius: $('supportRadius').value,
     obstacleGroundRadius: $('obstacleGroundRadius').value, maxStep: $('maxStep').value,
+    gridClusterTolerance: $('gridClusterTolerance').value,
+    gridMinClusterPoints: $('gridMinClusterPoints').value,
+    csfResolution: $('csfResolution').value, csfThreshold: $('csfThreshold').value,
+    csfRigidness: $('csfRigidness').value, csfIterations: $('csfIterations').value,
+    csfSlopeSmoothing: $('csfSlopeSmoothing').checked,
     radius: $('radius').value, margin: $('margin').value, planner: $('planner').value,
     allowReverse: $('reverse').checked, noSmooth: !$('smooth').checked,
     via: $('via').value.split(/\n/).map((value) => value.trim()).filter(Boolean),
@@ -659,7 +738,13 @@ function mapParametersChanged() {
   mapNeedsRebuild = !!navView;
   pathPointsChanged();
 }
-for (const id of ['roi', ...mapParameterIds]) $(id).addEventListener('input', mapParametersChanged);
+for (const id of ['roi', ...mapParameterIds]) {
+  $(id).addEventListener(id === 'groundBackend' ? 'change' : 'input', () => {
+    if (id === 'groundBackend') updateGroundBackendControls();
+    mapParametersChanged();
+  });
+}
+for (const id of mapCheckIds) $(id).addEventListener('change', mapParametersChanged);
 for (const id of ['margin', 'radius', 'planner', 'reverse', 'smooth']) {
   $(id).addEventListener(id === 'planner' || id === 'reverse' || id === 'smooth' ? 'change' : 'input', pathPointsChanged);
 }
@@ -886,6 +971,7 @@ async function run(useAuto = false, costmapOnly = false) {
     if (r.payload) {
       navView = r.payload;
       stages = r.stages;
+      updateBackendResult(navView.meta);
       mapNeedsRebuild = false;
       routeCurrent = true;
       // 原生 CLI 在导出前验证 inspect；即使规划失败，有结果也说明独立检查车体已建立。
@@ -954,6 +1040,7 @@ $('btnPick').onclick = async () => {
   $('pcd').value = p;
   $('pcd').title = p;
   $('mapName').textContent = '当前地图：' + p.split(/[\\/]/).pop();
+  updateBackendResult(null);
   navView = null;
   stages = null;
   T = null;
@@ -996,8 +1083,10 @@ $('logPanel').addEventListener('toggle', () => {
 });
 
 // 默认值直接取 HTML 初始控件，地图坐标、运行状态和相机不进入通用配置。
+updateGroundBackendControls();
 const settingsDefaults = collectSettings();
-for (const id of settingValueIds) $(id).addEventListener(id === 'planner' || id === 'stageSel' ? 'change' : 'input', scheduleSettingsSave);
+for (const id of settingValueIds) $(id).addEventListener(
+  id === 'planner' || id === 'stageSel' || id === 'groundBackend' ? 'change' : 'input', scheduleSettingsSave);
 for (const id of settingCheckIds) $(id).addEventListener('change', scheduleSettingsSave);
 for (const id of settingDetailIds) $(id).addEventListener('toggle', scheduleSettingsSave);
 document.querySelectorAll('[data-region],[data-overlay]').forEach(input => input.addEventListener('change', scheduleSettingsSave));
@@ -1007,7 +1096,8 @@ $('btnDefaults').onclick = () => {
   settingsReady = false;
   applySettings(settingsDefaults);
   settingsReady = true;
-  if (mapParameterIds.some(id => previous.values[id] !== settingsDefaults.values[id])) mapParametersChanged();
+  if (mapParameterIds.some(id => previous.values[id] !== settingsDefaults.values[id]) ||
+      mapCheckIds.some(id => previous.checks[id] !== settingsDefaults.checks[id])) mapParametersChanged();
   else if (previous.values.veh !== settingsDefaults.values.veh) vehicleParametersChanged();
   else if (['radius', 'margin', 'planner'].some(id => previous.values[id] !== settingsDefaults.values[id]) ||
            ['reverse', 'smooth'].some(id => previous.checks[id] !== settingsDefaults.checks[id])) pathPointsChanged();

@@ -1,0 +1,14 @@
+{
+  "source": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\planning_failure_20260921\\cli_repro\\stage_raw.xyz",
+  "input": "C:\\Windows\\Temp\\pcdnav-backend-preflight-20260921\\park-roi-smoke\\park-roi.xyz",
+  "count": 447,
+  "roi": [
+    110,
+    250,
+    120,
+    266
+  ],
+  "note": "真实park原始显示导出中的ROI子集，仅验证上游程序可运行，不作为全量PCD或算法精度验收",
+  "source_sha256": "2F60B64FC30E9ED2FCB109BBCEF3995F251B8CAF424D7BEB5CD878B3B1A02894",
+  "input_sha256": "7F95DE3D60BAAF4DF4C4C9DCEE0839E8F420BB103B95D108ADFFB41DD5F849CE"
+}

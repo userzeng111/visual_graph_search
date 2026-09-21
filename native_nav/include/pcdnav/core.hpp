@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 namespace pcdnav {
@@ -70,10 +71,22 @@ struct LocalPlane {
     return plane.height(px,py);
   }
 };
+// 外部算法原生高程采样；有限模型值不代表该格已有地面观测。
+// 索引为 row * cols + col，列沿地图+X，行沿地图+Y。
+struct TerrainRaster {
+  int rows=0,cols=0;
+  double origin_x=0,origin_y=0,resolution=.2;
+  std::vector<double> height;
+  // 原始点支撑的格记1；仅模拟/插值得到的格仍为0。
+  std::vector<uint8_t> observed;
+};
 struct GroundResult {
   std::vector<LocalPlane> patches;
   CloudPtr candidates{new CloudT},ground{new CloudT},obstacles{new CloudT};
   CloudPtr relative{new CloudT}; // 非地面点，Z 为相对局部地面的高度
+  std::shared_ptr<TerrainRaster> terrain;
+  CloudPtr model_points{new CloudT}; // 外部算法的高程/模拟面，地图绝对XYZ。
+  std::string backend_id="local",backend_label="自实现局部平面",backend_revision;
 };
 // 区域摘要：0 可通行，1 致命，2 低障，3 高空，4 膨胀，5 未知，6 地形超限，7 已占据高度待定。
 // layer_mask 的第 n 位对应区域 n；bit5 仅表示空的未知空间，bit7 表示已观测实体但高度待定。
@@ -83,6 +96,7 @@ struct GroundCompletion {
   std::vector<int> source_cells;
   std::array<double,3> observed_point{missingHeight,missingHeight,missingHeight};
   int source_patch=-1,source_surface=-1;
+  int source_model_cell=-1; // 外部高程模型来源，不冒充自实现平面块。
   // 邻面在同一目标XY处的预测相对最终采用高度的最大偏差；距离也在XY平面计算。
   double max_prediction_error=0,max_support_distance=0;
   bool clearance_inferred=true;
@@ -97,6 +111,9 @@ struct Costmap {
   // 实测地面的来源面；ground_surface=-1 表示严格粗RANSAC种子。
   // 纯孔洞推断两者保持-1，其来源只记录在ground_completions中，不能冒充实测种子。
   std::vector<int> ground_patch,ground_surface;
+  std::vector<int> ground_model_cell;
+  // 0无地面，1同格同来源观测模型，2有限邻域模型或真实点回收，3经审核小孔推断。
+  std::vector<uint8_t> ground_evidence;
   // 仅补原ground_z/ceiling_z均为NaN的纯未知格；记录可还原原缺测，不充当后续种子。
   std::vector<GroundCompletion> ground_completions;
   CloudPtr low_points{new CloudT},body_points{new CloudT},high_points{new CloudT};
@@ -141,6 +158,12 @@ struct PipelineOptions {
   double voxel_size=0,resolution=.2,noise_radius=.35,obstacle_ground_radius=3.0;
   int min_points_per_cell=1,noise_min_neighbors=3;
   bool enable_inflation=false,enable_terrain_limits=false,enable_ground_completion=true;
+  std::string ground_backend="local"; // local、grid_map、csf。
+  double grid_cluster_tolerance=.15;
+  int grid_min_cluster_points=2;
+  double csf_resolution=.5,csf_threshold=.12;
+  int csf_rigidness=2,csf_iterations=500;
+  bool csf_slope_smoothing=true;
   GroundOptions ground;
   Vehicle vehicle;
 };
@@ -169,6 +192,11 @@ CloudPtr loadPcd(const std::string& path);
 CloudPtr voxelDownsample(const CloudPtr& in,double leaf);
 CloudPtr removeIsolatedPoints(const CloudPtr& in,double radius,int min_neighbors,CloudPtr& rejected);
 GroundResult fitLocalGround(const CloudPtr& cloud,const GroundOptions& options);
+GroundResult extractGround(const CloudPtr& cloud,const PipelineOptions& options);
+class CostmapAdapter {
+ public:
+  static Costmap convert(const CloudPtr& cloud,const GroundResult& ground,const PipelineOptions& options);
+};
 Costmap buildLocalCostmap(const CloudPtr& cloud,const GroundResult& ground,const PipelineOptions& options);
 bool isPoseFree(const Costmap& cm,const Vehicle& vehicle,const PathPoint& pose);
 std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,double gx,double gy);

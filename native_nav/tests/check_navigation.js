@@ -3,22 +3,31 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
-const [pcd, destination] = process.argv.slice(2);
-if (!pcd || !destination) throw new Error('参数：node check_navigation.js 真实地图.pcd 输出目录');
+const [pcd, destination, backend = 'local', ...backendArgs] = process.argv.slice(2);
+if (!pcd || !destination || !['local','grid_map','csf'].includes(backend)) {
+  throw new Error('参数：node check_navigation.js 真实地图.pcd 输出目录 [local|grid_map|csf] [后端CLI参数...]');
+}
 const output = path.resolve(destination);
 const pcl = process.env.PCDNAV_PCL_ROOT || 'D:/DevTools/PCL 1.12.1';
+const env = { ...process.env };
+const pathKeys = Object.keys(env).filter(key => key.toLowerCase() === 'path');
+const inherited = pathKeys.map(key => env[key]).filter(Boolean).join(path.delimiter);
+pathKeys.forEach(key => delete env[key]);
+env.PATH = [pcl+'/bin',pcl+'/3rdParty/VTK/bin',pcl+'/3rdParty/Boost/bin',
+  pcl+'/3rdParty/OpenNI2/Redist',inherited].join(path.delimiter);
 const run = spawnSync(path.resolve(__dirname, '../build/bin/Release/pcdnav_cli.exe'), [
-  '--pcd', path.resolve(pcd), '--auto-goals', '--export-dir', output,
+  '--pcd', path.resolve(pcd), '--ground-backend', backend, ...backendArgs, '--auto-goals', '--export-dir', output,
   '--save-png', path.join(output, 'costmap.png'),
 ], {
-  env: { ...process.env, PATH: [pcl + '/bin', pcl + '/3rdParty/VTK/bin',
-    pcl + '/3rdParty/Boost/bin', process.env.PATH].join(path.delimiter) },
-  encoding: 'utf8', windowsHide: true, timeout: 120000,
+  env, encoding: 'utf8', windowsHide: true, timeout: 300000,
 });
 if (run.error) throw run.error;
+fs.mkdirSync(output,{recursive:true});
+fs.writeFileSync(path.join(output,'navigation.log'),run.stdout+'\n'+run.stderr);
 assert.equal(run.status, 0, `真实地图导航失败：${run.stdout}\n${run.stderr}`);
 const result = JSON.parse(fs.readFileSync(path.join(output, 'path.json')));
 const meta = JSON.parse(fs.readFileSync(path.join(output, 'meta.json')));
+assert.equal(meta.backend_id,backend,'实际后端与请求不符');
 assert(result.success && !result.fallback, '必须生成车辆曲率路径，不能用参考路径代替');
 assert(result.points.length >= 2 && meta.path_length > 0, '路径为空');
 assert.equal(meta.path_count, result.points.length, '路径统计不一致');
@@ -36,7 +45,7 @@ for (const point of result.points) {
 assert.equal(meta.voxel_size, 0, '默认不得启用降采样');
 assert.equal(meta.inflation_enabled, false, '默认不得启用膨胀');
 assert.equal(fs.readFileSync(path.join(output, 'costmap.png')).subarray(1, 4).toString(), 'PNG', '导出图片不是PNG');
-const summary = { success: true, fallback: result.fallback, points: result.points.length,
+const summary = { backend, parameters: meta.backend_parameters, success: true, fallback: result.fallback, points: result.points.length,
   length: meta.path_length, message: result.message };
 fs.writeFileSync(path.join(output, 'navigation_check.json'), JSON.stringify(summary, null, 2));
 console.log('真实地图车辆导航验证通过：' + JSON.stringify(summary));

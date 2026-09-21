@@ -14,27 +14,35 @@ try {
     values: { veh: '3.2,1.8,1.6,0', radius: '5.5', margin: '0', res: '0.15', voxel: '0',
       groundVoxel: '8', groundInlier: '0.15', groundClassify: '0.08', noiseRadius: '0.45',
       noiseNeighbors: '4', supportRadius: '0', obstacleGroundRadius: '4', maxStep: '0',
-      planner: 'grid', stageSel: 'ground_completion', start: '1,2', roi: '0,0,1,1' },
-    checks: { reverse: true, smooth: false, showCompletion: false },
-    details: { mapSettings: true, vehicleSettings: false, inspectSettings: true, logPanel: false },
+      groundBackend: 'csf', gridClusterTolerance: '.2', gridMinClusterPoints: '5',
+      csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
+      planner: 'grid', stageSel: 'terrain', start: '1,2', roi: '0,0,1,1' },
+    checks: { reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
+    details: { mapSettings: true, backendSettings: true, vehicleSettings: false, inspectSettings: true, logPanel: false },
     regionMask: 0, overlayMask: 0, panel: 'dbg', pcd: '不应保存.pcd', via: ['3,4'],
   };
   const saved = writeSettings(file, sample);
   const loaded = readSettings(file);
   assert.deepEqual(loaded, saved, '关闭重开后的配置必须一致');
   assert.equal(loaded.settings.values.voxel, '0');
+  assert.equal(loaded.settings.values.groundBackend, 'csf');
+  assert.equal(loaded.settings.values.csfIterations, '600');
+  assert.equal(loaded.settings.checks.csfSlopeSmoothing, false);
   assert.equal(loaded.settings.checks.smooth, false);
   assert.equal(loaded.settings.overlayMask, 0);
   assert(!('pcd' in loaded.settings) && !('via' in loaded.settings));
   assert(!('start' in loaded.settings.values) && !('roi' in loaded.settings.values), '地图与点位不能写入配置');
 
-  const partial = writeSettings(file, { values: { veh: '无效', radius: 'Infinity', noiseNeighbors: '1.2', stageSel: '旧阶段' },
-    checks: { smooth: 'false', reverse: false }, regionMask: -1 }, loaded.settings);
+  const partial = writeSettings(file, { values: { veh: '无效', radius: 'Infinity', noiseNeighbors: '1.2', stageSel: '旧阶段',
+    groundBackend: 'unknown', csfRigidness: '4' }, checks: { smooth: 'false', reverse: false, csfSlopeSmoothing: 'false' }, regionMask: -1 }, loaded.settings);
   assert(partial.warning.includes('车辆尺寸'));
   assert.equal(partial.settings.values.veh, sample.values.veh);
   assert.equal(partial.settings.values.radius, '5.5');
   assert.equal(partial.settings.values.noiseNeighbors, '4');
-  assert.equal(partial.settings.values.stageSel, 'ground_completion');
+  assert.equal(partial.settings.values.stageSel, 'terrain');
+  assert.equal(partial.settings.values.groundBackend, 'csf');
+  assert.equal(partial.settings.values.csfRigidness, '3');
+  assert.equal(partial.settings.checks.csfSlopeSmoothing, false);
   assert.equal(partial.settings.checks.reverse, false);
   assert.equal(partial.settings.checks.smooth, false);
   assert.equal(partial.settings.regionMask, 0);

@@ -2,9 +2,11 @@ cmake_minimum_required(VERSION 3.16)
 project(pcdnav LANGUAGES CXX)
 
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/PcdNavSetup.cmake)
+add_subdirectory(third_party)
 
 add_library(pcdnav_core STATIC
     src/core.cpp
+    src/ground_backends.cpp
     src/planner.cpp
     src/vtk_view.cpp
     src/export_ui.cpp
@@ -15,6 +17,8 @@ target_include_directories(pcdnav_core PUBLIC
 )
 target_link_libraries(pcdnav_core PUBLIC
     pcdnav_build_options
+    pcdnav_grid_map
+    pcdnav_csf
     ${PCL_LIBRARIES}
     ${VTK_LIBRARIES}
 )
@@ -31,7 +35,7 @@ vtk_module_autoinit(
 
 include(CTest)
 if(BUILD_TESTING)
-  foreach(name ground planner)
+  foreach(name ground planner adapter)
     add_executable(test_${name} tests/test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE pcdnav_core)
     add_test(NAME ${name} COMMAND test_${name})

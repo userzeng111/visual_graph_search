@@ -1,6 +1,6 @@
 # native_nav：离线 PCD 局部地面与车辆导航
 
-`native_nav` 是当前的 C++17/PCL/VTK 离线点云导航入口。它从 PCD 读取地图，在指定的离线局部区域内独立拟合地面块，保留每个位置的真实地面高程，而不是将整张地图投影或归零。
+`native_nav` 是当前的 C++17/PCL/VTK 离线点云导航入口。从已有 PCD 读取地图，保留当前位置的实际地面高程。支持自实现局部平面（默认）、grid_map 格内聚类高程、CSF 布料地面分离，通过同一个 C++ `CostmapAdapter` 构建车辆代价地图。两张真实地图的三后端与主窗口操作验证已通过；结果和限制见 [实施验证](docs/20260921-三后端实施与验证.md)。
 
 ## 构建与运行环境
 
@@ -42,8 +42,8 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 
 1. 读取原始离线点云，并可用 `--roi "xmin,ymin,xmax,ymax"` 限制当前离线局部区域。
 2. 默认关闭体素降采样（`--voxel 0`），可按需启用；按邻域点数过滤孤立点，剔除点仅供调试，不参与拟合、地图范围和净空计算。
-3. 在 XY 地面块内选择低处连通候选并独立拟合局部地面，检查内点比例与空间覆盖；无有效支撑的区域保持未知。
-4. 每个块保留粗 RANSAC 严格地面种子，并从原始点区域生长同层局部面，允许连续上下坡。局部面须通过原始点支持和连续性验证；无细面处保留通过严格容差的原始种子。原始代价格高度取支撑半径内真实地面点的来源面（细面或粗种子面）。后续小孔补全独立记录推断来源，重新分类不会把新分类点反复作为证据。
+3. 选择地面后端：`local` 在 XY 地面块内拟合局部面；`grid_map` 使用上游格内欧氏聚类与最低簇均值高程；`csf` 使用上游布料模拟及地面索引。模型存在但没有真实地面观测的位置，不直接变成可通行地面。
+4. `local` 保留粗 RANSAC 严格种子与区域生长局部面，允许连续上下坡。外部后端直接使用自身模型，不重跑本地 RANSAC。原始代价格高度取支撑半径内真实地面点的来源模型；后续小孔补全独立记录推断来源，重新分类不会把新分类点反复作为证据。
 5. 分离地面内点与非地面点，地面点不作为实体障碍投影到代价图。
 6. 为每个有地面支撑的地图格保存实际 `ground_z = g(x,y)`；相对高度图只用于调试，不替换地图坐标 Z。
 7. 非地面点按高度独立写入低障、致命、高空层，同一栅格可同时含多层。障碍高度参考最多从3m内最近的连续受支撑道路区域取得；无参考、近似等距但高度冲突，或低于参考的实体保留为待判定，不因缺少同格地面而丢弃。障碍参考高度不代表可通行支撑，也不会扩展未知区域为可行地面。默认关闭膨胀及地形超限判定。
@@ -64,6 +64,10 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 | `--pcd 路径` | PCD 文件路径。 |
 | `--roi "xmin,ymin,xmax,ymax"` | 从全局离线地图中选择当前局部区域。 |
 | `--resolution`、`--voxel` | 代价图分辨率和降采样体素边长。 |
+| `--ground-backend local\|grid_map\|csf` | 选择实际运行的 C++ 地面后端，默认 `local`。 |
+| `--grid-cluster-tolerance`、`--grid-min-cluster-points` | grid_map 格内聚类距离（默认0.15m）与最小簇点数（默认2，适配真实地图稀疏路面；仍校验原簇高度范围和邻域平面方向）。 |
+| `--csf-resolution`、`--csf-threshold` | CSF 布料粒子间距（默认0.5m）与地面分类阈值（默认0.12m）。 |
+| `--csf-rigidness`、`--csf-iterations`、`--csf-no-slope-smoothing` | CSF 刚性1–3（默认2）、迭代数（默认500），可关闭坡面后处理。 |
 | `--ground-voxel`、`--ground-inlier`、`--support-radius`、`--max-step` | 局部地面块、平面内点、地面支撑和地形落差阈值。 |
 | `--vehicle "L,W,H,headroom"` | 车辆长、宽、高和顶部余量。 |
 | `--start "x,y[,yaw]"`、`--goal "x,y[,yaw]"`、`--via "x,y"` | 规划点；`--via` 可重复。 |
@@ -78,6 +82,23 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 | `--obstacle-ground-radius` | 障碍高度参考的邻域搜索半径，默认3m；仅选择最近连续道路地面，不会填充未知可通行空间。 |
 | `--save-png 路径` | 保存代价图顶视 PNG。 |
 | `--export-dir 目录` | 导出 UI 所需的地图、路径、地面高度和分步点云。 |
+
+后端源码固定版本和本地适配见 [third_party/README.md](third_party/README.md)。主窗口在建图前选择后端，参数按所选后端展开；切换后需重新构建。结果标签使用导出的实际后端信息，后端参数与显示选项自动保存，地图路径、ROI、点位仍不保存。
+
+内嵌 VTK 的“后端地面模型”阶段显示当前算法模型：自实现显示局部平面，外部显示原生高程或布料点；分割阶段仍可查看地面与非地面。`meta.json` 保留 schema 2 并增加后端版本、参数、`ground_model_cell`、`ground_evidence`。外部模型来源与 RANSAC 块分开，`terrain_observed.raw` 区分模型格是否有真实地面观测；`terrain_height.bin` 保存完整模型栅格（行优先、小端float64、保留NaN），`stage_model.xyz` 是显示用模型点。
+
+真实地图验证命令（必须先完成当前三后端构建）：
+
+```powershell
+node native_nav/tests/check_navigation.js PCD/maps/lio_park_GlobalMap.pcd native_nav/validation/backends_20260921/park_csf csf
+node native_nav/tests/capture_roi_stages.js native_nav/validation/backends_20260921/park_csf/roi PCD/maps/lio_park_GlobalMap.pcd csf "103.9509773,200.7821655,24"
+node native_nav/tests/compare_backends.js # 六组结果、改造前基准和ROI齐备后生成对照页
+node electron_app/check_backends_ui.js # 真实Electron：隔离配置验证三后端与重启恢复
+```
+
+截图相机聚焦不会裁剪原始输入或重新拟合；同一区域的11个阶段保存在输出目录及 `ROI阶段截图索引.html` 中。仅有离线点云而没有人工标注，统计与成功路线不能作为整幅地图的地面识别精确率。
+
+已保存 [两图三后端同ROI阶段对照](validation/backends_20260921/三后端同ROI对照.html)。grid_map 的项目默认最少2点适配稀疏地面；CSF 的0.12m地面阈值较宽，不能单凭绿色更多判定更好，自实现继续默认。自动选点找不到安全候选时仍导出地图，方便手动检查。
 
 PowerShell 会将未加引号的逗号表达式拆成数组，因此所有含逗号的 CLI 值都要加引号：
 

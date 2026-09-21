@@ -275,6 +275,24 @@ async function run() {
     const completionDir = path.join(temporary, 'completion');
     writeExport(completionDir, false);
     assert.equal(readExport(completionDir).payload.completionKind, null, '旧地图不能伪造补全记录');
+    const backendMetaDir = path.join(temporary, 'backend-meta');
+    writeExport(backendMetaDir, true);
+    const backendMeta = JSON.parse(fs.readFileSync(path.join(backendMetaDir, 'meta.json'), 'utf8'));
+    Object.assign(backendMeta, { backend_id: 'grid_map', backend_label: 'grid_map 高程',
+      backend_revision: 'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4' });
+    fs.writeFileSync(path.join(backendMetaDir, 'meta.json'), JSON.stringify(backendMeta));
+    assert.equal(readExport(backendMetaDir).payload.meta.backend_label, 'grid_map 高程',
+      'schema 2 应保留可选后端元数据，同时旧导出仍可读取');
+    backendMeta.backend_id = 'local';
+    backendMeta.backend_label = '自实现局部平面';
+    backendMeta.backend_revision = '';
+    fs.writeFileSync(path.join(backendMetaDir, 'meta.json'), JSON.stringify(backendMeta));
+    assert.equal(readExport(backendMetaDir).payload.meta.backend_revision, '',
+      '自实现局部平面没有上游版本时必须允许空版本号');
+    backendMeta.backend_id = 'csf';
+    fs.writeFileSync(path.join(backendMetaDir, 'meta.json'), JSON.stringify(backendMeta));
+    assert.throws(() => readExport(backendMetaDir), /缺少可追溯版本/,
+      '开源后端必须有固定的四十位上游版本');
     fs.writeFileSync(path.join(completionDir, 'meta.json'), JSON.stringify({
       schema_version: 2, rows: 1, cols: 2, resolution: .2, origin_x: 0, origin_y: 0,
       ground_z: [0, .01], ceiling_z: [null, null], cost: [0, 0],
@@ -357,8 +375,10 @@ async function run() {
       ['--noise-radius','0.35'], ['--noise-min-neighbors','3']]) {
       assert.strictEqual(children[0].argv[children[0].argv.indexOf(flag) + 1], value, `未转发参数 ${flag}`);
     }
+    assert.strictEqual(children[0].argv[children[0].argv.indexOf('--ground-backend') + 1], 'local',
+      '未指定后端必须显式转发 local，避免 CLI 默认值变化导致复用错误');
     assert(!children[0].argv.includes('--inflate'), '主程序建图不得启用膨胀');
-    for (const stage of ['filtered', 'rejected', 'ground_completion']) {
+    for (const stage of ['filtered', 'rejected', 'terrain', 'ground_completion']) {
       const result = await vtkCommand({ sender: firstSender }, `view ${stage} 127 0 640 480`);
       assert.strictEqual(result.ok, true, `去噪阶段未放行：${stage}`);
     }
@@ -392,6 +412,43 @@ async function run() {
       assert(!invalid.ok, '无效坐标必须在主进程边界拒绝');
     }
     assert.equal(children[0].commands.length, commandCount, '错误坐标不得写入子进程');
+
+    const backendHarness = makeHarness();
+    const backendOwner = sender();
+    const gridOptions = { pcd: 'grid.pcd', embeddedView: true, costmapOnly: true,
+      groundBackend: 'grid_map', gridClusterTolerance: '.18', gridMinClusterPoints: '6' };
+    await backendHarness.handlers.get('run-pipeline')({ sender: backendOwner }, gridOptions);
+    const gridChild = backendHarness.children[0];
+    for (const [flag, value] of [['--ground-backend', 'grid_map'], ['--grid-cluster-tolerance', '.18'],
+      ['--grid-min-cluster-points', '6']]) {
+      assert.strictEqual(gridChild.argv[gridChild.argv.indexOf(flag) + 1], value, `未转发 ${flag}`);
+    }
+    const gridPlan = await backendHarness.handlers.get('run-pipeline')({ sender: backendOwner }, {
+      ...gridOptions, costmapOnly: false, start: '0,0', goal: '3,4', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
+    });
+    assert(gridPlan.reusedMap && backendHarness.children.length === 1, '同一后端与参数必须复用已建地图');
+    const gridChanged = await backendHarness.handlers.get('check-waypoints')({ sender: backendOwner }, {
+      ...gridOptions, costmapOnly: false, gridClusterTolerance: '.2', start: '0,0', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
+    });
+    assert(gridChanged.requiresRebuild, '当前后端参数变化必须使地图会话失效');
+    const backendChanged = await backendHarness.handlers.get('check-waypoints')({ sender: backendOwner }, {
+      ...gridOptions, costmapOnly: false, groundBackend: 'csf', start: '0,0', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
+    });
+    assert(backendChanged.requiresRebuild, '切换地面后端不得复用旧地图');
+    const csfOptions = { pcd: 'csf.pcd', embeddedView: true, costmapOnly: true, groundBackend: 'csf',
+      csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '700', csfSlopeSmoothing: false };
+    await backendHarness.handlers.get('run-pipeline')({ sender: backendOwner }, csfOptions);
+    const csfChild = backendHarness.children[1];
+    for (const [flag, value] of [['--ground-backend', 'csf'], ['--csf-resolution', '.4'], ['--csf-threshold', '.1'],
+      ['--csf-rigidness', '3'], ['--csf-iterations', '700']]) {
+      assert.strictEqual(csfChild.argv[csfChild.argv.indexOf(flag) + 1], value, `未转发 ${flag}`);
+    }
+    assert(csfChild.argv.includes('--csf-no-slope-smoothing'), '关闭 CSF 坡面后处理时必须转发禁用参数');
+    assert(!csfChild.argv.includes('--grid-cluster-tolerance'), 'CSF 不得携带 grid_map 专属参数');
+    const csfSlopeChanged = await backendHarness.handlers.get('check-waypoints')({ sender: backendOwner }, {
+      ...csfOptions, costmapOnly: false, csfSlopeSmoothing: true, start: '0,0', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
+    });
+    assert(csfSlopeChanged.requiresRebuild, 'CSF 坡面后处理变化必须使地图会话失效');
 
     const changeHarness = makeHarness();
     const owner = sender();

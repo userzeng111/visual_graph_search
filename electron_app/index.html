@@ -10,6 +10,8 @@
     .app-header h1 { margin:0 0 4px; }
     .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .actions button { width:auto; margin:0; padding:10px 18px; font-weight:600; }
+    .backend-select { display:flex; align-items:center; gap:6px; color:#b0bfd0; font-size:12px; }
+    .backend-select select { width:auto; margin:0; min-width:130px; }
     .wrap { display:flex; flex:1; min-height:0; }
     .side { width:304px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; border-right:1px solid #2a3342; }
     .main { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
@@ -44,6 +46,8 @@
     details { border:1px solid #354052; border-radius:6px; margin:8px 0; }
     summary { cursor:pointer; padding:9px; font-size:12px; color:#c3d2e4; }
     .settings { padding:0 10px 8px; }
+    [data-ground-backend][hidden] { display:none; }
+    .backend-result { color:#97caff; font-size:12px; }
     .statusbar { border-top:1px solid #354052; padding:9px 12px; font-size:12px; line-height:1.5; background:#1c2532; flex-shrink:0; overflow-wrap:anywhere; }
     #logPanel { margin:0; border:0; border-top:1px solid #2a3342; border-radius:0; flex-shrink:0; }
     #logPanel summary { padding:6px 12px; }
@@ -64,6 +68,13 @@
 <header class="app-header">
   <div><h1>PCD 离线地图导航</h1><div class="hint">选择地图 → 构建代价地图 → 设置路径点 → 开始规划</div></div>
   <div class="actions" aria-label="主要操作">
+    <label class="backend-select" for="groundBackend">地面后端
+      <select id="groundBackend" aria-label="地面后端">
+        <option value="local">自实现局部平面</option>
+        <option value="grid_map">grid_map 高程</option>
+        <option value="csf">CSF 地面分离</option>
+      </select>
+    </label>
     <button class="ghost" id="btnBuild">构建代价地图</button>
     <button class="primary" id="btnRun">开始路径规划</button>
   </div>
@@ -90,25 +101,48 @@
     <div id="waypointStatus" class="hint" role="status" aria-live="polite"></div>
     <div class="hint">点选后自动检查整车足迹；参数一致时直接在已建地图上规划。未填朝向时搜索可用方向，位姿可用仍需验证全程可达。</div>
     </section>
-    <details id="mapSettings"><summary>建图参数 · 地面与去噪</summary><div class="settings">
+    <details id="mapSettings"><summary>建图参数 · 通用去噪与代价层</summary><div class="settings">
     <label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" />
     <div class="row">
       <div><label>分辨率</label><input id="res" value="0.2" /></div>
       <div><label for="voxel">降采样体素（0为关闭）</label><input id="voxel" value="0" /></div>
     </div>
     <div class="row">
-      <div><label for="groundVoxel">地面块尺寸（米）</label><input id="groundVoxel" value="6" /></div>
-      <div><label for="groundInlier">拟合容差（米）</label><input id="groundInlier" value="0.12" /></div>
-    </div>
-    <label for="groundClassify">地面点分类容差（米）</label><input id="groundClassify" value="0.06" />
-    <div class="row">
       <div><label for="noiseRadius">去噪邻域半径（米）</label><input id="noiseRadius" value="0.35" /></div>
       <div><label for="noiseNeighbors">最少邻居数</label><input id="noiseNeighbors" value="3" /></div>
     </div>
+    <div class="row">
+      <div><label for="groundInlier">近地审核/局部拟合容差（米）</label><input id="groundInlier" value="0.12" /></div>
+      <div><label for="groundClassify">近地分类容差（米）</label><input id="groundClassify" value="0.06" /></div>
+    </div>
+    <details id="backendSettings"><summary id="backendSettingsSummary">当前后端参数 · 自实现局部平面</summary><div class="settings">
+      <div data-ground-backend="local">
+        <label for="groundVoxel">局部地面块尺寸（米）</label><input id="groundVoxel" value="6" />
+      </div>
+      <div data-ground-backend="grid_map" hidden>
+        <div class="row">
+          <div><label for="gridClusterTolerance">点簇距离（米）</label><input id="gridClusterTolerance" value="0.15" /></div>
+          <div><label for="gridMinClusterPoints">最少点簇点数</label><input id="gridMinClusterPoints" value="2" /></div>
+        </div>
+        <div class="hint">每个 XY 栅格对点簇聚类，使用最低有效簇的平均高程；后续仍按车辆高度生成代价层。</div>
+      </div>
+      <div data-ground-backend="csf" hidden>
+        <div class="row">
+          <div><label for="csfResolution">布料分辨率（米）</label><input id="csfResolution" value="0.5" /></div>
+          <div><label for="csfThreshold">地面阈值（米）</label><input id="csfThreshold" value="0.12" /></div>
+        </div>
+        <div class="row">
+          <div><label for="csfRigidness">布料刚度（1–3）</label><input id="csfRigidness" value="2" /></div>
+          <div><label for="csfIterations">迭代次数</label><input id="csfIterations" value="500" /></div>
+        </div>
+        <label><input id="csfSlopeSmoothing" type="checkbox" style="width:auto" checked />坡面后处理</label>
+        <div class="hint">CSF 只负责地面/非地面分离；模拟面未观测区域仍保持未知，不能自动通行。</div>
+      </div>
+    </div></details>
     <div style="font-size:12px;color:#9ab;margin-bottom:6px">默认关闭降采样、膨胀和地形超限判定。同一位置可保留低障、致命及高空层；浅灰实体已计入占据，高度待定不等于无地图；高空实体不自动判为致命。障碍高度参考在 3m 内选择最近连续道路地面，不扩展可行地面。</div>
     <div class="row">
       <div><label for="supportRadius">地面支持半径（米）</label><input id="supportRadius" value="0.35" /></div>
-      <div><label for="maxStep">地面块一致性阈值（米）</label><input id="maxStep" value="0.2" /></div>
+      <div><label for="maxStep">局部地面连续性阈值（米）</label><input id="maxStep" value="0.2" /></div>
     </div>
     <label for="obstacleGroundRadius">障碍地面参考半径（米）</label><input id="obstacleGroundRadius" value="3" />
     </div></details>
@@ -141,6 +175,7 @@
     </div>
     <div class="panel active" id="panel-nav">
       <div class="toolbar"><button id="btnNavFit">适配全图</button><span>左键设置路径点 · 滚轮缩放 · Shift＋左键或中键平移</span><label><input id="showCompletion" type="checkbox" style="width:auto;margin:0 4px 0 0" checked />补全标记</label><span>整车含余量：蓝框可放置 · 红框/格冲突 · 蓝虚框为候选</span></div>
+      <div class="toolbar"><span id="backendResult" class="backend-result">当前结果：尚未构建</span></div>
       <canvas id="cvNav" aria-label="可点选的代价地图"></canvas>
       <div class="legend" aria-label="代价地图图例">
       <span><i class="sw" style="background:#46be73"></i>空闲</span>
@@ -164,7 +199,8 @@
           <option value="voxel">2 体素降采样</option>
           <option value="filtered">2a 去噪对照（红色为剔除点）</option>
           <option value="rejected">2b 被剔除的孤立点</option>
-          <option value="patches">3 局部候选与平面块</option>
+          <option value="patches">3 地面候选 / 局部面</option>
+          <option value="terrain">3a 地面模型（外部后端）</option>
           <option value="segmentation">4 地面与非地面分离</option>
           <option value="relative">5 非地面相对高度</option>
           <option value="ground">地面点</option>
@@ -188,7 +224,7 @@
         <label><input type="checkbox" data-region="7" checked />已占据·高度待定</label>
         <label><input type="checkbox" data-overlay="1" checked />地面</label>
         <label><input type="checkbox" data-overlay="2" checked />非地面</label>
-        <label><input type="checkbox" data-overlay="4" />平面块</label>
+        <label><input type="checkbox" data-overlay="4" />地面模型</label>
         <label><input type="checkbox" data-overlay="8" checked />路径</label>
         <label><input type="checkbox" data-overlay="16" checked />车体</label>
         <label><input type="checkbox" data-overlay="32" />原始点云</label>

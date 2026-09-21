@@ -1,0 +1,163 @@
+[
+  {
+    "pid": 107668,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend local --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_local\\roi",
+    "start": "2026-09-21T11:42:49.5199898+08:00",
+    "peakMiB": 499.27,
+    "cpuSeconds": 32.828125
+  },
+  {
+    "pid": 91348,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend grid_map --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map\\roi",
+    "start": "2026-09-21T11:43:22.1638422+08:00",
+    "peakMiB": 551.79,
+    "cpuSeconds": 83.53125
+  },
+  {
+    "pid": 127204,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend csf --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_csf --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_csf\\costmap.png",
+    "start": "2026-09-21T11:41:32.0872396+08:00",
+    "peakMiB": 471.41,
+    "cpuSeconds": 32.75
+  },
+  {
+    "pid": 114432,
+    "command": "\"D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe\" --pcd PCD/maps/lio_park_GlobalMap.pcd --ground-backend local --vehicle 0.2,0.2,1,0.5 --min-turn-radius 4 --safety-margin 0.2 --start 113.15191730030618,263.23738426642603 --goal 115.73827394713062,252.72897449021494 --export-dir native_nav/validation/backends_20260921/original_waypoints --save-png native_nav/validation/backends_20260921/original_waypoints/costmap.png",
+    "start": "2026-09-21T11:50:56.4223143+08:00",
+    "peakMiB": 600.93,
+    "cpuSeconds": 31.34375
+  },
+  {
+    "pid": 72436,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --export-dir C:\\Windows\\TEMP\\pcdnav-vZ0fKc --save-png C:\\Windows\\TEMP\\pcdnav-vZ0fKc\\costmap.png --embedded-view --ground-backend local --resolution 0.2 --voxel 0 --obstacle-ground-radius 3 --noise-radius 0.35 --noise-min-neighbors 3 --ground-classify 0.06 --vehicle 2,1,1.5,0.5 --ground-voxel 6 --ground-inlier 0.12 --support-radius 0.35 --max-step 0.2 --min-turn-radius 4 --safety-margin 0.2 --planner hybrid --costmap-only",
+    "start": "2026-09-21T11:42:46.8861502+08:00",
+    "peakMiB": 601.31,
+    "cpuSeconds": 34.234375
+  },
+  {
+    "pid": 131228,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend local --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_local --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_local\\costmap.png",
+    "start": "2026-09-21T11:28:45.9878042+08:00",
+    "peakMiB": 455.62,
+    "cpuSeconds": 28.078125
+  },
+  {
+    "pid": 121052,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend csf --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_csf\\roi",
+    "start": "2026-09-21T11:45:18.0903025+08:00",
+    "peakMiB": 598.95,
+    "cpuSeconds": 65.03125
+  },
+  {
+    "pid": 128680,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend csf --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_csf\\roi",
+    "start": "2026-09-21T11:44:45.8355506+08:00",
+    "peakMiB": 486.69,
+    "cpuSeconds": 35.828125
+  },
+  {
+    "pid": 137328,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend grid_map --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map\\costmap.png",
+    "start": "2026-09-21T11:29:53.4141958+08:00",
+    "peakMiB": 775.0,
+    "cpuSeconds": 74.484375
+  },
+  {
+    "pid": 133824,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --export-dir C:\\Windows\\TEMP\\pcdnav-yeg9DZ --save-png C:\\Windows\\TEMP\\pcdnav-yeg9DZ\\costmap.png --embedded-view --ground-backend local --resolution 0.2 --voxel 0 --obstacle-ground-radius 3 --noise-radius 0.35 --noise-min-neighbors 3 --ground-classify 0.06 --vehicle 2,1,1.5,0.5 --ground-voxel 6 --ground-inlier 0.12 --support-radius 0.35 --max-step 0.2 --min-turn-radius 4 --safety-margin 0.2 --planner hybrid --costmap-only",
+    "start": "2026-09-21T11:54:55.7005769+08:00",
+    "peakMiB": 638.76,
+    "cpuSeconds": 34.3125
+  },
+  {
+    "pid": 86488,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend grid_map --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map\\costmap.png",
+    "start": "2026-09-21T11:41:32.0844966+08:00",
+    "peakMiB": 551.62,
+    "cpuSeconds": 71.875
+  },
+  {
+    "pid": 134772,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend grid_map --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map\\roi",
+    "start": "2026-09-21T11:50:56.5856150+08:00",
+    "peakMiB": 740.03,
+    "cpuSeconds": 112.65625
+  },
+  {
+    "pid": 92036,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend grid_map --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map\\roi",
+    "start": "2026-09-21T11:43:26.3018290+08:00",
+    "peakMiB": 740.07,
+    "cpuSeconds": 112.125
+  },
+  {
+    "pid": 131080,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --export-dir C:\\Windows\\TEMP\\pcdnav-qaFV1o --save-png C:\\Windows\\TEMP\\pcdnav-qaFV1o\\costmap.png --embedded-view --ground-backend csf --resolution 0.2 --voxel 0 --obstacle-ground-radius 3 --noise-radius 0.35 --noise-min-neighbors 3 --ground-classify 0.06 --csf-resolution 0.5 --csf-threshold 0.12 --csf-rigidness 2 --csf-iterations 500 --start 49.51169832621407,-51.364623059382296 --goal 58.42178984623665,-51.364623059382296 --vehicle 2,1,1.5,0.5 --ground-voxel 6 --ground-inlier 0.12 --support-radius 0.35 --max-step 0.2 --min-turn-radius 4 --safety-margin 0.2 --planner hybrid --costmap-only",
+    "start": "2026-09-21T11:58:00.1387757+08:00",
+    "peakMiB": 604.94,
+    "cpuSeconds": 64.953125
+  },
+  {
+    "pid": 127516,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend local --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_local --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_local\\costmap.png",
+    "start": "2026-09-21T11:28:45.9560646+08:00",
+    "peakMiB": 601.33,
+    "cpuSeconds": 41.734375
+  },
+  {
+    "pid": 117228,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend grid_map --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map\\roi",
+    "start": "2026-09-21T11:50:56.5707945+08:00",
+    "peakMiB": 551.21,
+    "cpuSeconds": 77.296875
+  },
+  {
+    "pid": 80560,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend grid_map --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_grid_map\\costmap.png",
+    "start": "2026-09-21T11:29:53.4119281+08:00",
+    "peakMiB": 566.21,
+    "cpuSeconds": 65.953125
+  },
+  {
+    "pid": 111576,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --export-dir C:\\Windows\\TEMP\\pcdnav-QLPAML --save-png C:\\Windows\\TEMP\\pcdnav-QLPAML\\costmap.png --embedded-view --ground-backend grid_map --resolution 0.2 --voxel 0 --obstacle-ground-radius 3 --noise-radius 0.35 --noise-min-neighbors 3 --ground-classify 0.06 --grid-cluster-tolerance 0.15 --grid-min-cluster-points 2 --start 89.60711016631528,140.20234894198794 --goal 89.60711016631528,156.90877091885162 --vehicle 2,1,1.5,0.5 --ground-voxel 6 --ground-inlier 0.12 --support-radius 0.35 --max-step 0.2 --min-turn-radius 4 --safety-margin 0.2 --planner hybrid --costmap-only",
+    "start": "2026-09-21T11:55:51.1971495+08:00",
+    "peakMiB": 740.04,
+    "cpuSeconds": 108.28125
+  },
+  {
+    "pid": 84996,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend csf --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_csf --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_csf\\costmap.png",
+    "start": "2026-09-21T11:33:10.0647657+08:00",
+    "peakMiB": 566.06,
+    "cpuSeconds": 71.234375
+  },
+  {
+    "pid": 38080,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend grid_map --grid-min-cluster-points 2 --auto-goals --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map_min2 --save-png D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_grid_map_min2\\costmap.png",
+    "start": "2026-09-21T11:33:09.9680628+08:00",
+    "peakMiB": 740.1,
+    "cpuSeconds": 117.046875
+  },
+  {
+    "pid": 121940,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_garden_GlobalMap.pcd --ground-backend csf --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\garden_csf\\roi",
+    "start": "2026-09-21T11:52:13.3260295+08:00",
+    "peakMiB": 486.37,
+    "cpuSeconds": 35.765625
+  },
+  {
+    "pid": 136608,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend csf --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_csf\\roi",
+    "start": "2026-09-21T11:52:49.3193020+08:00",
+    "peakMiB": 598.29,
+    "cpuSeconds": 63.8125
+  },
+  {
+    "pid": 68044,
+    "command": "D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\build\\bin\\Release\\pcdnav_cli.exe --pcd D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\PCD\\maps\\lio_park_GlobalMap.pcd --ground-backend local --costmap-only --embedded-view --export-dir D:\\WorkSpace\\DevProject\\LearnTools\\visual_graph_search-master\\native_nav\\validation\\backends_20260921\\park_local\\roi",
+    "start": "2026-09-21T11:42:49.5120468+08:00",
+    "peakMiB": 613.0,
+    "cpuSeconds": 36.734375
+  }
+]

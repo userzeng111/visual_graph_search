@@ -1,0 +1,105 @@
+-- Selecting Windows SDK version 10.0.26100.0 to target Windows 10.0.19045.
+CMake Warning (dev) at D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:142 (find_package):
+  Policy CMP0144 is not set: find_package uses upper-case <PACKAGENAME>_ROOT
+  variables.  Run "cmake --help-policy CMP0144" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  CMake variable EIGEN_ROOT is set to:
+
+    D:/DevTools/PCL 1.12.1/3rdParty/Eigen
+
+  For compatibility, find_package is ignoring the variable, but code in a
+  .cmake module might still use it.
+Call Stack (most recent call first):
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:295 (find_eigen)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:538 (find_external_library)
+  cmake/PcdNavSetup.cmake:16 (find_package)
+  CMakeLists.txt:4 (include)
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+-- Eigen found (include: D:/DevTools/PCL 1.12.1/3rdParty/Eigen/eigen3, version: 3.4.0)
+CMake Warning (dev) at D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:124 (find_package):
+  Policy CMP0144 is not set: find_package uses upper-case <PACKAGENAME>_ROOT
+  variables.  Run "cmake --help-policy CMP0144" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  CMake variable BOOST_ROOT is set to:
+
+    D:/DevTools/PCL 1.12.1/3rdParty/Boost
+
+  For compatibility, find_package is ignoring the variable, but code in a
+  .cmake module might still use it.
+Call Stack (most recent call first):
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:293 (find_boost)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:538 (find_external_library)
+  cmake/PcdNavSetup.cmake:16 (find_package)
+  CMakeLists.txt:4 (include)
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+CMake Warning (dev) at D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:124 (find_package):
+  Policy CMP0167 is not set: The FindBoost module is removed.  Run "cmake
+  --help-policy CMP0167" for policy details.  Use the cmake_policy command to
+  set the policy and suppress this warning.
+
+Call Stack (most recent call first):
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:293 (find_boost)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:538 (find_external_library)
+  cmake/PcdNavSetup.cmake:16 (find_package)
+  CMakeLists.txt:4 (include)
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- Boost toolset is unknown (compiler MSVC 19.44.35219.0)
+-- OpenNI2 found (version: 2.2.0.33, include: D:/DevTools/PCL 1.8.1/3rdParty/OpenNI2/Include, lib: D:/DevTools/PCL 1.8.1/3rdParty/OpenNI2/Lib/OpenNI2.lib)
+CMake Warning (dev) at D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:124 (find_package):
+  Policy CMP0167 is not set: The FindBoost module is removed.  Run "cmake
+  --help-policy CMP0167" for policy details.  Use the cmake_policy command to
+  set the policy and suppress this warning.
+
+Call Stack (most recent call first):
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:293 (find_boost)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:538 (find_external_library)
+  cmake/PcdNavSetup.cmake:16 (find_package)
+  CMakeLists.txt:4 (include)
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+-- Eigen found (include: D:/DevTools/PCL 1.12.1/3rdParty/Eigen/eigen3, version: 3.4.0)
+CMake Warning (dev) at D:/DevTools/PCL 1.12.1/cmake/Modules/FindFLANN.cmake:44 (find_package):
+  Policy CMP0144 is not set: find_package uses upper-case <PACKAGENAME>_ROOT
+  variables.  Run "cmake --help-policy CMP0144" for policy details.  Use the
+  cmake_policy command to set the policy and suppress this warning.
+
+  CMake variable FLANN_ROOT is set to:
+
+    D:/DevTools/PCL 1.12.1/3rdParty/Flann
+
+  For compatibility, find_package is ignoring the variable, but code in a
+  .cmake module might still use it.
+Call Stack (most recent call first):
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:252 (find_package)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:297 (find_flann)
+  D:/DevTools/PCL 1.12.1/cmake/PCLConfig.cmake:538 (find_external_library)
+  cmake/PcdNavSetup.cmake:16 (find_package)
+  CMakeLists.txt:4 (include)
+This warning is for project developers.  Use -Wno-dev to suppress it.
+
+-- FLANN found (include: D:/DevTools/PCL 1.12.1/3rdParty/Flann/include, lib: D:/DevTools/PCL 1.12.1/3rdParty/FLANN/lib/flann_cpp_s.lib)
+-- looking for PCL_COMMON
+-- looking for PCL_OCTREE
+-- looking for PCL_IO
+-- looking for PCL_SAMPLE_CONSENSUS
+-- looking for PCL_KDTREE
+-- looking for PCL_FILTERS
+-- looking for PCL_SEARCH
+-- looking for PCL_GEOMETRY
+-- looking for PCL_2D
+-- looking for PCL_FEATURES
+-- looking for PCL_ML
+-- looking for PCL_SEGMENTATION
+-- Configuring done (1.6s)
+-- Generating done (1.2s)
+-- Build files have been written to: D:/WorkSpace/DevProject/LearnTools/visual_graph_search-master/native_nav/build

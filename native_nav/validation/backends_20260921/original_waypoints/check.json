@@ -1,0 +1,22 @@
+{
+  "source": "原用户坐标和原记录车辆约束，非默认2x1m车辆",
+  "start": [
+    113.15191730030618,
+    263.23738426642603
+  ],
+  "goal": [
+    115.73827394713062,
+    252.72897449021494
+  ],
+  "vehicle": [
+    0.2,
+    0.2,
+    1,
+    0.5
+  ],
+  "minTurnRadius": 4,
+  "margin": 0.2,
+  "success": true,
+  "points": 27,
+  "exactOriginalPathMatch": true
+}

@@ -1,0 +1,13 @@
+Test project D:/WorkSpace/DevProject/LearnTools/visual_graph_search-master/native_nav/build
+    Start 1: ground
+1/4 Test #1: ground ...........................   Passed    0.39 sec
+    Start 2: planner
+2/4 Test #2: planner ..........................   Passed    0.22 sec
+    Start 3: adapter
+3/4 Test #3: adapter ..........................   Passed    0.24 sec
+    Start 4: cli
+4/4 Test #4: cli ..............................   Passed    4.63 sec
+
+100% tests passed, 0 tests failed out of 4
+
+Total Test time (real) =   5.50 sec

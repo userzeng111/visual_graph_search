@@ -1,0 +1,54 @@
+适用于 .NET Framework MSBuild 版本 17.14.23+b0019275e
+
+  GridMapPclLoader.cpp
+  pcdnav_grid_map.vcxproj -> D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\lib\Release\pcdnav_grid_map.lib
+适用于 .NET Framework MSBuild 版本 17.14.23+b0019275e
+
+  Building Custom Rule D:/WorkSpace/DevProject/LearnTools/visual_graph_search-master/native_nav/third_party/CMakeLists.txt
+  c2cdist.cpp
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(85,37): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(85,37): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(85,37): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(85,37): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(85,37): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(87,40): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(87,40): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(87,40): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(87,40): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\c2cdist.cpp(87,40): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+  Cloth.cpp
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(276,42): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(276,42): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(276,42): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(276,42): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(276,42): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(293,42): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(293,42): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(293,42): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(293,42): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(293,42): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(310,42): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(310,42): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(310,42): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(310,42): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(310,42): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(327,42): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(327,42): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(327,42): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(327,42): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Cloth.cpp(327,42): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+  Constraint.cpp
+  CSF.cpp
+  Particle.cpp
+  point_cloud.cpp
+  Rasterization.cpp
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(61,20): warning C4267: “初始化”: 从“size_t”转换到“int”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(86,23): warning C4267: “初始化”: 从“size_t”转换到“int”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(128,51): warning C4267: “参数”: 从“size_t”转换到“_Ty”，可能丢失数据 [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(128,51): warning C4267:         with [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(128,51): warning C4267:         [ [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(128,51): warning C4267:             _Ty=int [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\third_party\csf\src\Rasterization.cpp(128,51): warning C4267:         ] [D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\third_party\pcdnav_csf.vcxproj]
+  XYZReader.cpp
+  正在生成代码...
+  pcdnav_csf.vcxproj -> D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master\native_nav\build\lib\Release\pcdnav_csf.lib

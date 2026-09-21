@@ -31,6 +31,10 @@ static void usage() {
     <<"  --resolution 0.2 --voxel 0（默认关闭） --noise-radius 0.35 --noise-min-neighbors 3\n"
     <<"  --ground-voxel 6 --ground-inlier 0.12 --ground-classify 0.06\n"
     <<"  --min-inlier-ratio 0.5 --min-coverage-ratio 0.2 --ground-cluster-tolerance 0.4\n"
+    <<"  --ground-backend local|grid_map|csf（默认 local）\n"
+    <<"  --grid-cluster-tolerance 0.15 --grid-min-cluster-points 2\n"
+    <<"  --csf-resolution 0.5 --csf-threshold 0.12 --csf-rigidness 2 --csf-iterations 500\n"
+    <<"  --csf-no-slope-smoothing 禁用 CSF 坡面后处理\n"
     <<"  --ground-min-normal-z 0.92 --ground-max-rms 0.08 --max-step 0.2 --support-radius 0.35\n"
     <<"  --vehicle 2,1,1.5,0.5（长,宽,高,顶部余量） --safety-margin 0.2 --min-turn-radius 4\n"
     <<"  --debug-vtk（同 --debug）逐步弹窗；--screenshots 目录 保存各阶段 PNG\n"
@@ -76,11 +80,19 @@ int main(int argc,char** argv) {
       else if(a=="--min-inlier-ratio")opt.ground.min_inlier_ratio=num();
       else if(a=="--min-coverage-ratio")opt.ground.min_coverage_ratio=num();
       else if(a=="--ground-cluster-tolerance"||a=="--cluster-tolerance")opt.ground.cluster_tolerance=num();
-      else if(a=="--ground-low-percentile")opt.ground.low_percentile=num();
-      else if(a=="--ground-min-normal-z")opt.ground.min_normal_z=num();else if(a=="--ground-max-rms")opt.ground.max_rms=num();
-      else if(a=="--max-step")opt.ground.max_step=num();else if(a=="--support-radius")opt.ground.support_radius=num();
-      else if(a=="--ransac-iters")opt.ground.iterations=integer();else if(a=="--min-inliers")opt.ground.min_inliers=integer();
-      else if(a=="--min-points"){opt.min_points_per_cell=integer();if(opt.min_points_per_cell>65535)throw std::runtime_error("每格最小点数不得超过 65535");}
+       else if(a=="--ground-low-percentile")opt.ground.low_percentile=num();
+       else if(a=="--ground-min-normal-z")opt.ground.min_normal_z=num();else if(a=="--ground-max-rms")opt.ground.max_rms=num();
+       else if(a=="--max-step")opt.ground.max_step=num();else if(a=="--support-radius")opt.ground.support_radius=num();
+       else if(a=="--ransac-iters")opt.ground.iterations=integer();else if(a=="--min-inliers")opt.ground.min_inliers=integer();
+       else if(a=="--ground-backend")opt.ground_backend=next();
+       else if(a=="--grid-cluster-tolerance")opt.grid_cluster_tolerance=num();
+       else if(a=="--grid-min-cluster-points")opt.grid_min_cluster_points=integer();
+       else if(a=="--csf-resolution")opt.csf_resolution=num();
+       else if(a=="--csf-threshold")opt.csf_threshold=num();
+       else if(a=="--csf-rigidness")opt.csf_rigidness=integer();
+       else if(a=="--csf-iterations")opt.csf_iterations=integer();
+       else if(a=="--csf-no-slope-smoothing")opt.csf_slope_smoothing=false;
+       else if(a=="--min-points"){opt.min_points_per_cell=integer();if(opt.min_points_per_cell>65535)throw std::runtime_error("每格最小点数不得超过 65535");}
       else if(a=="--inflate")opt.enable_inflation=true;
       else if(a=="--terrain-limits")opt.enable_terrain_limits=true;
       else if(a=="--no-ground-completion")opt.enable_ground_completion=false;
@@ -99,6 +111,12 @@ int main(int argc,char** argv) {
       throw std::runtime_error("地图分辨率、体素或地面参数超出有效范围");
     if(opt.ground.classification_threshold>opt.ground.inlier_threshold)
       throw std::runtime_error("地面点分类容差不得大于拟合容差");
+    if(opt.ground_backend!="local"&&opt.ground_backend!="grid_map"&&opt.ground_backend!="csf")
+      throw std::runtime_error("地面后端必须为 local、grid_map 或 csf");
+    if(opt.grid_cluster_tolerance<=0||opt.grid_cluster_tolerance>100||opt.grid_min_cluster_points<1||opt.grid_min_cluster_points>1000000||
+       opt.csf_resolution<=0||opt.csf_resolution>100||opt.csf_threshold<=0||opt.csf_threshold>100||
+       opt.csf_rigidness<1||opt.csf_rigidness>3||opt.csf_iterations<1||opt.csf_iterations>100000)
+      throw std::runtime_error("开源地面后端参数超出有效范围");
     if(opt.vehicle.length<=0||opt.vehicle.width<=0||opt.vehicle.height<=0||opt.vehicle.headroom<0||opt.vehicle.safety_margin<0||opt.vehicle.wheelbase<=0||opt.vehicle.min_turn_radius<=0)
       throw std::runtime_error("车辆尺寸必须为正数，安全余量不得为负");
     if(planner.time_limit_s<=0||planner.step_size<=0||planner.goal_tolerance<=0||planner.snap_distance<0||planner.heading_bins<8||(planner.planner!="grid"&&planner.planner!="hybrid"))
@@ -127,18 +145,35 @@ int main(int argc,char** argv) {
     stages.filtered=removeIsolatedPoints(stages.voxel,opt.noise_radius,opt.noise_min_neighbors,stages.rejected);
     std::cout<<"[2.1] 孤立点去噪 保留 "<<stages.filtered->size()<<" 剔除 "<<stages.rejected->size()<<"\n";
     scene={};scene.cloud=stages.filtered;scene.rejected=stages.rejected;stage(scene,"2.1 孤立点去噪","02_filtered.png");
-    auto ground=fitLocalGround(stages.filtered,opt.ground);
+    auto ground=extractGround(stages.filtered,opt);
     stages.candidates=ground.candidates;stages.ground=ground.ground;stages.obstacles=ground.obstacles;stages.relative=ground.relative;
     int valid=0,recovered=0;size_t local_surface_cells=0;
     for(const auto& p:ground.patches){
       valid+=p.plane.valid;recovered+=p.plane.valid&&p.recovered;
       local_surface_cells+=static_cast<size_t>(std::count_if(p.local_surfaces.begin(),p.local_surfaces.end(),[](const LocalSurface& surface){return surface.plane.valid;}));
     }
-    std::cout<<"[3] 局部平面 "<<valid<<"/"<<ground.patches.size()<<"（低分位恢复 "<<recovered<<"，区域生长局部面 "<<local_surface_cells<<"）地面点 "<<ground.ground->size()<<" 非地面点 "<<ground.obstacles->size()<<"\n";
-    scene={};scene.cloud=stages.candidates;scene.patches=&ground.patches;stage(scene,"3 局部体素与候选平面","03_patches.png");
+    size_t model_cells=0,observed_model_cells=0;
+    if(ground.terrain) {
+      model_cells=ground.terrain->height.size();
+      observed_model_cells=static_cast<size_t>(std::count(ground.terrain->observed.begin(),ground.terrain->observed.end(),uint8_t{1}));
+    }
+    std::cout<<"[3] 地面后端 "<<ground.backend_label<<"（"<<ground.backend_id;
+    if(!ground.backend_revision.empty())std::cout<<" @ "<<ground.backend_revision;
+    std::cout<<"）地面点 "<<ground.ground->size()<<" 非地面点 "<<ground.obstacles->size()
+             <<" 模型点 "<<ground.model_points->size()<<" 模型格 "<<model_cells<<"（实测支撑 "<<observed_model_cells<<"）";
+    if(ground.backend_id=="local")std::cout<<"；局部平面 "<<valid<<"/"<<ground.patches.size()<<"（低分位恢复 "<<recovered<<"，区域生长局部面 "<<local_surface_cells<<"）";
+    std::cout<<"\n";
+    scene={};
+    if(ground.backend_id=="local") {
+      scene.cloud=stages.candidates;scene.patches=&ground.patches;
+      stage(scene,"3 局部体素与候选平面","03_patches.png");
+    } else {
+      scene.cloud=ground.model_points;
+      stage(scene,"3 "+ground.backend_label+"原生地面模型（模型不等于可通行）","03_model.png");
+    }
     scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles;scene.patches=&ground.patches;stage(scene,"4 地面内点与非地面点","04_segmentation.png");
     scene={};scene.cloud=stages.relative;stage(scene,"5 非地面点相对高度（仅此图使用相对 Z）","05_relative.png");
-    auto cm=buildLocalCostmap(stages.filtered,ground,opt);
+    auto cm=CostmapAdapter::convert(stages.filtered,ground,opt);
     const auto recovered_cells=std::count_if(cm.ground_completions.begin(),cm.ground_completions.end(),[](const GroundCompletion& c){return c.kind==1;});
     std::cout<<"[5.1] 地面补全：真实点回收 "<<recovered_cells<<" 格，内部缺口推断 "
              <<cm.ground_completions.size()-static_cast<size_t>(recovered_cells)<<" 格；净空推断单独标记\n";
@@ -149,9 +184,17 @@ int main(int argc,char** argv) {
     std::cout<<"[6] 代价地图 "<<cm.rows<<"x"<<cm.cols<<" 图层位统计（同一格可共存）：可行 "<<layer_counts[0]<<" 车体障碍 "<<layer_counts[1]<<" 低障 "<<layer_counts[2]<<" 高空 "<<layer_counts[3]<<" 膨胀 "<<layer_counts[4]<<" 未知空间 "<<layer_counts[5]<<" 地形超限 "<<layer_counts[6]<<" 已占据待定 "<<layer_counts[7]<<"；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 "<<legacy_free<<"/"<<cm.region.size()<<"\n";
     PlanResult plan;const bool planning=!cost_only&&(auto_goals||has_start||has_goal||!via.empty());
     if(planning) {
-      if(auto_goals||!has_start||!has_goal){PathPoint s,g;if(!autoGoals(cm,opt.vehicle,s,g))throw std::runtime_error("没有足够的车辆安全直线段供自动演示选点");if(auto_goals||!has_start)start=s;if(auto_goals||!has_goal)goal=g;}
-      std::vector<PathPoint> points{start};points.insert(points.end(),via.begin(),via.end());points.push_back(goal);
-      plan=planWaypoints(cm,opt.vehicle,points,planner);
+      bool endpoints_ready=true;
+      if(auto_goals||!has_start||!has_goal) {
+        PathPoint s,g;
+        if(!autoGoals(cm,opt.vehicle,s,g)) {
+          endpoints_ready=false;plan.message="没有足够的车辆安全直线段供自动演示选点；代价地图已保留，可手动选点检查";
+        } else {if(auto_goals||!has_start)start=s;if(auto_goals||!has_goal)goal=g;}
+      }
+      if(endpoints_ready) {
+        std::vector<PathPoint> points{start};points.insert(points.end(),via.begin(),via.end());points.push_back(goal);
+        plan=planWaypoints(cm,opt.vehicle,points,planner);
+      }
     }else{plan.success=std::any_of(cm.lethal.begin(),cm.lethal.end(),[](uint8_t v){return v==0;});plan.message=plan.success?"代价地图构建完成，未请求路径规划":"建图结果没有经过验证的可通行地面";}
     std::cout<<"[7] "<<plan.message<<" 路径点 "<<plan.path.size()<<"\n";
     std::vector<PathPoint> display=plan.path;

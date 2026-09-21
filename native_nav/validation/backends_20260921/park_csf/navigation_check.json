@@ -1,0 +1,15 @@
+{
+  "backend": "csf",
+  "parameters": {
+    "resolution": 0.5,
+    "threshold": 0.12,
+    "rigidness": 2,
+    "iterations": 500,
+    "slope_smoothing": true
+  },
+  "success": true,
+  "fallback": false,
+  "points": 9,
+  "length": 21.7,
+  "message": "Hybrid A* 曲率路径规划成功"
+}

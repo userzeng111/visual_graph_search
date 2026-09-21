@@ -1,7 +1,10 @@
 #include "pcdnav/core.hpp"
 #include <filesystem>
 #include <fstream>
+#include <cstdint>
+#include <cstring>
 #include <iomanip>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -88,6 +91,18 @@ static size_t markedCells(const std::vector<uint8_t>& values) {
   return static_cast<size_t>(std::count_if(values.begin(), values.end(),
       [](uint8_t value) { return value != 0; }));
 }
+// 显式按小端序写入 IEEE 754 二进制位，NaN 负载保持原样，供逐格来源核查。
+static void writeFloat64LittleEndian(std::ofstream& f,const std::vector<double>& values) {
+  static_assert(sizeof(double)==sizeof(std::uint64_t)&&std::numeric_limits<double>::is_iec559,
+                "terrain_height.bin 需要 IEEE 754 float64");
+  for(const double value:values) {
+    std::uint64_t bits=0;
+    std::memcpy(&bits,&value,sizeof(bits));
+    std::uint8_t bytes[sizeof(bits)];
+    for(size_t i=0;i<sizeof(bits);++i) bytes[i]=static_cast<std::uint8_t>(bits>>(8U*i));
+    f.write(reinterpret_cast<const char*>(bytes),static_cast<std::streamsize>(sizeof(bytes)));
+  }
+}
 bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& ground,
                  const DebugStages& stages,const PipelineOptions& options,
                  const std::string& directory,std::string& error) {
@@ -97,6 +112,28 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
         {"region.raw",&cm.region},{"base_region.raw",&cm.base_region},{"lethal.raw",&cm.lethal},{"inflated.raw",&cm.inflated},{"layer_mask.raw",&cm.layer_mask},{"unclassified.raw",&cm.unclassified},{"occupied.raw",&cm.occupied}}) {
       auto f=output(dir/item.first);
       f.write(reinterpret_cast<const char*>(item.second->data()),static_cast<std::streamsize>(item.second->size()));f.close();
+    }
+    if(cm.ground_model_cell.size()!=cm.region.size()||cm.ground_evidence.size()!=cm.region.size()) {
+      throw std::runtime_error("地面来源图层尺寸无效");
+    }
+    // 外部后端的观测掩码独立于当前Costmap的规划格；有限模型高程不能据此伪造地面观测。
+    size_t terrain_cells=0,terrain_observed_cells=0;
+    if(ground.terrain) {
+      const auto& terrain=*ground.terrain;
+      if(terrain.rows<=0||terrain.cols<=0||terrain.resolution<=0||
+         terrain.height.size()!=static_cast<size_t>(terrain.rows)*static_cast<size_t>(terrain.cols)||
+         terrain.observed.size()!=terrain.height.size()) {
+        throw std::runtime_error("后端地面模型尺寸或观测掩码无效");
+      }
+      terrain_cells=terrain.height.size();
+      terrain_observed_cells=markedCells(terrain.observed);
+      auto terrain_output=output(dir/"terrain_observed.raw");
+      terrain_output.write(reinterpret_cast<const char*>(terrain.observed.data()),
+                           static_cast<std::streamsize>(terrain.observed.size()));
+      terrain_output.close();
+      auto height_output=output(dir/"terrain_height.bin");
+      writeFloat64LittleEndian(height_output,terrain.height);
+      height_output.close();
     }
     // 净空来源：0未知，1原地面开放，2原有限顶面，3推断开放，4推断有限。
     std::vector<uint8_t> ceiling_known(cm.ceiling_z.size()),completion_kind(cm.ceiling_z.size(),0);
@@ -118,7 +155,8 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
       if(i)f<<',';
       f<<"{\"index\":"<<index<<",\"kind\":"<<static_cast<int>(record.kind)<<",\"source_cells\":[";
       for(size_t j=0;j<record.source_cells.size();++j){if(j)f<<',';f<<record.source_cells[j];}
-      f<<"],\"source_patch\":"<<record.source_patch<<",\"source_surface\":"<<record.source_surface<<",\"observed_point\":";
+      f<<"],\"source_patch\":"<<record.source_patch<<",\"source_surface\":"<<record.source_surface
+       <<",\"source_model_cell\":"<<record.source_model_cell<<",\"observed_point\":";
       if(std::all_of(record.observed_point.begin(),record.observed_point.end(),[](double v){return std::isfinite(v);}))
         f<<'['<<record.observed_point[0]<<','<<record.observed_point[1]<<','<<record.observed_point[2]<<']';
       else f<<"null";
@@ -146,6 +184,13 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
           patch.local_surfaces.begin(),patch.local_surfaces.end(),
           [](const LocalSurface& surface){return surface.plane.valid;}));
     }
+    const std::string backend_id=ground.backend_id.empty()?options.ground_backend:ground.backend_id;
+    const std::string backend_label=ground.backend_label.empty()?backend_id:ground.backend_label;
+    const std::string ground_model=backend_id=="local"
+        ? "粗 RANSAC 种子与区域生长保留局部高程；补全记录区分真实点回收和有界缺口推断，净空推断单独标记；ground_surface=-1表示粗种子来源"
+        : backend_id=="grid_map"
+            ? "grid_map 原生高程模型；terrain_observed.raw 标记原始点支撑，有限模型值本身不代表可通行地面"
+            : "CSF 原生布料地形模型；terrain_observed.raw 标记原始点支撑，模拟面未观测处不代表可通行地面";
     f=output(dir/"meta.json");
     f<<"{\"schema_version\":2,\"rows\":"<<cm.rows<<",\"cols\":"<<cm.cols<<",\"resolution\":"<<cm.resolution
      <<",\"origin_x\":"<<cm.origin_x<<",\"origin_y\":"<<cm.origin_y<<",\"path_count\":"<<plan.path.size()
@@ -155,9 +200,25 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
      <<",\"ground_voxel\":"<<options.ground.voxel_xy<<",\"ground_classification_threshold\":"<<options.ground.classification_threshold
      <<",\"ground_inlier_threshold\":"<<options.ground.inlier_threshold<<",\"inflation_enabled\":"<<(options.enable_inflation?"true":"false")
      <<",\"voxel_size\":"<<options.voxel_size<<",\"terrain_limits_enabled\":"<<(options.enable_terrain_limits?"true":"false")
-     <<",\"obstacle_ground_radius\":"<<options.obstacle_ground_radius
-     <<",\"ground_support_radius\":"<<options.ground.support_radius
-     <<",\"low_layer_points\":"<<cloudSize(cm.low_points)<<",\"body_layer_points\":"<<cloudSize(cm.body_points)
+      <<",\"obstacle_ground_radius\":"<<options.obstacle_ground_radius
+      <<",\"ground_support_radius\":"<<options.ground.support_radius
+      <<",\"backend_id\":"<<quoted(backend_id)<<",\"backend_label\":"<<quoted(backend_label)
+      <<",\"backend_revision\":"<<quoted(ground.backend_revision)
+      <<",\"backend_parameters\":{";
+    if(backend_id=="grid_map") {
+      f<<"\"cluster_tolerance\":"<<options.grid_cluster_tolerance
+       <<",\"min_cluster_points\":"<<options.grid_min_cluster_points;
+    } else if(backend_id=="csf") {
+      f<<"\"resolution\":"<<options.csf_resolution<<",\"threshold\":"<<options.csf_threshold
+       <<",\"rigidness\":"<<options.csf_rigidness<<",\"iterations\":"<<options.csf_iterations
+       <<",\"slope_smoothing\":"<<(options.csf_slope_smoothing?"true":"false");
+    } else {
+      f<<"\"voxel_xy\":"<<options.ground.voxel_xy<<",\"inlier_threshold\":"<<options.ground.inlier_threshold
+       <<",\"classification_threshold\":"<<options.ground.classification_threshold
+       <<",\"support_radius\":"<<options.ground.support_radius;
+    }
+    f<<'}'
+      <<",\"low_layer_points\":"<<cloudSize(cm.low_points)<<",\"body_layer_points\":"<<cloudSize(cm.body_points)
      <<",\"high_layer_points\":"<<cloudSize(cm.high_points)<<",\"unclassified_layer_points\":"<<cloudSize(cm.unclassified_points)
      <<",\"normalized_ground_points\":"<<cloudSize(cm.normalized_ground_points)
      <<",\"removed_ghost_points\":"<<cloudSize(cm.removed_ghost_points)
@@ -165,16 +226,31 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
      <<",\"recovered_ground_patches\":"<<recovered_ground_patches
      <<",\"local_surface_cells\":"<<local_surface_cells
      <<",\"ground_completion_enabled\":"<<(options.enable_ground_completion?"true":"false")
-     <<",\"ground_completion_cells\":"<<cm.ground_completions.size()<<",\"ground_recovered_cells\":"<<recovered_cells
-     <<",\"ground_inferred_cells\":"<<inferred_cells
-     <<",\"ground_model\":"<<quoted("粗 RANSAC 种子与区域生长保留局部高程；补全记录区分真实点回收和有界缺口推断，净空推断单独标记；ground_surface=-1表示粗种子来源")
-     <<",\"vehicle_height\":"<<options.vehicle.height<<",\"headroom\":"<<options.vehicle.headroom<<",\"has_debug_stages\":true"
+      <<",\"ground_completion_cells\":"<<cm.ground_completions.size()<<",\"ground_recovered_cells\":"<<recovered_cells
+      <<",\"ground_inferred_cells\":"<<inferred_cells
+      <<",\"ground_model\":"<<quoted(ground_model)<<",\"model_points\":"<<cloudSize(ground.model_points)
+      <<",\"ground_source_encoding\":"<<quoted(backend_id=="local"?"ground_patch/ground_surface 为局部平面来源":"ground_patch=-1 表示非局部RANSAC；terrain_observed.raw 为原始点支撑")
+      <<",\"ground_evidence_encoding\":"<<quoted("0无地面；1同格且同来源的观测模型；2有限邻域模型支撑或经审核的真实点回收（具体回收点见ground_completions）；3封闭小孔推断")
+      <<",\"terrain_cells\":"<<terrain_cells<<",\"terrain_observed_cells\":"<<terrain_observed_cells;
+    if(ground.terrain) {
+      const auto& terrain=*ground.terrain;
+      f<<",\"terrain_geometry\":{\"rows\":"<<terrain.rows<<",\"cols\":"<<terrain.cols
+        <<",\"origin_x\":"<<terrain.origin_x<<",\"origin_y\":"<<terrain.origin_y
+        <<",\"resolution\":"<<terrain.resolution<<'}'
+        <<",\"terrain_height_encoding\":{\"file\":\"terrain_height.bin\",\"scalar\":\"float64\",\"byte_order\":\"little-endian\",\"layout\":\"row-major\",\"nan\":\"preserved\"}";
+    } else f<<",\"terrain_geometry\":null,\"terrain_height_encoding\":null";
+    f
+      <<",\"vehicle_height\":"<<options.vehicle.height<<",\"headroom\":"<<options.vehicle.headroom<<",\"has_debug_stages\":true"
      <<",\"ground_z\":[";
     for(size_t i=0;i<cm.ground_z.size();++i){if(i)f<<',';number(f,cm.ground_z[i]);}
     f<<"],\"ground_patch\":[";
     for(size_t i=0;i<cm.ground_patch.size();++i){if(i)f<<',';f<<cm.ground_patch[i];}
     f<<"],\"ground_surface\":[";
     for(size_t i=0;i<cm.ground_surface.size();++i){if(i)f<<',';f<<cm.ground_surface[i];}
+    f<<"],\"ground_model_cell\":[";
+    for(size_t i=0;i<cm.ground_model_cell.size();++i){if(i)f<<',';f<<cm.ground_model_cell[i];}
+    f<<"],\"ground_evidence\":[";
+    for(size_t i=0;i<cm.ground_evidence.size();++i){if(i)f<<',';f<<static_cast<int>(cm.ground_evidence[i]);}
     f<<"],\"reference_ground_z\":[";
     for(size_t i=0;i<cm.reference_ground_z.size();++i){if(i)f<<',';number(f,cm.reference_ground_z[i]);}
     f<<"],\"ceiling_z\":[";
@@ -215,6 +291,7 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     xyz(stages.filtered,dir/"stage_filtered.xyz");xyz(stages.rejected,dir/"stage_rejected.xyz");
     xyz(stages.candidates,dir/"stage_candidates.xyz");xyz(stages.ground,dir/"stage_ground.xyz");
     xyz(stages.obstacles,dir/"stage_obstacles.xyz");xyz(stages.relative,dir/"stage_relative.xyz");
+    xyz(ground.model_points,dir/"stage_model.xyz");
     xyz(cm.low_points,dir/"layer_low.xyz");xyz(cm.body_points,dir/"layer_body.xyz");
     xyz(cm.high_points,dir/"layer_high.xyz");xyz(cm.unclassified_points,dir/"layer_unclassified.xyz");
     xyz(cm.normalized_ground_points,dir/"layer_normalized_ground.xyz");

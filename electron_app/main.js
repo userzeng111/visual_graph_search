@@ -232,6 +232,32 @@ function readExport(exportDir) {
   };
 }
 
+// 原生算法输出不含车辆代价地图的栅格与路径文件，只读取其独立元数据。
+function readNativeExport(exportDir) {
+  const meta = JSON.parse(fs.readFileSync(path.join(exportDir, 'native_meta.json'), 'utf8'));
+  if (!meta || typeof meta !== 'object' || meta.schema_version !== 1 || meta.mode !== 'native_output' ||
+      !['grid_map', 'csf'].includes(meta.backend_id) ||
+      typeof meta.backend_label !== 'string' || !meta.backend_label.trim() ||
+      typeof meta.backend_revision !== 'string' || !/^[0-9a-f]{40}$/.test(meta.backend_revision)) {
+    throw new Error('原生算法输出元数据无效，请重新运行原生输出');
+  }
+  const expectedStages = meta.backend_id === 'grid_map'
+    ? ['raw', 'terrain']
+    : ['raw', 'terrain', 'segmentation', 'ground', 'obstacles'];
+  if (!Array.isArray(meta.stages) || meta.stages.length !== expectedStages.length ||
+      meta.stages.some((stage, index) => stage !== expectedStages[index])) {
+    throw new Error('原生算法输出阶段清单无效，请重新运行原生输出');
+  }
+  if (!meta.parameters || typeof meta.parameters !== 'object' || Array.isArray(meta.parameters)) {
+    throw new Error('原生算法输出后端参数无效，请重新运行原生输出');
+  }
+  return {
+    // 渲染层沿用后端参数摘要字段，但源数据始终保留 native_meta 的 parameters。
+    meta: { ...meta, backend_parameters: meta.parameters },
+    stages: expectedStages,
+  };
+}
+
 let running = false;
 let lastExport = null;
 let activeViewer = null;
@@ -562,11 +588,21 @@ ipcMain.handle('vtk-command', async (_event, command) => {
 ipcMain.handle('run-pipeline', async (event, options) => {
   if (running) return { ok: false, log: '已有任务正在运行，请先完成当前任务。' };
   if (!options || typeof options !== 'object') return { ok: false, log: '运行参数无效' };
-  let signature;
-  try { signature = mapSignature(options); }
-  catch (error) { return { ok: false, log: error.message }; }
+  const nativeOutput = options.nativeOutput === true;
+  let signature = null;
+  if (nativeOutput) {
+    if (typeof options.pcd !== 'string' || !options.pcd.trim()) {
+      return { ok: false, log: '原生算法输出需要选择 PCD 文件' };
+    }
+    if (!['grid_map', 'csf'].includes(options.groundBackend)) {
+      return { ok: false, log: '原生算法输出仅支持 grid_map 或 csf 后端' };
+    }
+  } else {
+    try { signature = mapSignature(options); }
+    catch (error) { return { ok: false, log: error.message }; }
+  }
   const current = activeViewer;
-  if (!options.costmapOnly && !options.autoGoals && !options.inspect &&
+  if (!nativeOutput && !options.costmapOnly && !options.autoGoals && !options.inspect &&
       options.start && options.goal && isActiveViewer(current) && current.ready &&
       current.navSupported && current.sender === event.sender && current.mapSignature === signature) {
     running = true;
@@ -595,52 +631,57 @@ ipcMain.handle('run-pipeline', async (event, options) => {
   closeActiveViewer();
   lastExport = null;
   const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcdnav-'));
-  const embeddedView = options.embeddedView === true || options.debugVtk === true;
-  const argv = ['--pcd', options.pcd, '--export-dir', exportDir,
-                '--save-png', path.join(exportDir, 'costmap.png')];
-  if (embeddedView) argv.push('--embedded-view');
+  const embeddedView = nativeOutput || options.embeddedView === true || options.debugVtk === true;
   const groundBackend = options.groundBackend === undefined ? 'local' : options.groundBackend;
-  argv.push('--ground-backend', groundBackend);
-  if (options.resolution) argv.push('--resolution', String(options.resolution));
-  if (options.voxel) argv.push('--voxel', String(options.voxel));
-  if (options.terrainLimits) argv.push('--terrain-limits');
-  if (options.groundCompletion === false) argv.push('--no-ground-completion');
-  if (options.obstacleGroundRadius) argv.push('--obstacle-ground-radius', String(options.obstacleGroundRadius));
-  if (options.noiseRadius) argv.push('--noise-radius', String(options.noiseRadius));
-  if (options.noiseNeighbors) argv.push('--noise-min-neighbors', String(options.noiseNeighbors));
-  if (options.groundClassify) argv.push('--ground-classify', String(options.groundClassify));
-  if (options.minInlierRatio) argv.push('--min-inlier-ratio', String(options.minInlierRatio));
-  if (options.minCoverageRatio) argv.push('--min-coverage-ratio', String(options.minCoverageRatio));
-  if (options.groundClusterTolerance) argv.push('--ground-cluster-tolerance', String(options.groundClusterTolerance));
-  if (groundBackend === 'grid_map') {
-    if (options.gridClusterTolerance) argv.push('--grid-cluster-tolerance', String(options.gridClusterTolerance));
-    if (options.gridMinClusterPoints) argv.push('--grid-min-cluster-points', String(options.gridMinClusterPoints));
+  const argv = nativeOutput
+    ? ['--native-output', '--ground-backend', groundBackend, '--pcd', options.pcd,
+      '--export-dir', exportDir, '--embedded-view']
+    : ['--pcd', options.pcd, '--export-dir', exportDir,
+      '--save-png', path.join(exportDir, 'costmap.png')];
+  if (!nativeOutput) {
+    if (embeddedView) argv.push('--embedded-view');
+    argv.push('--ground-backend', groundBackend);
+    if (options.resolution) argv.push('--resolution', String(options.resolution));
+    if (options.voxel) argv.push('--voxel', String(options.voxel));
+    if (options.terrainLimits) argv.push('--terrain-limits');
+    if (options.groundCompletion === false) argv.push('--no-ground-completion');
+    if (options.obstacleGroundRadius) argv.push('--obstacle-ground-radius', String(options.obstacleGroundRadius));
+    if (options.noiseRadius) argv.push('--noise-radius', String(options.noiseRadius));
+    if (options.noiseNeighbors) argv.push('--noise-min-neighbors', String(options.noiseNeighbors));
+    if (options.groundClassify) argv.push('--ground-classify', String(options.groundClassify));
+    if (options.minInlierRatio) argv.push('--min-inlier-ratio', String(options.minInlierRatio));
+    if (options.minCoverageRatio) argv.push('--min-coverage-ratio', String(options.minCoverageRatio));
+    if (options.groundClusterTolerance) argv.push('--ground-cluster-tolerance', String(options.groundClusterTolerance));
+    if (groundBackend === 'grid_map') {
+      if (options.gridClusterTolerance) argv.push('--grid-cluster-tolerance', String(options.gridClusterTolerance));
+      if (options.gridMinClusterPoints) argv.push('--grid-min-cluster-points', String(options.gridMinClusterPoints));
+    }
+    if (groundBackend === 'csf') {
+      if (options.csfResolution) argv.push('--csf-resolution', String(options.csfResolution));
+      if (options.csfThreshold) argv.push('--csf-threshold', String(options.csfThreshold));
+      if (options.csfRigidness) argv.push('--csf-rigidness', String(options.csfRigidness));
+      if (options.csfIterations) argv.push('--csf-iterations', String(options.csfIterations));
+      if (options.csfSlopeSmoothing === false) argv.push('--csf-no-slope-smoothing');
+    }
+    if (options.start) argv.push('--start', options.start);
+    if (options.goal) argv.push('--goal', options.goal);
+    if (options.vehicle) argv.push('--vehicle', options.vehicle);
+    if (options.groundVoxel) argv.push('--ground-voxel', String(options.groundVoxel));
+    if (options.groundInlier) argv.push('--ground-inlier', String(options.groundInlier));
+    if (options.supportRadius) argv.push('--support-radius', String(options.supportRadius));
+    if (options.maxStep) argv.push('--max-step', String(options.maxStep));
+    if (options.radius) argv.push('--min-turn-radius', String(options.radius));
+    if (options.margin !== undefined && options.margin !== '') argv.push('--safety-margin', String(options.margin));
+    if (options.planner) argv.push('--planner', options.planner);
+    if (options.allowReverse) argv.push('--allow-reverse');
+    if (options.noSmooth) argv.push('--no-smooth');
+    if (options.inflate) argv.push('--inflate');
+    if (options.autoGoals) argv.push('--auto-goals');
+    if (options.costmapOnly) argv.push('--costmap-only');
+    for (const via of options.via || []) argv.push('--via', String(via));
+    if (options.inspect) argv.push('--inspect', options.inspect);
+    if (options.roi) argv.push('--roi', options.roi);
   }
-  if (groundBackend === 'csf') {
-    if (options.csfResolution) argv.push('--csf-resolution', String(options.csfResolution));
-    if (options.csfThreshold) argv.push('--csf-threshold', String(options.csfThreshold));
-    if (options.csfRigidness) argv.push('--csf-rigidness', String(options.csfRigidness));
-    if (options.csfIterations) argv.push('--csf-iterations', String(options.csfIterations));
-    if (options.csfSlopeSmoothing === false) argv.push('--csf-no-slope-smoothing');
-  }
-  if (options.start) argv.push('--start', options.start);
-  if (options.goal) argv.push('--goal', options.goal);
-  if (options.vehicle) argv.push('--vehicle', options.vehicle);
-  if (options.groundVoxel) argv.push('--ground-voxel', String(options.groundVoxel));
-  if (options.groundInlier) argv.push('--ground-inlier', String(options.groundInlier));
-  if (options.supportRadius) argv.push('--support-radius', String(options.supportRadius));
-  if (options.maxStep) argv.push('--max-step', String(options.maxStep));
-  if (options.radius) argv.push('--min-turn-radius', String(options.radius));
-  if (options.margin !== undefined && options.margin !== '') argv.push('--safety-margin', String(options.margin));
-  if (options.planner) argv.push('--planner', options.planner);
-  if (options.allowReverse) argv.push('--allow-reverse');
-  if (options.noSmooth) argv.push('--no-smooth');
-  if (options.inflate) argv.push('--inflate');
-  if (options.autoGoals) argv.push('--auto-goals');
-  if (options.costmapOnly) argv.push('--costmap-only');
-  for (const via of options.via || []) argv.push('--via', String(via));
-  if (options.inspect) argv.push('--inspect', options.inspect);
-  if (options.roi) argv.push('--roi', options.roi);
 
   const env = { ...process.env };
   const pclRoot = env.PCDNAV_PCL_ROOT || 'D:\\DevTools\\PCL 1.12.1';
@@ -686,8 +727,12 @@ ipcMain.handle('run-pipeline', async (event, options) => {
         frameAck: null,
         navAck: null,
         navSupported: false,
+        nativeOutput,
+        nativeReady: false,
+        vtkReady: false,
         mapSignature: signature,
         exported: null,
+        native: null,
         commandTail: Promise.resolve(),
       };
       if (embeddedView) activeViewer = viewer;
@@ -725,8 +770,29 @@ ipcMain.handle('run-pipeline', async (event, options) => {
           settle({ ok: false, log, exportDir, payload: null, stages: null });
         }
       };
+      const activateNativeViewer = () => {
+        if (!isActiveViewer(viewer) || viewer.ready || !viewer.nativeReady || !viewer.vtkReady) return;
+        viewer.ready = true;
+        try {
+          const native = readNativeExport(exportDir);
+          viewer.native = native;
+          viewer.payloadReady = true;
+          if (fs.existsSync(path.join(exportDir, 'vtk_frame.png'))) lastExport = exportDir;
+          settle({ ok: true, code: null, log, exportDir, nativeOutput: true,
+            nativeMeta: native.meta, nativeStages: native.stages, payload: null, stages: null });
+          void publishLatestFrame(viewer);
+        } catch (error) {
+          appendLog(`\n[原生输出读取失败] ${error}`);
+          closeViewer(viewer);
+          settle({ ok: false, log, exportDir, nativeOutput: true, payload: null, stages: null });
+        }
+      };
       const handleOutputLine = (line) => {
-        if (line === '@@NAV_READY 1') { viewer.navSupported = true; return; }
+        if (line === '@@NAV_READY 1') {
+          if (viewer.nativeOutput) appendLog('[协议错误] 原生算法输出不应启用车辆规划\n');
+          else viewer.navSupported = true;
+          return;
+        }
         const navigation = /^@@NAV_RESULT (\d+) (.*)$/.exec(line);
         if (navigation) {
           const ack = viewer.navAck;
@@ -743,8 +809,18 @@ ipcMain.handle('run-pipeline', async (event, options) => {
           }
           return;
         }
+        if (line === '@@NATIVE_READY') {
+          if (!viewer.nativeOutput) appendLog('[协议错误] 代价地图会话不应输出原生结果标记\n');
+          else {
+            viewer.nativeReady = true;
+            activateNativeViewer();
+          }
+          return;
+        }
         if (line === '@@VTK_READY') {
-          activateEmbeddedViewer();
+          viewer.vtkReady = true;
+          if (viewer.nativeOutput) activateNativeViewer();
+          else activateEmbeddedViewer();
           return;
         }
         const frame = /^@@VTK_FRAME\s+(\d+)$/.exec(line);

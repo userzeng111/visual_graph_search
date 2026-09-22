@@ -39,6 +39,24 @@ function writeExport(exportDir, includeLayerMask, normalHigh = false) {
   fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('初始帧'));
 }
 
+function writeNativeExport(exportDir, backend) {
+  fs.mkdirSync(exportDir, { recursive: true });
+  const stages = backend === 'grid_map' ? ['raw', 'terrain'] : ['raw', 'terrain', 'segmentation', 'ground', 'obstacles'];
+  const parameters = backend === 'grid_map'
+    ? { source: 'grid_map_pcl 官方 YAML 默认值', cluster_tolerance: .3, cluster_min_points: 2 }
+    : { source: 'CSF C++ 构造函数默认值', cloth_resolution: .5, class_threshold: .5,
+      rigidness: 3, iterations: 500, slope_smoothing: false };
+  fs.writeFileSync(path.join(exportDir, 'native_meta.json'), JSON.stringify({
+    schema_version: 1, mode: 'native_output', backend_id: backend,
+    backend_label: backend === 'grid_map' ? 'grid_map 原生栅格聚类高程' : 'CSF 原生布料模拟',
+    backend_revision: backend === 'grid_map'
+      ? 'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4'
+      : 'd5952dade8011136a40544d78d970c8c959a10ba',
+    stages, parameters,
+  }));
+  fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('原生初始帧'));
+}
+
 class MockChild extends EventEmitter {
   constructor(exportDir) {
     super();
@@ -145,7 +163,10 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
   };
   const spawn = (_executable, argv, options) => {
     const exportDir = argv[argv.indexOf('--export-dir') + 1];
-    writeExport(exportDir, includeLayerMask, normalHigh);
+    const nativeOutput = argv.includes('--native-output');
+    const backend = argv[argv.indexOf('--ground-backend') + 1];
+    if (nativeOutput) writeNativeExport(exportDir, backend);
+    else writeExport(exportDir, includeLayerMask, normalHigh);
     if (missingInitialFrame) fs.rmSync(path.join(exportDir, 'vtk_frame.png'));
     const child = new MockChild(exportDir);
     child.argv = argv;
@@ -153,7 +174,9 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     children.push(child);
     process.nextTick(() => {
       if (exitBeforeReady !== null) { child.close(exitBeforeReady); return; }
-      child.stdout.write('准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
+      child.stdout.write(nativeOutput
+        ? '原生准备完成\n@@VTK_FRAME 0\n@@NATIVE_READY\n@@VTK_READY\n@@VTK_FRAME 1\n'
+        : '准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
     });
     return child;
   };
@@ -177,7 +200,8 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
   vm.runInContext(source, context, { filename: 'main.js' });
   return { handlers, children, lifecycle, app: electron.app,
     startWindow() { ready(); return windows.at(-1); },
-    readExport: vm.runInContext('readExport', context) };
+    readExport: vm.runInContext('readExport', context),
+    readNativeExport: vm.runInContext('readNativeExport', context) };
 }
 
 function sender() {
@@ -268,7 +292,7 @@ async function run() {
     assert(failureWindow.isDestroyed());
     assert(liveChild.commands.includes('close'), '最终关闭后应清理原生会话');
 
-    const { handlers, children, readExport } = makeHarness();
+    const { handlers, children, readExport, readNativeExport } = makeHarness();
     const runPipeline = handlers.get('run-pipeline');
     const vtkCommand = handlers.get('vtk-command');
     assert.ok(runPipeline && vtkCommand, 'main.js 必须注册运行与 VTK 命令处理器');
@@ -314,6 +338,15 @@ async function run() {
     completionRecords[0].index = 2;
     fs.writeFileSync(path.join(completionDir, 'ground_completion.json'), JSON.stringify(completionRecords));
     assert.throws(() => readExport(completionDir), /补全记录/, '越界补全记录必须拒绝');
+
+    const nativeMetaDir = path.join(temporary, 'native-meta');
+    writeNativeExport(nativeMetaDir, 'csf');
+    assert.deepStrictEqual(Array.from(readNativeExport(nativeMetaDir).stages),
+      ['raw', 'terrain', 'segmentation', 'ground', 'obstacles'], 'CSF 原生阶段必须完整并保持固定顺序');
+    const invalidNativeMeta = JSON.parse(fs.readFileSync(path.join(nativeMetaDir, 'native_meta.json'), 'utf8'));
+    invalidNativeMeta.stages = ['raw', 'costmap'];
+    fs.writeFileSync(path.join(nativeMetaDir, 'native_meta.json'), JSON.stringify(invalidNativeMeta));
+    assert.throws(() => readNativeExport(nativeMetaDir), /阶段清单/, '原生元数据不能伪造代价地图阶段');
 
     for (const key of ['Path', 'PATH']) {
       const harness = makeHarness(false, true, false, {
@@ -449,6 +482,37 @@ async function run() {
       ...csfOptions, costmapOnly: false, csfSlopeSmoothing: true, start: '0,0', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
     });
     assert(csfSlopeChanged.requiresRebuild, 'CSF 坡面后处理变化必须使地图会话失效');
+
+    const nativeHarness = makeHarness();
+    const nativeOwner = sender();
+    const nativeResult = await nativeHarness.handlers.get('run-pipeline')({ sender: nativeOwner }, {
+      nativeOutput: true, embeddedView: true, pcd: 'native-grid.pcd', groundBackend: 'grid_map',
+      // 下列项目参数必须被主进程忽略，不能写入原生 CLI。
+      roi: '1,2,3,4', vehicle: '8,3,3,1', gridClusterTolerance: '.18', gridMinClusterPoints: '9',
+      csfResolution: '.4', start: '1,2', goal: '3,4', planner: 'hybrid',
+    });
+    assert(nativeResult.ok && nativeResult.nativeOutput && nativeResult.payload === null,
+      '原生输出必须作为独立会话返回，不能伪装成代价地图载荷');
+    assert.deepStrictEqual(Array.from(nativeResult.nativeStages), ['raw', 'terrain'], 'grid_map 原生输出只能提供原始点云与高程模型阶段');
+    const nativeChild = nativeHarness.children[0];
+    assert.deepStrictEqual(Array.from(nativeChild.argv), [
+      '--native-output', '--ground-backend', 'grid_map', '--pcd', 'native-grid.pcd',
+      '--export-dir', nativeChild.argv[6], '--embedded-view',
+    ], '原生 CLI 只能接收协议要求的官方默认参数');
+    assert(!nativeChild.argv.some((arg) => ['--save-png', '--roi', '--vehicle', '--start', '--goal', '--planner',
+      '--grid-cluster-tolerance', '--grid-min-cluster-points', '--csf-resolution'].includes(arg)),
+    '原生 CLI 不得混入任何项目代价图、ROI、车辆或规划参数');
+    await waitFor(() => nativeOwner.events.some((event) => event.channel === 'vtk-frame'),
+      '原生 VTK 在 NATIVE/VTK READY 前到达的帧必须在会话激活后补发');
+    const nativeVtk = await nativeHarness.handlers.get('vtk-command')({ sender: nativeOwner },
+      'view terrain 255 3 640 480');
+    assert(nativeVtk.ok, '原生会话必须支持既有 VTK 视图命令');
+    const nativeCheck = await nativeHarness.handlers.get('check-waypoints')({ sender: nativeOwner }, {
+      pcd: 'native-grid.pcd', groundBackend: 'grid_map', start: '1,2', vehicle: '2,1,1.5,.5', margin: '.2', radius: '4',
+    });
+    assert(!nativeCheck.ok && nativeCheck.requiresRebuild && !nativeChild.commands.some((command) => command.startsWith('check ')),
+      '原生会话不得启动整车预检或路径规划');
+    await nativeHarness.handlers.get('vtk-command')({ sender: nativeOwner }, 'close');
 
     const changeHarness = makeHarness();
     const owner = sender();

@@ -12,6 +12,7 @@
     .actions button { width:auto; margin:0; padding:10px 18px; font-weight:600; }
     .backend-select { display:flex; align-items:center; gap:6px; color:#b0bfd0; font-size:12px; }
     .backend-select select { width:auto; margin:0; min-width:130px; }
+    .native-output-hint { color:#e8c897; font-size:11px; }
     .wrap { display:flex; flex:1; min-height:0; }
     .side { width:304px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; border-right:1px solid #2a3342; }
     .main { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
@@ -60,6 +61,7 @@
     #stageSel { width:auto; max-width:100%; margin:0; }
     .vtk-layers { padding:6px 12px; background:#161b24; border-bottom:1px solid #2a3342; display:flex; flex-wrap:wrap; gap:6px 10px; flex-shrink:0; }
     .vtk-layers label { display:flex; gap:4px; align-items:center; white-space:nowrap; }
+    .vtk-layers label[hidden] { display:none; }
     .vtk-layers input { width:auto; margin:0; }
     @media (max-width:1050px) { .side { width:280px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
   </style>
@@ -76,6 +78,8 @@
       </select>
     </label>
     <button class="ghost" id="btnBuild">构建代价地图</button>
+    <button class="ghost" id="btnNativeOutput">查看原生算法输出</button>
+    <span class="native-output-hint">原生输出固定官方默认 · 非车辆代价地图</span>
     <button class="primary" id="btnRun">开始路径规划</button>
   </div>
 </header>
@@ -87,6 +91,7 @@
     <input id="pcd" readonly placeholder="选择 .pcd" />
     <div id="mapName" style="font-size:13px;overflow-wrap:anywhere;margin-bottom:6px">尚未选择地图</div>
     <button id="btnPick">选择 PCD 文件</button>
+    <div class="hint">“查看原生算法输出”仅适用于 grid_map/CSF：完整原始 PCD、第三方官方默认参数；不使用本项目去噪、局部范围、车辆参数或路径点，也不会构建代价地图。</div>
     </section>
     <section class="section">
     <h2>2 · 路径点</h2>

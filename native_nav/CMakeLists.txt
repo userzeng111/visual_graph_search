@@ -7,6 +7,7 @@ add_subdirectory(third_party)
 add_library(pcdnav_core STATIC
     src/core.cpp
     src/ground_backends.cpp
+    src/native_output.cpp
     src/planner.cpp
     src/vtk_view.cpp
     src/export_ui.cpp
@@ -35,7 +36,7 @@ vtk_module_autoinit(
 
 include(CTest)
 if(BUILD_TESTING)
-  foreach(name ground planner adapter)
+  foreach(name ground planner adapter native_output)
     add_executable(test_${name} tests/test_${name}.cpp)
     target_link_libraries(test_${name} PRIVATE pcdnav_core)
     add_test(NAME ${name} COMMAND test_${name})

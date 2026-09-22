@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 namespace pcdnav {
+struct NativeOutput;
 using PointT=pcl::PointXYZ;
 using CloudT=pcl::PointCloud<PointT>;
 using CloudPtr=CloudT::Ptr;
@@ -217,6 +218,8 @@ struct VtkScene {
 };
 void showVtk(const VtkScene& scene,const std::string& title,const std::string& screenshot="",bool interactive=true);
 void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const PipelineOptions& options,const PlannerOptions& planner,const std::string& title,const std::string& frame_path);
+// 仅显示上游原生输出；不构建代价地图，也不提供车辆检查或路径规划。
+void showEmbeddedNativeVtk(const NativeOutput& output,const std::string& title,const std::string& frame_path);
 std::string waypointChecksJson(const std::vector<WaypointCheck>& checks);
 std::string planResultJson(const PlanResult& plan);
 bool exportPlanForUi(const PlanResult& plan,const std::string& directory,std::string& error);

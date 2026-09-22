@@ -30,6 +30,19 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 
 主窗口普通手动点位通过嵌入式 C++ 会话预检和规划，修改车高/顶部余量或建图参数才重建。未指定朝向允许离散方向检查，显式朝向不变；候选位姿可放置不代表整段可达。`path.json` 保存路径和逐点检查，`ceiling_known.raw` 区分未知、开放和有限顶部；原始地图导出在同会话规划中不重写。
 
+## 开源算法原生输出
+
+在主窗口选择 `grid_map` 或 `CSF` 后使用原生输出操作，可直接检查算法原始结果。此模式固定采用对应上游版本的默认参数，不使用界面的车辆/定制建图参数，也不裁切输入 ROI。grid_map 导出原生高程栅格及 NaN 缺测；CSF 导出地面/非地面分类索引、对应点云和布料节点。仅排除算法不能处理的非有限坐标，并保留其原文件索引映射。
+
+```powershell
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --native-output --ground-backend grid_map --export-dir "native_nav\validation\native_grid_map"
+.\native_nav\run.ps1 --pcd "PCD\maps\lio_park_GlobalMap.pcd" --native-output --ground-backend csf --export-dir "native_nav\validation\native_csf"
+# 完整真实地图计算、同一区域截图及旋转/平移/缩放验证
+node native_nav/tests/check_native_output.js PCD/maps/lio_park_GlobalMap.pcd grid_map native_nav/validation/native_outputs_20260921/park_grid_map
+```
+
+`native_meta.json` 保存版本、实际默认参数、计数、输出文件及索引/矩阵布局说明。导出数据保留全量；显示点云可能抽样，局部相机核查不改变算法输入。原生高程/分类不含车辆致命、低障或高空语义，不能据此直接规划。现有“构建代价地图”仍走定制路线，原有 `03_model.png` 仅是适配后的模型阶段，不作为上游原生基线。
+
 ## 地图与高度语义
 
 真实 PCD 在主仓目录 `PCD/maps`。以下命令均从主项目根目录运行，使用 `PCD/maps`：

@@ -1,4 +1,6 @@
 #include "pcdnav/core.hpp"
+#include "pcdnav/native_output.hpp"
+#include <pcl/io/pcd_io.h>
 #include <chrono>
 #include <filesystem>
 #include <iostream>
@@ -32,6 +34,7 @@ static void usage() {
     <<"  --ground-voxel 6 --ground-inlier 0.12 --ground-classify 0.06\n"
     <<"  --min-inlier-ratio 0.5 --min-coverage-ratio 0.2 --ground-cluster-tolerance 0.4\n"
     <<"  --ground-backend local|grid_map|csf（默认 local）\n"
+    <<"  --native-output 原始完整PCD按开源默认参数输出高程/分割，不构建车辆代价地图\n"
     <<"  --grid-cluster-tolerance 0.15 --grid-min-cluster-points 2\n"
     <<"  --csf-resolution 0.5 --csf-threshold 0.12 --csf-rigidness 2 --csf-iterations 500\n"
     <<"  --csf-no-slope-smoothing 禁用 CSF 坡面后处理\n"
@@ -52,7 +55,7 @@ int main(int argc,char** argv) {
   try {
     PipelineOptions opt;PlannerOptions planner;
     std::string pcd,maps="PCD/maps",name,out,shots,png;
-    bool debug=false,embedded=false,auto_goals=false,cost_only=false,has_start=false,has_goal=false,has_inspect=false;
+    bool debug=false,embedded=false,auto_goals=false,cost_only=false,has_start=false,has_goal=false,has_inspect=false,native_output=false;
     PathPoint start,goal,inspect;std::vector<PathPoint> via;
     std::vector<double> roi;
     for(int i=1;i<argc;++i) {
@@ -65,6 +68,7 @@ int main(int argc,char** argv) {
       else if(a=="--mode"){auto m=next();if(m!="debug"&&m!="full")throw std::runtime_error("模式必须是 full 或 debug");debug=m=="debug";}
       else if(a=="--debug-vtk"||a=="--debug")debug=true;
       else if(a=="--embedded-view")embedded=true;
+      else if(a=="--native-output")native_output=true;
       else if(a=="--no-show"){} // 兼容离线入口，默认不弹窗；显式调试仍显示 VTK。
       else if(a=="--costmap-only")cost_only=true;
       else if(a=="--auto-goals")auto_goals=true;
@@ -127,12 +131,41 @@ int main(int argc,char** argv) {
     }
     if(embedded && out.empty())throw std::runtime_error("内嵌视图需要 --export-dir");
     if(embedded)debug=false;
+    if(native_output && (opt.ground_backend=="local" || !roi.empty() || auto_goals || has_start || has_goal || !via.empty() || has_inspect))
+      throw std::runtime_error("原生输出仅支持 grid_map 或 csf 的完整PCD，不接受ROI裁切、车辆检查或规划");
     auto t0=std::chrono::steady_clock::now();
     if(!shots.empty())fs::create_directories(fs::u8path(shots));
     auto stage=[&](const VtkScene& scene,const std::string& title,const std::string& file){
       if(debug||!shots.empty())showVtk(scene,title+" — "+fs::u8path(pcd).filename().u8string(),shots.empty()?"":(fs::u8path(shots)/file).u8string(),debug);
     };
-    DebugStages stages;stages.raw=loadPcd(pcd);
+    DebugStages stages;
+    if(native_output) {
+      stages.raw=CloudPtr(new CloudT);
+      if(pcl::io::loadPCDFile<PointT>(pcd,*stages.raw)<0 || stages.raw->empty())
+        throw std::runtime_error("无法读取原始PCD或点云为空："+pcd);
+    } else stages.raw=loadPcd(pcd);
+    if(native_output) {
+      std::cout<<"[原生] 原始点云 "<<stages.raw->size()<<"；采用固定上游默认参数，不执行项目预处理或代价地图转换\n";
+      const auto result=buildNativeOutput(stages.raw,opt.ground_backend);
+      if(!out.empty()) {exportNativeOutput(result,out);std::cout<<"原生结果保存在 "<<out<<"\n";}
+      VtkScene native_scene;native_scene.cloud=result.raw;
+      stage(native_scene,"原生输入：完整PCD","01_raw.png");
+      native_scene={};native_scene.cloud=result.model;
+      stage(native_scene,"原生模型："+result.backend_id,"02_native_model.png");
+      native_scene.top_view=true;
+      stage(native_scene,"原生模型俯视："+result.backend_id,"03_native_top.png");
+      if(result.backend_id=="csf") {
+        native_scene={};native_scene.highlight=result.ground;native_scene.rejected=result.obstacles;
+        stage(native_scene,"CSF 原生分类：绿=地面，红=非地面","04_native_segmentation.png");
+      }
+      if(!png.empty())showVtk(native_scene,"开源原生输出",png,false);
+      std::cout<<"原生构建耗时 "<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count()<<" ms\n";
+      if(embedded) {
+        std::cout<<"@@NATIVE_READY\n@@VTK_READY\n";
+        showEmbeddedNativeVtk(result,fs::u8path(pcd).filename().u8string(),(fs::u8path(out)/"vtk_frame.png").u8string());
+      }
+      return 0;
+    }
     if(!roi.empty()) {
       CloudPtr local(new CloudT);
       for(const auto& p:stages.raw->points)if(p.x>=roi[0]&&p.y>=roi[1]&&p.x<=roi[2]&&p.y<=roi[3])local->push_back(p);
@@ -169,7 +202,7 @@ int main(int argc,char** argv) {
       stage(scene,"3 局部体素与候选平面","03_patches.png");
     } else {
       scene.cloud=ground.model_points;
-      stage(scene,"3 "+ground.backend_label+"原生地面模型（模型不等于可通行）","03_model.png");
+      stage(scene,"3 "+ground.backend_label+"适配后的地面模型（模型不等于可通行）","03_model.png");
     }
     scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles;scene.patches=&ground.patches;stage(scene,"4 地面内点与非地面点","04_segmentation.png");
     scene={};scene.cloud=stages.relative;stage(scene,"5 非地面点相对高度（仅此图使用相对 Z）","05_relative.png");

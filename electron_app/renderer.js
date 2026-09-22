@@ -5,6 +5,7 @@ const cvDbg = $('cvDbg');
 
 let navView = null;
 let stages = null;
+let nativeView = null;
 let T = null;
 let running = false;
 let vtkBusy = false;
@@ -90,6 +91,41 @@ function updateGroundBackendControls() {
     element.hidden = element.dataset.groundBackend !== backend;
   });
   $('backendSettingsSummary').textContent = `当前后端参数 · ${groundBackends[backend]}`;
+  updateNativeOutputAvailability();
+}
+
+function updateNativeOutputAvailability() {
+  const button = $('btnNativeOutput');
+  if (!button) return;
+  const supported = ['grid_map', 'csf'].includes($('groundBackend').value);
+  button.disabled = !supported;
+  button.title = supported
+    ? '使用完整原始 PCD 与开源算法官方默认参数；不构建车辆代价地图，不使用当前项目参数、ROI 或路径点。'
+    : '原生算法输出仅支持 grid_map 或 CSF 后端';
+  for (const id of ['btnRun', 'btnAuto']) {
+    const planButton = $(id);
+    if (!planButton) continue;
+    planButton.disabled = !!nativeView;
+    planButton.title = nativeView ? '原生算法输出不含车辆代价地图，不能预检或规划' : '';
+  }
+  if ($('vtkTop')) {
+    $('vtkTop').disabled = !!nativeView;
+    $('vtkTop').hidden = !!nativeView;
+  }
+  updateNativeLayerControls();
+}
+
+function updateNativeLayerControls() {
+  const backend = nativeView?.meta?.backend_id;
+  document.querySelectorAll('[data-region]').forEach((input) => {
+    input.disabled = !!backend;
+    if (input.parentElement) input.parentElement.hidden = !!backend;
+  });
+  document.querySelectorAll('[data-overlay]').forEach((input) => {
+    const allowed = backend === 'csf' && ['1', '2'].includes(input.dataset.overlay);
+    input.disabled = !!backend && !allowed;
+    if (input.parentElement) input.parentElement.hidden = !!backend && !allowed;
+  });
 }
 
 function backendParameterSummary(id, parameters) {
@@ -107,7 +143,7 @@ function backendParameterSummary(id, parameters) {
   }
   if (id === 'grid_map') {
     const tolerance = number('cluster_tolerance');
-    const points = number('min_cluster_points');
+    const points = number('min_cluster_points') || number('cluster_min_points');
     const parts = [];
     if (tolerance) parts.push(`点簇 ${tolerance}m`);
     if (points) parts.push(`≥${points}点`);
@@ -115,8 +151,8 @@ function backendParameterSummary(id, parameters) {
   }
   if (id === 'csf') {
     const parts = [];
-    const resolution = number('resolution');
-    const threshold = number('threshold');
+    const resolution = number('resolution') || number('cloth_resolution');
+    const threshold = number('threshold') || number('class_threshold');
     const rigidness = number('rigidness');
     const iterations = number('iterations');
     if (resolution) parts.push(`布料 ${resolution}m`);
@@ -145,6 +181,18 @@ function updateBackendResult(meta) {
   const parameters = backendParameterSummary(id, meta.backend_parameters);
   $('backendResult').textContent = `当前结果：${label}${parameters}${revisionText}`;
   $('backendResult').title = revision ? `实际后端：${label}\n上游版本：${revision}` : `实际后端：${label}`;
+}
+
+function updateNativeResult(meta) {
+  const id = typeof meta?.backend_id === 'string' ? meta.backend_id : '';
+  const label = typeof meta?.backend_label === 'string' && meta.backend_label.trim()
+    ? meta.backend_label.trim() : groundBackends[id] || '原生算法';
+  const revision = typeof meta?.backend_revision === 'string' ? meta.backend_revision.trim() : '';
+  const summary = backendParameterSummary(id, meta?.backend_parameters);
+  $('backendResult').textContent = `原生算法输出：${label}${summary}${revision ? ` · 版本 ${revision.slice(0, 7)}` : ''}`;
+  $('backendResult').title = revision
+    ? `原生算法输出，不是车辆代价地图\n上游版本：${revision}`
+    : '原生算法输出，不是车辆代价地图';
 }
 
 function saveSettingsSnapshot(snapshot, closeAfterSave = false) {
@@ -375,6 +423,7 @@ function overlayMask() {
     if (input.checked && Number.isInteger(bit) && bit > 0) mask |= bit;
   });
   mask = found ? mask : 27;
+  if (nativeView) return nativeView.meta?.backend_id === 'csf' ? mask & 3 : 0;
   if (!routeCurrent) mask &= ~8;
   if (!vtkVehicleCurrent) mask &= ~16;
   return mask;
@@ -450,6 +499,7 @@ function updatePlanHint() {
   const goal = $('goal').value.trim();
   const viaCount = $('via').value.split(/\n/).filter((value) => value.trim()).length;
   $('planHint').textContent = running ? '正在计算，请等待任务完成。'
+    : nativeView ? '当前为原生算法输出，不含车辆代价地图、整车预检或路径规划；请点击“构建代价地图”回到定制导航。'
     : !$('pcd').value ? '先选择 PCD 并构建代价地图，再设置路径点。'
     : mapNeedsRebuild ? '建图参数已变化，当前显示为旧地图。请重新构建；开始规划也会先重建。'
     : !start || !goal ? `待设置${!start && !goal ? '起点和终点' : !start ? '起点' : '终点'}；${precheckMessage || '可在地图上点选或输入坐标。'}`
@@ -565,6 +615,7 @@ function drawNav() {
     ctxNav.font = `${14 * devicePixelRatio}px "Microsoft YaHei", sans-serif`;
     ctxNav.textAlign = 'center';
     ctxNav.fillText(running ? '正在计算，请查看底部运行状态'
+      : nativeView ? '原生算法输出已在“内嵌 VTK · 阶段验证”显示，不是车辆代价地图'
       : '选择 PCD 文件，然后点击顶部“构建代价地图”', cvNav.width / 2, cvNav.height / 2);
     ctxNav.restore();
     return;
@@ -757,6 +808,18 @@ function vehicleParametersChanged() {
 $('veh').addEventListener('input', vehicleParametersChanged);
 
 // ---- 内嵌 VTK 离屏帧 ----
+function hasVtkSession() {
+  return !!(navView || nativeView);
+}
+
+function updateNativeStageControls() {
+  const stage = $('stageSel');
+  if (!stage || !stage.options) return;
+  const allowed = nativeView?.stages;
+  for (const option of stage.options) option.disabled = !!allowed && !allowed.includes(option.value);
+  if (allowed && !allowed.includes(stage.value)) stage.value = allowed[0] || 'raw';
+}
+
 function canVtk() {
   return !!(window.pcdnav && typeof window.pcdnav.vtkCommand === 'function');
 }
@@ -782,7 +845,7 @@ function viewCommand() {
 }
 
 function showVtkFrame(frame) {
-  if (!navView || !frame || typeof frame.image !== 'string') return;
+  if (!hasVtkSession() || !frame || typeof frame.image !== 'string') return;
   const generation = Number(frame.generation);
   if (Number.isSafeInteger(generation)) {
     if (generation < vtkFrameGeneration) return;
@@ -808,7 +871,7 @@ function clearVtk() {
 }
 
 function scheduleVtk() {
-  if (!navView || !canVtk() || vtkScheduled || vtkBusy) return;
+  if (!hasVtkSession() || !canVtk() || vtkScheduled || vtkBusy) return;
   if (typeof window.requestAnimationFrame === 'function') {
     vtkScheduled = true;
     window.requestAnimationFrame(() => { vtkScheduled = false; flushVtk(); });
@@ -819,7 +882,7 @@ function scheduleVtk() {
 
 function flushVtk() {
   vtkScheduled = false;
-  if (!navView || !canVtk() || vtkBusy) return;
+  if (!hasVtkSession() || !canVtk() || vtkBusy) return;
   let command = vtkDirect;
   vtkDirect = null;
   if (!command && vtkNeedView) {
@@ -848,7 +911,7 @@ function flushVtk() {
 }
 
 function requestVtkView() {
-  if (!navView) {
+  if (!hasVtkSession()) {
     if (!stages) $('stageInfo').textContent = '未加载';
     return;
   }
@@ -861,7 +924,7 @@ function requestVtkView() {
 }
 
 function sendVtk(command) {
-  if (!navView || !canVtk()) return;
+  if (!hasVtkSession() || !canVtk()) return;
   vtkDirect = command;
   scheduleVtk();
 }
@@ -896,7 +959,7 @@ if ($('vtkTop')) $('vtkTop').onclick = () => { $('stageSel').value = 'top'; requ
 if ($('vtkReset')) $('vtkReset').onclick = () => sendVtk('reset');
 
 cvDbg.addEventListener('pointerdown', (event) => {
-  if (!navView || !canVtk()) return;
+  if (!hasVtkSession() || !canVtk()) return;
   const mode = event.button === 1 || (event.button === 0 && event.shiftKey) ? 'pan'
     : event.button === 2 ? 'zoom' : event.button === 0 ? 'rotate' : null;
   if (!mode) return;
@@ -921,7 +984,7 @@ cvDbg.addEventListener('pointerup', endVtkPointer);
 cvDbg.addEventListener('pointercancel', endVtkPointer);
 cvDbg.addEventListener('contextmenu', (event) => event.preventDefault());
 cvDbg.addEventListener('wheel', (event) => {
-  if (!navView || !canVtk()) return;
+  if (!hasVtkSession() || !canVtk()) return;
   event.preventDefault();
   queueVtkWheel(event.deltaY);
 }, { passive: false });
@@ -945,6 +1008,14 @@ async function run(useAuto = false, costmapOnly = false) {
     log('手动规划需要起点和终点，请先在地图点选或填写坐标');
     $('statusNav').textContent = '请设置手动规划的起点和终点';
     return;
+  }
+  if (nativeView) {
+    // 原生输出没有车辆代价层，回到定制流程前必须清空它，不能复用或覆盖路径会话。
+    nativeView = null;
+    stages = null;
+    updateNativeStageControls();
+    updateNativeLayerControls();
+    clearVtk();
   }
   const controls = [...document.querySelectorAll('button,input,select,textarea')]
     .map((element) => [element, element.disabled]);
@@ -970,6 +1041,9 @@ async function run(useAuto = false, costmapOnly = false) {
     if (!r.ok) $('logPanel').open = true;
     if (r.payload) {
       navView = r.payload;
+      nativeView = null;
+      updateNativeStageControls();
+      updateNativeLayerControls();
       stages = r.stages;
       updateBackendResult(navView.meta);
       mapNeedsRebuild = false;
@@ -1029,7 +1103,81 @@ async function run(useAuto = false, costmapOnly = false) {
     running = false;
     actionButton.textContent = actionLabel;
     controls.forEach(([element, disabled]) => { element.disabled = disabled; });
+    updateNativeOutputAvailability();
     if (costmapOnly && navView && !mapNeedsRebuild) scheduleWaypointCheck();
+    updatePlanHint();
+  }
+}
+
+async function runNativeOutput() {
+  if (running) return;
+  const pcd = $('pcd').value;
+  const backend = $('groundBackend').value;
+  if (!pcd) {
+    log('原生算法输出需要先选择 PCD');
+    $('statusNav').textContent = '请先选择 PCD 文件，再查看原生算法输出';
+    return;
+  }
+  if (!['grid_map', 'csf'].includes(backend)) {
+    log('原生算法输出仅支持 grid_map 或 CSF');
+    $('statusNav').textContent = '原生算法输出仅支持 grid_map 或 CSF 后端';
+    return;
+  }
+  const controls = [...document.querySelectorAll('button,input,select,textarea')]
+    .map((element) => [element, element.disabled]);
+  // 原生会话不允许保留旧代价地图或路径，避免误以为可以规划。
+  navView = null;
+  nativeView = null;
+  stages = null;
+  T = null;
+  navCamera = null;
+  navPointer = null;
+  navSuppressClick = false;
+  invalidateChecks();
+  mapNeedsRebuild = false;
+  routeCurrent = false;
+  vtkVehicleCurrent = false;
+  establishedInspect = '';
+  for (const id of ['start', 'goal', 'via', 'inspect']) $(id).value = '';
+  updateBackendResult(null);
+  updateNativeStageControls();
+  clearVtk();
+  running = true;
+  drawNav();
+  controls.forEach(([element]) => { element.disabled = true; });
+  const button = $('btnNativeOutput');
+  const label = button.textContent;
+  button.textContent = '原生输出中…';
+  $('statusNav').textContent = '正在运行原生算法官方默认参数；不会构建车辆代价地图、预检或路径规划…';
+  log(`正在运行 ${groundBackends[backend]} 原生算法输出；完整 PCD、官方默认参数，不使用项目参数、ROI 或路径点。`);
+  try {
+    const result = await window.pcdnav.runPipeline({
+      pcd,
+      embeddedView: true,
+      nativeOutput: true,
+      groundBackend: backend,
+    });
+    if (!result.ok || !result.nativeOutput || !result.nativeMeta || !Array.isArray(result.nativeStages)) {
+      throw new Error(result.message || result.log || '未生成有效原生算法输出');
+    }
+    nativeView = { meta: result.nativeMeta, stages: result.nativeStages };
+    updateNativeStageControls();
+    updateNativeLayerControls();
+    $('stageSel').value = backend === 'grid_map' ? 'terrain' : 'segmentation';
+    updateNativeResult(nativeView.meta);
+    $('statusNav').textContent = `原生算法输出完成：${nativeView.meta.backend_label}；固定官方默认参数，非车辆代价地图，不支持预检或路径规划`;
+    log(`原生结果保存在 ${result.exportDir}`);
+    activatePanel('dbg');
+    requestVtkView();
+  } catch (error) {
+    $('logPanel').open = true;
+    $('statusNav').textContent = `原生算法输出失败：${error.message || error}`;
+    log(`原生算法输出失败：${error.message || error}`);
+  } finally {
+    running = false;
+    button.textContent = label;
+    controls.forEach(([element, disabled]) => { element.disabled = disabled; });
+    updateNativeOutputAvailability();
     updatePlanHint();
   }
 }
@@ -1042,6 +1190,7 @@ $('btnPick').onclick = async () => {
   $('mapName').textContent = '当前地图：' + p.split(/[\\/]/).pop();
   updateBackendResult(null);
   navView = null;
+  nativeView = null;
   stages = null;
   T = null;
   navCamera = null;
@@ -1052,6 +1201,9 @@ $('btnPick').onclick = async () => {
   routeCurrent = true;
   establishedInspect = '';
   vtkVehicleCurrent = true;
+  updateNativeStageControls();
+  updateNativeLayerControls();
+  updateNativeOutputAvailability();
   clearVtk();
   for (const id of ['start', 'goal', 'via', 'inspect', 'roi']) $(id).value = '';
   $('pickMode').value = 'start';
@@ -1061,10 +1213,11 @@ $('btnPick').onclick = async () => {
 };
 $('btnRun').onclick = () => run(false);
 $('btnBuild').onclick = () => run(false, true);
+$('btnNativeOutput').onclick = runNativeOutput;
 $('btnAuto').onclick = () => { $('start').value = ''; $('goal').value = ''; run(true); };
 $('btnVtk').onclick = async () => {
-  if (!navView) await run(false, true);
-  if (navView) activatePanel('dbg');
+  if (!hasVtkSession()) await run(false, true);
+  if (hasVtkSession()) activatePanel('dbg');
 };
 $('btnViaUndo').onclick = () => { const lines = $('via').value.trim().split(/\n/); lines.pop(); $('via').value = lines.join('\n'); pathPointsChanged(); };
 $('btnViaClear').onclick = () => { $('via').value = ''; pathPointsChanged(); };

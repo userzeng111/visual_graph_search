@@ -62,7 +62,7 @@ function rendererContext(picked) {
   const ids = [
     'cvNav', 'cvDbg', 'log', 'stageSel', 'stageInfo', 'pcd', 'mapName', 'start',
     'goal', 'via', 'inspect', 'roi', 'statusNav', 'pickMode', 'btnPick', 'btnRun',
-    'btnBuild', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
+    'btnBuild', 'btnNativeOutput', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
     'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution', 'csfThreshold', 'csfRigidness', 'csfIterations', 'csfSlopeSmoothing',
     'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
@@ -93,6 +93,11 @@ function rendererContext(picked) {
   elements.get('margin').value = '0.2';
   elements.get('btnRun').textContent = '开始路径规划';
   elements.get('btnBuild').textContent = '构建代价地图';
+  elements.get('btnNativeOutput').textContent = '查看原生算法输出';
+  elements.get('stageSel').options = [
+    'raw', 'voxel', 'filtered', 'rejected', 'patches', 'terrain', 'segmentation', 'relative',
+    'ground', 'obstacles', 'ground_completion', 'costmap', 'top',
+  ].map((value) => ({ value, disabled: false }));
   const regions = Array.from({ length: 8 }, (_, value) => {
     const input = new Element(`region-${value}`);
     input.checked = true;
@@ -163,8 +168,8 @@ function rendererContext(picked) {
 
 function loadRenderer(context) {
   const source = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
-  vm.runInContext(`${source}\n;globalThis.__mapState = () => ({ navView, stages, T });\n` +
-                  'globalThis.__setMapState = (value) => { navView = value.navView; stages = value.stages; T = value.T; };\n' +
+  vm.runInContext(`${source}\n;globalThis.__mapState = () => ({ navView, nativeView, stages, T });\n` +
+                  'globalThis.__setMapState = (value) => { navView = value.navView; nativeView = value.nativeView || null; stages = value.stages; T = value.T; };\n' +
                   'globalThis.__requestVtk = requestVtkView;',
                   context, { filename: 'renderer.js' });
 }
@@ -236,6 +241,62 @@ async function testRendererEmbeddedVtk() {
   vtk.frames[0]({ image: 'data:image/png;base64,late-new', sequence: 0, generation: 2 });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '同一会话仍须拒绝晚到的旧序号帧');
+}
+
+async function testRendererNativeOutput() {
+  const { context, elements, vtk } = rendererContext({ value: null });
+  const calls = [];
+  context.window.pcdnav.runPipeline = async (options) => {
+    calls.push(JSON.parse(JSON.stringify(options)));
+    if (options.nativeOutput) return {
+      ok: true, nativeOutput: true, exportDir: 'C:\\Temp\\native-grid',
+      nativeMeta: {
+        backend_id: 'grid_map', backend_label: 'grid_map 原生栅格聚类高程',
+        backend_revision: 'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4',
+        backend_parameters: { cluster_tolerance: .3, cluster_min_points: 2 },
+      },
+      nativeStages: ['raw', 'terrain'],
+    };
+    return {
+      ok: true, exportDir: 'C:\\Temp\\costmap', stages: {},
+      payload: {
+        meta: { rows: 1, cols: 1, resolution: 1, origin_x: 0, origin_y: 0,
+          vehicle_height: 1.5, headroom: .5, backend_id: 'grid_map', backend_label: 'grid_map 高程' },
+        rows: 1, cols: 1, baseRegion: [0], inflated: [0], path: [],
+        result: { success: true, message: '代价地图构建完成，未请求路径规划', checks: [], failed_waypoint: -1, failed_segment: -1 },
+      },
+    };
+  };
+  loadRenderer(context);
+  assert(elements.get('btnNativeOutput').disabled, 'local 后端不得启用原生算法输出');
+  elements.get('groundBackend').value = 'grid_map';
+  elements.get('groundBackend').listeners.get('change')();
+  assert(!elements.get('btnNativeOutput').disabled, 'grid_map 后端必须启用原生算法输出');
+  elements.get('pcd').value = 'D:\\maps\\native.pcd';
+  elements.get('roi').value = '1,2,3,4';
+  elements.get('start').value = '1,2';
+  elements.get('goal').value = '3,4';
+  await elements.get('btnNativeOutput').onclick();
+  assert.deepStrictEqual(calls[0], {
+    pcd: 'D:\\maps\\native.pcd', embeddedView: true, nativeOutput: true, groundBackend: 'grid_map',
+  }, '原生输出只能传入协议要求的 PCD、后端和内嵌标记，不能混入项目参数、ROI 或规划点');
+  const nativeState = vm.runInContext('__mapState()', context);
+  assert.strictEqual(nativeState.navView, null, '原生输出不得保留车辆代价地图');
+  assert.deepStrictEqual(JSON.parse(JSON.stringify(nativeState.nativeView.stages)), ['raw', 'terrain'],
+    'grid_map 原生输出只能开放原始点云和原生高程阶段');
+  assert(elements.get('stageSel').options.find((option) => option.value === 'costmap').disabled,
+    '原生输出必须禁用代价地图阶段');
+  assert(elements.get('btnRun').disabled && elements.get('btnAuto').disabled,
+    '原生输出期间必须禁用路径规划与自动演示入口');
+  assert(elements.get('planHint').textContent.includes('不含车辆代价地图'), '原生输出必须明确不能规划');
+  assert(elements.get('backendResult').textContent.includes('原生算法输出') &&
+    elements.get('backendResult').textContent.includes('点簇 0.3m'), '原生实际参数必须显示在结果摘要');
+  assert(vtk.commands.some((command) => command.startsWith('view terrain ')), '原生输出必须默认展示内嵌 VTK 算法结果');
+  await elements.get('btnBuild').onclick();
+  const recovered = vm.runInContext('__mapState()', context);
+  assert(recovered.navView && !recovered.nativeView, '回到定制建图后必须恢复车辆代价地图会话');
+  assert(!elements.get('btnRun').disabled && !elements.get('btnAuto').disabled,
+    '回到定制建图后必须恢复路径规划入口');
 }
 
 async function testManualMapPicking() {
@@ -695,6 +756,7 @@ async function testSettingsReadFailure() {
       '关闭待定高度占据后应显示同格高空');
     await testRendererMapSwitch();
   await testRendererEmbeddedVtk();
+  await testRendererNativeOutput();
   await testManualMapPicking();
   await testWaypointPrecheck();
   await testGroundCompletionEvidence();

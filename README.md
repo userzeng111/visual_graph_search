@@ -8,14 +8,34 @@
 
 点云功能已整合到主目录：`electron_app/` 为主窗口，`native_nav/` 为 C++/PCL/VTK 核心。原 PyGame 二维演示仍由 `runner.py` 启动。
 
+日常使用可双击根目录 `start_pcd_nav.cmd`，或执行下面命令。普通启动复用已有Release程序；没有可执行文件时自动构建。修改C++后先关闭主窗口，再使用 `-Build` 重新编译并启动。
+
 ```powershell
-.\start_pcd_nav.ps1 -Build -Check  # 构建原生程序并验证主窗口接口
-.\start_pcd_nav.ps1                # 启动 Electron 与内嵌 VTK
+Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
+.\start_pcd_nav.cmd                # 启动 Electron 与内嵌 VTK
+.\start_pcd_nav.cmd -Build         # 重新构建 C++ Release 并启动
 ```
 
 启动脚本兼容 Windows PowerShell 5.1 和 PowerShell 7；含中文的 `.ps1` 文件须保留 UTF-8 BOM 编码。
 
 本机默认依赖 PCL `D:/DevTools/PCL 1.12.1`、Electron `D:/DevTools/electron/node_modules/electron/dist/electron.exe`；可用 `PCDNAV_PCL_ROOT`、`PCDNAV_ELECTRON` 指定安装位置。主程序会保留原有 Path/PATH 并补齐 PCL、VTK、Boost 和 OpenNI2 的运行库路径。真实地图置于 `PCD/maps`，程序中选择 PCD 文件运行。
+
+**调用已验收的0.2 m配置：** 启动后选择“自实现”或“CSF”，展开“建图参数 · 通用去噪与代价层”，按下表填写；这些是界面参数，不是启动脚本参数。随后选择 `PCD/maps/lio_park_GlobalMap.pcd` 或 `lio_garden_GlobalMap.pcd`，点击“构建代价地图”，再设置起终点并点击“开始路径规划”。
+
+| 界面配置 | 本轮测试值 |
+|---|---|
+| 近地审核/局部拟合容差、近地分类容差 | 均为 **0.2 m**，分类容差不得大于拟合容差 |
+| CSF后端参数 → 地面阈值 | **0.2 m**，仅CSF使用 |
+| 地图分辨率 / 降采样体素 | 0.2 m / 0（关闭） |
+| 自实现局部地面块 / CSF布料分辨率 | 6 m / 0.5 m |
+| CSF布料刚度 / 迭代次数 / 坡面后处理 | 2 / 500 / 开启 |
+| 去噪半径 / 最少邻居数 | 0.35 m / 3 |
+| 地面支撑半径 / 内部小孔补全 | 0.35 m / 开启 |
+| 障碍膨胀 / 地形超限检查 | 均关闭 |
+| 车辆长、宽、高、顶部余量 | 2、1、1.5、0.5 m |
+| 安全余量 / 最小转弯半径 | 0.2 m / 4 m |
+
+参数和显示选项修改后自动保存，重启恢复；启动脚本不会替你切换到0.2 m配置，也不会覆盖保存设置。切换后端或改变建图参数后需重新构建。导航使用“构建代价地图”；“查看原生算法输出”用于算法原始结果查看。完整路径、依赖环境变量设置及操作步骤见[主程序运行说明](native_nav/docs/主程序运行说明.md)。
 
 默认6m局部块、0.2m栅格，不降采样、不膨胀；地面保留实际起伏，车辆高度叠加在局部地面上。低障、车体、高空层可共存；小型近地灰点按有限邻域证据归一或作为疑似残影剔除，原始坐标仍可复查。支持主窗口旋转、平移、缩放、阶段切换和类别显隐。连续灰区与车辆路径可执行性仍有后续验证任务。
 
@@ -40,6 +60,16 @@
 [原生输出质量评估](native_nav/docs/20260922-原生输出质量评估.md)已按公开分类/高程指标梳理并量化两图观测覆盖、连通性和内部残差：grid_map 默认输出稀疏，CSF 低障保留仍需独立标注验证。当前无独立真值，不宣称准确率或导航合格；评估及原生实现已按用户要求阶段归档。
 
 两张真实地图按 CSF 原生索引拆分的地面/非地面 PCD 位于 `native_nav/validation/csf_classified_20260922/`，文件名后缀为 `_ground.pcd`、`_non_ground.pcd`，保留原始 XYZ 和 intensity；完整性、互斥性及坐标核查见同目录 `verification.json`。
+
+面向初学者的 [grid_map 与 CSF 原理教程](native_nav/docs/20260922-grid_map与CSF核心算法原理.md) 包含生活类比、数学推导、Mermaid图及真实结果；配套 [全流程实跑与多算法对比](native_nav/docs/20260922-全流程运行与多算法对比.md) 区分原生输出、定制地图和车辆规划。2026-09-22 两图三后端自动演示6/6成功，同一组固定点位4/6成功，grid_map两组失败诊断如实保留，不代表全图导航已通过验收。运行图保存在 `native_nav/validation/full_pipeline_20260922/`，不跟随Git。
+
+当前推进范围（2026-09-23）：仅关注自定义局部地面与CSF；两图现有固定路线测试4/4成功。grid_map暂缓优化，已有实现及历史结果保留。
+
+0.06 m统一分类阈值测试：自动导航4/4通过，固定路线3组曲率成功，garden/CSF仅返回栅格参考路径。旧结果保留在[统一参数测试报告](native_nav/docs/20260923-自定义与CSF统一参数测试.md)。
+
+最新0.2 m测试（2026-09-24）：两后端分类阈值改为0.2 m，为满足参数校验，共用拟合容差同步由0.12提高到0.2 m；地图分辨率仍为0.2 m，产品默认值未修改。自动导航及固定曲率路线均4/4成功，无参考回退；44张阶段图、10张对照图及4张路线图已完成，自动/固定/截图地图数组一致。橙灰散点减少不等于低障识别准确率提高；见[测试报告](native_nav/docs/20260924-自定义与CSF二十厘米阈值测试.md)与[前后对照图](native_nav/validation/unified_local_csf_20260924_020/comparison_figures.html)，用户已认可本轮测试并结束，记录已归档，随启动说明一并提交。
+
+完整批次可用 `node native_nav/tests/check_full_pipeline.js native_nav/validation/full_pipeline_20260922` 复现；其中原生和定制阶段分别保存。主窗口已补充VTK会话切换时旧异步回调隔离，回归同时检查实际新帧与缩放，避免仅凭地图数据就绪误判画面正常。本轮新增教程、实跑材料和补修保持待验收。
 
 内部小孔补全已接入：仅处理被同一道路可靠地面完整包围、最多9格且跨度不超过1m的空未知区，先恢复真实近地点支撑，再有限推断剩余孔格，保留坡面高程及推断净空来源。外边缘缺测、大孔及实体接触区保留。garden 实测补全41格，实体层不变；主窗口可切换补全标记、点击查看来源。六阶段同ROI前后对照见 [ROI阶段对照](native_nav/validation/interior_unknown_20260920/ROI阶段对照.html)。
 

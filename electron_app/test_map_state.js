@@ -299,6 +299,26 @@ async function testRendererNativeOutput() {
     '回到定制建图后必须恢复路径规划入口');
 }
 
+async function testVtkLateCommandAcrossReset() {
+  for (const rejected of [false, true]) {
+    const { context, elements } = rendererContext({ value: null });
+    loadRenderer(context);
+    let resolve, reject;
+    context.window.pcdnav.vtkCommand = () => new Promise((yes, no) => { resolve = yes; reject = no; });
+    vm.runInContext('navView = {}; requestVtkView(); clearVtk(); nativeView = {stages:["raw"]}; navView = null;', context);
+    elements.get('stageInfo').textContent = '新会话等待首帧';
+    if (rejected) reject(new Error('旧会话已关闭'));
+    else resolve({image:'data:image/png;base64,stale-command',sequence:99});
+    await new Promise(done => setImmediate(done));
+    assert.equal(elements.get('stageInfo').textContent, '新会话等待首帧', '旧请求的成功或失败不得覆盖重置后的会话');
+    assert.notEqual(elements.get('cvDbg').src, 'data:image/png;base64,stale-command', '旧请求图像不得污染新会话');
+    context.window.pcdnav.vtkCommand = async () => { throw new Error('当前会话真实故障'); };
+    vm.runInContext('requestVtkView()', context);
+    await new Promise(done => setImmediate(done));
+    assert(elements.get('stageInfo').textContent.includes('当前会话真实故障'), '当前会话的错误必须正常显示');
+  }
+}
+
 async function testManualMapPicking() {
   const { context, elements } = rendererContext({ value: null });
   context.devicePixelRatio = 1.25;
@@ -757,6 +777,7 @@ async function testSettingsReadFailure() {
     await testRendererMapSwitch();
   await testRendererEmbeddedVtk();
   await testRendererNativeOutput();
+  await testVtkLateCommandAcrossReset();
   await testManualMapPicking();
   await testWaypointPrecheck();
   await testGroundCompletionEvidence();

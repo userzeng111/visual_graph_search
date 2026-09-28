@@ -69,7 +69,19 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 
 最新0.2 m测试（2026-09-24）：两后端分类阈值改为0.2 m，为满足参数校验，共用拟合容差同步由0.12提高到0.2 m；地图分辨率仍为0.2 m，产品默认值未修改。自动导航及固定曲率路线均4/4成功，无参考回退；44张阶段图、10张对照图及4张路线图已完成，自动/固定/截图地图数组一致。橙灰散点减少不等于低障识别准确率提高；见[测试报告](native_nav/docs/20260924-自定义与CSF二十厘米阈值测试.md)与[前后对照图](native_nav/validation/unified_local_csf_20260924_020/comparison_figures.html)，用户已认可本轮测试并结束，记录已归档，随启动说明一并提交。
 
-完整批次可用 `node native_nav/tests/check_full_pipeline.js native_nav/validation/full_pipeline_20260922` 复现；其中原生和定制阶段分别保存。主窗口已补充VTK会话切换时旧异步回调隔离，回归同时检查实际新帧与缩放，避免仅凭地图数据就绪误判画面正常。本轮新增教程、实跑材料和补修保持待验收。
+完整批次可用 `node native_nav/tests/check_full_pipeline.js native_nav/validation/full_pipeline_20260922` 复现；其中原生和定制阶段分别保存。主窗口已补充VTK会话切换时旧异步回调隔离，回归同时检查实际新帧与缩放，避免仅凭地图数据就绪误判画面正常。教程、实跑材料、0.06m基线及配套修复已于2026-09-28按用户要求阶段归档提交；未解决导航问题仍在待办中。
+
+### 技术文档大纲
+
+| 阅读顺序 | 内容 | 文档 |
+|---|---|---|
+| 1 | 启动、构建、配置保存与地图选点规划 | [主程序运行说明](native_nav/docs/主程序运行说明.md) |
+| 2 | 地面提取原理、数学表达、原生输出与车辆代价的区别 | [grid_map与CSF核心原理](native_nav/docs/20260922-grid_map与CSF核心算法原理.md) |
+| 3 | 真实地图全流程、同区域对照与固定路线失败诊断 | [全流程运行与多算法对比](native_nav/docs/20260922-全流程运行与多算法对比.md) |
+| 4 | 自定义与CSF统一0.06m参数的基线测试 | [统一参数测试](native_nav/docs/20260923-自定义与CSF统一参数测试.md) |
+| 5 | 分类/拟合0.2m参数、变化分析与复现命令 | [0.2m测试报告](native_nav/docs/20260924-自定义与CSF二十厘米阈值测试.md) |
+
+文档与验证脚本随Git保存；PCD、截图和大型导出数据保存在本机 `native_nav/validation/`，仅检出代码不会获得全部图片。grid_map保留历史原理与对比结果，当前优化范围仍为自定义和CSF。
 
 内部小孔补全已接入：仅处理被同一道路可靠地面完整包围、最多9格且跨度不超过1m的空未知区，先恢复真实近地点支撑，再有限推断剩余孔格，保留坡面高程及推断净空来源。外边缘缺测、大孔及实体接触区保留。garden 实测补全41格，实体层不变；主窗口可切换补全标记、点击查看来源。六阶段同ROI前后对照见 [ROI阶段对照](native_nav/validation/interior_unknown_20260920/ROI阶段对照.html)。
 

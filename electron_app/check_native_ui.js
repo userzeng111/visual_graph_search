@@ -9,7 +9,7 @@ const os = require('os');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const output = path.join(root, 'native_nav', 'validation', 'native_outputs_20260921', 'ui');
+const output = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, 'native_nav', 'validation', 'native_outputs_20260921', 'ui');
 const defaultElectron = 'D:\\DevTools\\electron\\node_modules\\electron\\dist\\electron.exe';
 const defaultPlaywright = 'C:\\Users\\曾云飞\\AppData\\Local\\npm-cache\\_npx\\31e32ef8478fbf80\\node_modules\\playwright';
 const defaultMap = path.join(root, 'PCD', 'maps', 'lio_park_GlobalMap.pcd');
@@ -237,6 +237,21 @@ async function recoverCostmap(page) {
   if (recovered.runDisabled || recovered.autoDisabled || !recovered.costmapEnabled || recovered.backend !== 'grid_map') {
     throw new Error('回到定制代价地图后规划入口或阶段没有恢复');
   }
+  // 导出完成不代表VTK首帧已显示；必须看到切换后的地图并验证会话仍可响应。
+  await page.locator('#stageSel').selectOption('top');
+  try {
+    await page.waitForFunction(() => vtkFrameSequence >= 1 &&
+      document.getElementById('cvDbg').complete && document.getElementById('cvDbg').naturalWidth > 0 &&
+      document.getElementById('stageInfo').textContent.includes('已显示 VTK 帧'), null, { timeout: 30000 });
+    const before = await vtkState(page);
+    await page.locator('#cvDbg').hover();
+    await page.mouse.wheel(0, -120);
+    await waitFrame(page, before, '定制地图缩放');
+  } catch (_) {
+    const state = await diagnostics(page, '99_custom_vtk_failure.png');
+    throw new Error(`切回定制地图后VTK未恢复：${diagnosticText(state)}`);
+  }
+  recovered.vtk = await vtkState(page);
   await page.screenshot({ path: path.join(output, '04_custom_costmap_recovered.png') });
   return recovered;
 }

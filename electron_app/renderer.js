@@ -16,6 +16,7 @@ let vtkDrag = null;
 let vtkWheel = 0;
 let vtkFrameSequence = -1;
 let vtkFrameGeneration = -1;
+let vtkRequestEpoch = 0;
 let vtkPointer = null;
 let navCamera = null;
 let navPointer = null;
@@ -860,6 +861,8 @@ function showVtkFrame(frame) {
 }
 
 function clearVtk() {
+  // 已关闭会话的异步返回不能覆盖新会话的画面或错误状态。
+  ++vtkRequestEpoch;
   vtkNeedView = false;
   vtkDirect = null;
   vtkDrag = null;
@@ -901,9 +904,12 @@ function flushVtk() {
   }
   if (!command) return;
   vtkBusy = true;
+  const requestEpoch = vtkRequestEpoch;
   Promise.resolve(window.pcdnav.vtkCommand(command))
-    .then(showVtkFrame)
-    .catch((error) => { $('stageInfo').textContent = `VTK 视图失败：${error.message || error}`; })
+    .then((frame) => { if (requestEpoch === vtkRequestEpoch) showVtkFrame(frame); })
+    .catch((error) => {
+      if (requestEpoch === vtkRequestEpoch) $('stageInfo').textContent = `VTK 视图失败：${error.message || error}`;
+    })
     .finally(() => {
       vtkBusy = false;
       if (vtkDirect || vtkNeedView || vtkWheel || vtkDrag) scheduleVtk();

@@ -63,31 +63,188 @@ bool groundAtSafe(const Costmap& cm, double x, double y, double& ground) {
   return std::isfinite(ground);
 }
 
-bool rawCellFree(const Costmap& cm, int row, int col, double vehicle_top) {
-  if (!hasMapStorage(cm) || !cm.inBounds(row, col)) return false;
-  const int index = cm.index(row, col);
-  const uint8_t region = cm.region[index];
-  // 未知、致命、低障和不可通行地形均不可作为车辆足迹的一部分。
-  if (region == 1 || region == 2 || region == 5 || region == 6 ||
-      cm.lethal[index] != 0 || !std::isfinite(cm.ground_z[index])) {
-    return false;
+class VehicleTraversal {
+ public:
+  VehicleTraversal(const Costmap& map, bool allow_low)
+      : map_(map), allow_low_(allow_low) {}
+
+  bool lowOnlyCell(int id) const {
+    const size_t count = static_cast<size_t>(map_.rows) * map_.cols;
+    if (id < 0 || static_cast<size_t>(id) >= count ||
+        map_.layer_mask.size() != count || map_.non_low_ceiling_z.size() != count ||
+        map_.ground_z.size() != count || map_.region.size() != count) return false;
+    constexpr uint8_t ground = 1U << 0;
+    constexpr uint8_t body = 1U << 1;
+    constexpr uint8_t low = 1U << 2;
+    constexpr uint8_t unknown = 1U << 5;
+    constexpr uint8_t terrain = 1U << 6;
+    constexpr uint8_t pending = 1U << 7;
+    const uint8_t layers = map_.layer_mask[static_cast<size_t>(id)];
+    if ((layers & low) == 0 || (layers & (ground | body | unknown | terrain | pending)) != 0 ||
+        map_.region[static_cast<size_t>(id)] != 2 ||
+        !std::isfinite(map_.ground_z[static_cast<size_t>(id)]) ||
+        std::isnan(map_.non_low_ceiling_z[static_cast<size_t>(id)])) return false;
+    return map_.unclassified.empty() ||
+           (map_.unclassified.size() == count &&
+            map_.unclassified[static_cast<size_t>(id)] == 0);
   }
-  const double ceiling = cm.ceiling_z[index];
-  // NaN 是未知，正无穷是已确认的开阔净空；有限值是最低顶面。
-  if (std::isnan(ceiling) ||
-      (std::isfinite(ceiling) && ceiling < vehicle_top - 1e-9)) {
-    return false;
+
+  bool rawCellFree(int row, int col, double vehicle_top,
+                   int* low_cells = nullptr) const {
+    if (!hasMapStorage(map_) || !map_.inBounds(row, col)) return false;
+    const int id = map_.index(row, col);
+    const uint8_t region = map_.region[static_cast<size_t>(id)];
+    const bool low = allow_low_ && lowOnlyCell(id);
+    if (region == 1 || region == 5 || region == 6 || region == 7 ||
+        (region == 2 && !low) || (map_.lethal[static_cast<size_t>(id)] != 0 && !low) ||
+        !std::isfinite(map_.ground_z[static_cast<size_t>(id)])) return false;
+    const double ceiling = low ? map_.non_low_ceiling_z[static_cast<size_t>(id)]
+                               : map_.ceiling_z[static_cast<size_t>(id)];
+    // 只接受足够高的有限顶面或正无穷；NaN 和负无穷均表示净空未确认。
+    if (!(std::isfinite(ceiling) ? ceiling >= vehicle_top - 1e-9
+                                 : ceiling == std::numeric_limits<double>::infinity())) {
+      return false;
+    }
+    if (low_cells && low) ++*low_cells;
+    return true;
   }
-  return true;
-}
+
+  bool gridCellFree(int row, int col, const Vehicle* vehicle = nullptr) const {
+    if (!hasMapStorage(map_) || !map_.inBounds(row, col)) return false;
+    const int id = map_.index(row, col);
+    const bool free = vehicle
+        ? rawCellFree(row, col, map_.ground_z[static_cast<size_t>(id)] + vehicle->lethalHeight())
+        : (map_.region[static_cast<size_t>(id)] != 1 &&
+           map_.region[static_cast<size_t>(id)] != 2 &&
+           map_.region[static_cast<size_t>(id)] != 5 &&
+           map_.region[static_cast<size_t>(id)] != 6 &&
+           map_.region[static_cast<size_t>(id)] != 7 &&
+           map_.lethal[static_cast<size_t>(id)] == 0 &&
+           std::isfinite(map_.ground_z[static_cast<size_t>(id)]));
+    if (!free) return false;
+    if (map_.inflated[static_cast<size_t>(id)] == 0) return true;
+    if (!allow_low_ || !vehicle || !inflationFromLowOnly(row, col, *vehicle)) return false;
+    return true;
+  }
+
+  bool poseFree(const Vehicle& vehicle, const PathPoint& pose,
+                std::vector<std::array<int, 2>>* blocked = nullptr,
+                double* low_fraction = nullptr) const {
+    if (low_fraction) *low_fraction = 0.0;
+    if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
+        !std::isfinite(pose.yaw) || !std::isfinite(vehicle.length) ||
+        !std::isfinite(vehicle.width) || !std::isfinite(vehicle.height) ||
+        !std::isfinite(vehicle.headroom) || !std::isfinite(vehicle.safety_margin) ||
+        vehicle.length <= 0.0 || vehicle.width <= 0.0 || vehicle.height <= 0.0 ||
+        vehicle.headroom < 0.0 || vehicle.safety_margin < 0.0) return false;
+    const double half_length = vehicle.length * 0.5 + vehicle.safety_margin;
+    const double half_width = vehicle.width * 0.5 + vehicle.safety_margin;
+    const double cosine = std::cos(pose.yaw);
+    const double sine = std::sin(pose.yaw);
+    const double extent_x = std::abs(cosine) * half_length + std::abs(sine) * half_width;
+    const double extent_y = std::abs(sine) * half_length + std::abs(cosine) * half_width;
+    if (!std::isfinite(half_length) || !std::isfinite(half_width) ||
+        !std::isfinite(cosine) || !std::isfinite(sine) ||
+        !std::isfinite(extent_x) || !std::isfinite(extent_y)) return false;
+
+    int center_row = 0, center_col = 0;
+    if (!worldToCellSafe(map_, pose.x, pose.y, center_row, center_col) ||
+        !map_.inBounds(center_row, center_col)) return false;
+    const double center_ground = map_.ground_z[map_.index(center_row, center_col)];
+    if (!std::isfinite(center_ground)) {
+      if (blocked) blocked->push_back({center_row, center_col});
+      return false;
+    }
+    const double vehicle_top = center_ground + vehicle.lethalHeight();
+    if (!std::isfinite(vehicle_top)) return false;
+
+    int first_row = 0, first_col = 0, last_row = 0, last_col = 0;
+    const double min_x = std::nextafter(pose.x - extent_x,
+                                        -std::numeric_limits<double>::infinity());
+    const double min_y = std::nextafter(pose.y - extent_y,
+                                        -std::numeric_limits<double>::infinity());
+    const double max_x = std::nextafter(pose.x + extent_x,
+                                        std::numeric_limits<double>::infinity());
+    const double max_y = std::nextafter(pose.y + extent_y,
+                                        std::numeric_limits<double>::infinity());
+    if (!worldToCellSafe(map_, min_x, min_y, first_row, first_col) ||
+        !worldToCellSafe(map_, max_x, max_y, last_row, last_col) ||
+        first_row < 0 || first_col < 0 || last_row >= map_.rows || last_col >= map_.cols) {
+      return false;
+    }
+    const double cell_half = map_.resolution * 0.5;
+    const double cell_on_obb_axis = cell_half * (std::abs(cosine) + std::abs(sine));
+    int low_count = 0, touched = 0;
+    bool free = true;
+    for (int row = first_row; row <= last_row; ++row) {
+      for (int col = first_col; col <= last_col; ++col) {
+        double cell_x = 0.0, cell_y = 0.0;
+        map_.cellToWorld(row, col, cell_x, cell_y);
+        const double dx = cell_x - pose.x, dy = cell_y - pose.y;
+        const bool overlaps = std::abs(dx) <= extent_x + cell_half &&
+            std::abs(dy) <= extent_y + cell_half &&
+            std::abs(dx * cosine + dy * sine) <= half_length + cell_on_obb_axis &&
+            std::abs(-dx * sine + dy * cosine) <= half_width + cell_on_obb_axis;
+        if (!overlaps) continue;
+        ++touched;
+        int cell_low = 0;
+        if (!rawCellFree(row, col, vehicle_top, &cell_low)) {
+          if (!blocked) return false;
+          blocked->push_back({row, col});
+          free = false;
+        }
+        low_count += cell_low;
+      }
+    }
+    if (low_fraction && touched > 0) {
+      *low_fraction = static_cast<double>(low_count) / touched;
+    }
+    return free;
+  }
+
+  bool allowLow() const { return allow_low_; }
+
+ private:
+  bool inflationFromLowOnly(int row, int col, const Vehicle& vehicle) const {
+    if (!std::isfinite(vehicle.length) || !std::isfinite(vehicle.width) ||
+        !std::isfinite(vehicle.safety_margin) || vehicle.length <= 0.0 ||
+        vehicle.width <= 0.0 || vehicle.safety_margin < 0.0) return false;
+    const double radius = vehicle.inflationRadius();
+    if (!std::isfinite(radius) || radius <= 0.0) return false;
+    const double cells_value = std::ceil(radius / map_.resolution);
+    if (!std::isfinite(cells_value) || cells_value > std::max(map_.rows, map_.cols)) {
+      return false;
+    }
+    const int cells = static_cast<int>(cells_value);
+    bool found = false;
+    for (int dr = -cells; dr <= cells; ++dr) {
+      for (int dc = -cells; dc <= cells; ++dc) {
+        if (static_cast<long long>(dr) * dr + static_cast<long long>(dc) * dc >
+            static_cast<long long>(cells) * cells) continue;
+        const int rr = row + dr;
+        const int cc = col + dc;
+        if (!map_.inBounds(rr, cc)) continue;
+        const int source = map_.index(rr, cc);
+        if (map_.lethal[static_cast<size_t>(source)] == 0) continue;
+        if (!lowOnlyCell(source)) return false;
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  const Costmap& map_;
+  bool allow_low_ = false;
+};
 
 bool gridCellFree(const Costmap& cm, int row, int col) {
   if (!hasMapStorage(cm) || !cm.inBounds(row, col)) return false;
-  const int index = cm.index(row, col);
-  const uint8_t region = cm.region[index];
-  return region != 1 && region != 2 && region != 5 && region != 6 &&
-         cm.lethal[index] == 0 && cm.inflated[index] == 0 &&
-         std::isfinite(cm.ground_z[index]);
+  const int id = cm.index(row, col);
+  const uint8_t region = cm.region[static_cast<size_t>(id)];
+  return region != 1 && region != 2 && region != 5 && region != 6 && region != 7 &&
+         cm.lethal[static_cast<size_t>(id)] == 0 &&
+         cm.inflated[static_cast<size_t>(id)] == 0 &&
+         std::isfinite(cm.ground_z[static_cast<size_t>(id)]);
 }
 
 PathPoint poseWithGround(const Costmap& cm, PathPoint pose) {
@@ -147,25 +304,34 @@ PathPoint advanceCurve(const PathPoint& pose, double signed_length,
 
 bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
                     const PathPoint& pose, double signed_length,
-                    double curvature) {
+                    double curvature, const VehicleTraversal& traversal,
+                    double* low_exposure = nullptr) {
   const double spacing = std::max(0.05, cm.resolution * 0.5);
   const int samples = std::max(1, static_cast<int>(std::ceil(
       std::abs(signed_length) / spacing)));
-  for (int i = 1; i <= samples; ++i) {
+  for (int i = 0; i <= samples; ++i) {
     PathPoint sample = advanceCurve(
         pose, signed_length * static_cast<double>(i) / samples, curvature);
     sample = poseWithGround(cm, sample);
-    if (!std::isfinite(sample.z) || !isPoseFree(cm, vehicle, sample)) return false;
+    double low_fraction = 0.0;
+    if (!std::isfinite(sample.z) ||
+        !traversal.poseFree(vehicle, sample, nullptr, &low_fraction)) return false;
+    if (low_exposure) {
+      const double weight = (i == 0 || i == samples) ? 0.5 : 1.0;
+      *low_exposure += std::abs(signed_length) / samples * low_fraction * weight;
+    }
   }
   return true;
 }
 
 bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
-                   const PathPoint& from, const PathPoint& to) {
+                   const PathPoint& from, const PathPoint& to,
+                   const VehicleTraversal& traversal,
+                   double* low_exposure = nullptr) {
   const double dx = to.x - from.x;
   const double dy = to.y - from.y;
   const double distance = std::hypot(dx, dy);
-  if (distance < 1e-9) return isPoseFree(cm, vehicle, poseWithGround(cm, from));
+  if (distance < 1e-9) return traversal.poseFree(vehicle, poseWithGround(cm, from));
   const double yaw = std::atan2(dy, dx);
   const int samples = std::max(
       1, static_cast<int>(std::ceil(distance / std::max(0.05, cm.resolution * 0.5))));
@@ -173,7 +339,13 @@ bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
     const double t = static_cast<double>(i) / samples;
     PathPoint sample{from.x + dx * t, from.y + dy * t, yaw, 0.0};
     sample = poseWithGround(cm, sample);
-    if (!std::isfinite(sample.z) || !isPoseFree(cm, vehicle, sample)) return false;
+    double low_fraction = 0.0;
+    if (!std::isfinite(sample.z) ||
+        !traversal.poseFree(vehicle, sample, nullptr, &low_fraction)) return false;
+    if (low_exposure) {
+      const double weight = (i == 0 || i == samples) ? 0.5 : 1.0;
+      *low_exposure += distance / samples * low_fraction * weight;
+    }
   }
   return true;
 }
@@ -191,7 +363,9 @@ bool makeConstantCurve(const PathPoint& from, const PathPoint& to,
     const double dot = dx * std::cos(from.yaw) + dy * std::sin(from.yaw);
     signed_length = dot >= 0.0 ? chord : -chord;
     curvature = 0.0;
-    return std::abs(yawDifference(to.yaw, from.yaw)) < 1e-4;
+    const PathPoint predicted = advanceCurve(from, signed_length, 0.0);
+    return std::hypot(predicted.x - to.x, predicted.y - to.y) < 1e-4 &&
+           std::abs(yawDifference(predicted.yaw, to.yaw)) < 1e-4;
   }
 
   const double sin_half = std::sin(delta * 0.5);
@@ -212,9 +386,16 @@ bool makeConstantCurve(const PathPoint& from, const PathPoint& to,
          std::abs(yawDifference(predicted.yaw, to.yaw)) < 1e-4;
 }
 
+double pathLowExposure(const Costmap& cm, const Vehicle& vehicle,
+                      const std::vector<PathPoint>& path,
+                      const VehicleTraversal& traversal, bool use_curves,
+                      bool& touched_low, size_t begin, size_t end);
+
 std::vector<PathPoint> smoothCurvaturePath(const Costmap& cm,
                                             const Vehicle& vehicle,
-                                            const std::vector<PathPoint>& path) {
+                                            const std::vector<PathPoint>& path,
+                                            const VehicleTraversal& traversal,
+                                            bool original_is_curve) {
   if (path.size() < 3) return path;
   std::vector<PathPoint> out;
   out.reserve(path.size());
@@ -226,9 +407,26 @@ std::vector<PathPoint> smoothCurvaturePath(const Costmap& cm,
     for (size_t candidate = last; candidate > index + 1; --candidate) {
       double signed_length = 0.0;
       double curvature = 0.0;
+      bool original_touched_low = false;
+      const double original_exposure = pathLowExposure(
+          cm, vehicle, path, traversal, original_is_curve, original_touched_low,
+          index, candidate);
+      double shortcut_exposure = 0.0;
+      bool shortcut_safe = false;
       if (makeConstantCurve(out.back(), path[candidate], vehicle, signed_length,
-                            curvature) &&
-          sweepCurveFree(cm, vehicle, out.back(), signed_length, curvature)) {
+                            curvature)) {
+        if (original_is_curve) {
+          shortcut_safe = sweepCurveFree(cm, vehicle, out.back(), signed_length,
+                                         curvature, traversal, &shortcut_exposure);
+        } else {
+          shortcut_safe = sweepCurveFree(cm, vehicle, out.back(), signed_length,
+                                         curvature, traversal) &&
+              sweepLineFree(cm, vehicle, out.back(), path[candidate], traversal,
+                            &shortcut_exposure);
+        }
+      }
+      if (std::isfinite(original_exposure) && shortcut_safe &&
+          (!traversal.allowLow() || shortcut_exposure <= original_exposure + 1e-9)) {
         selected = candidate;
         break;
       }
@@ -254,7 +452,10 @@ struct HeapNode {
   bool operator>(const HeapNode& other) const { return f > other.f; }
 };
 
+enum class SearchCompletion { QueueExhausted, BudgetLimit, Invalid };
+
 struct SearchDiagnostics {
+  SearchCompletion completion = SearchCompletion::QueueExhausted;
   std::string stop = "搜索队列耗尽";
   int expansions = 0, blocked = 0;
   PathPoint first_blocked;
@@ -279,11 +480,16 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
                                   PathPoint start, const PathPoint& goal,
                                   const PlannerOptions& options,
                                   bool require_goal_yaw,
+                                  const VehicleTraversal& traversal,
                                   SearchDiagnostics* diagnostic = nullptr) {
   SearchDiagnostics local_diagnostic;
   if (!diagnostic) diagnostic = &local_diagnostic;
   start = poseWithGround(cm, start);
-  if (!std::isfinite(start.z) || !isPoseFree(cm, vehicle, start)) return {};
+  if (!std::isfinite(start.z) || !traversal.poseFree(vehicle, start)) {
+    diagnostic->completion = SearchCompletion::Invalid;
+    diagnostic->stop = "起点不满足当前通行策略";
+    return {};
+  }
   const int heading_bins = std::max(1, options.heading_bins);
   const double heading_tolerance = 2.0 * kPi / heading_bins;
   const auto reachedGoal = [&](const PathPoint& pose) {
@@ -298,6 +504,7 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
   if (heading_bins < 3 || !std::isfinite(options.step_size) ||
       !std::isfinite(vehicle.min_turn_radius) || vehicle.min_turn_radius <= 0.0) {
     diagnostic->stop = "运动原语参数无效（朝向桶至少为 3，步长和转弯半径须有限且半径为正）";
+    diagnostic->completion = SearchCompletion::Invalid;
     return {};
   }
   // 弦长须离开当前格，转角须跨越整数个朝向桶；否则合法转向会被同桶直行剪掉。
@@ -317,6 +524,7 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
   const double straight_step = min_chord;
   if (!std::isfinite(turn_step) || !std::isfinite(straight_step)) {
     diagnostic->stop = "运动原语长度超出有限数值范围";
+    diagnostic->completion = SearchCompletion::Invalid;
     return {};
   }
   const auto started = std::chrono::steady_clock::now();
@@ -332,12 +540,14 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
   while (!open.empty()) {
     if (diagnostic->expansions >= std::max(0, options.max_expansions)) {
       diagnostic->stop = "达到扩展预算";
+      diagnostic->completion = SearchCompletion::BudgetLimit;
       break;
     }
     if (options.time_limit_s > 0.0 &&
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                 .count() > options.time_limit_s) {
       diagnostic->stop = "达到时间上限";
+      diagnostic->completion = SearchCompletion::BudgetLimit;
       break;
     }
 
@@ -367,15 +577,18 @@ std::vector<PathPoint> planHybrid(const Costmap& cm, const Vehicle& vehicle,
         const double signed_length = direction * step;
         PathPoint next = advanceCurve(current.pose, signed_length, curvature);
         next = poseWithGround(cm, next);
+        double low_exposure = 0.0;
         if (!std::isfinite(next.z) ||
-            !sweepCurveFree(cm, vehicle, current.pose, signed_length, curvature)) {
+            !sweepCurveFree(cm, vehicle, current.pose, signed_length, curvature,
+                            traversal, &low_exposure)) {
           diagnostic->reject(next);
           continue;
         }
 
         const double turn_penalty = steer == 0 ? 0.0 : 0.03 * step;
         const double reverse_penalty = direction < 0.0 ? 0.5 * step : 0.0;
-        const double next_g = current.g + step + turn_penalty + reverse_penalty;
+        const double next_g = current.g + step + turn_penalty + reverse_penalty +
+                              (traversal.allowLow() ? 5.0 * low_exposure : 0.0);
         const PoseKey next_key = makePoseKey(cm, next, heading_bins);
         const auto old = best_g.find(next_key);
         if (old != best_g.end() && next_g >= old->second - 1e-9) continue;
@@ -427,7 +640,8 @@ bool findNearestGridCell(const Costmap& cm, double x, double y, double max_dista
 }
 
 bool snapPose(const Costmap& cm, const Vehicle& vehicle, const PathPoint& requested,
-              const PlannerOptions& options, bool explicit_yaw, PathPoint& snapped) {
+              const PlannerOptions& options, bool explicit_yaw,
+              const VehicleTraversal& traversal, PathPoint& snapped) {
   const double max_distance = options.snap_distance;
   if (!std::isfinite(requested.x) || !std::isfinite(requested.y) ||
       !std::isfinite(requested.yaw) || !std::isfinite(max_distance) ||
@@ -442,7 +656,7 @@ bool snapPose(const Costmap& cm, const Vehicle& vehicle, const PathPoint& reques
     for (int heading = 0; heading < headings; ++heading) {
       const int offset = (heading + 1) / 2 * (heading % 2 == 1 ? 1 : -1);
       candidate.yaw = normalizeYaw(requested.yaw + offset * 2.0 * kPi / headings);
-      if (isPoseFree(cm, vehicle, candidate)) {
+      if (traversal.poseFree(vehicle, candidate)) {
         snapped = candidate;
         return true;
       }
@@ -482,107 +696,25 @@ bool snapPose(const Costmap& cm, const Vehicle& vehicle, const PathPoint& reques
 }
 
 bool referencePathSafe(const Costmap& cm, const Vehicle& vehicle,
-                       const std::vector<PathPoint>& path) {
+                       const std::vector<PathPoint>& path,
+                       const VehicleTraversal& traversal) {
   if (path.empty()) return false;
   for (const auto& pose : path) {
     const PathPoint projected = poseWithGround(cm, pose);
-    if (!std::isfinite(projected.z) || !isPoseFree(cm, vehicle, projected)) {
+    if (!std::isfinite(projected.z) || !traversal.poseFree(vehicle, projected)) {
       return false;
     }
   }
   for (size_t i = 1; i < path.size(); ++i) {
-    if (!sweepLineFree(cm, vehicle, path[i - 1], path[i])) return false;
+    if (!sweepLineFree(cm, vehicle, path[i - 1], path[i], traversal)) return false;
   }
   return true;
 }
 
 }  // namespace
 
-static bool checkPoseFree(const Costmap& cm, const Vehicle& vehicle,
-                          const PathPoint& pose,
-                          std::vector<std::array<int, 2>>* blocked = nullptr) {
-  if (!std::isfinite(pose.x) || !std::isfinite(pose.y) ||
-      !std::isfinite(pose.yaw) || !std::isfinite(vehicle.length) ||
-      !std::isfinite(vehicle.width) || !std::isfinite(vehicle.height) ||
-      !std::isfinite(vehicle.headroom) || !std::isfinite(vehicle.safety_margin) ||
-      vehicle.length <= 0.0 || vehicle.width <= 0.0 || vehicle.height <= 0.0 ||
-      vehicle.headroom < 0.0 || vehicle.safety_margin < 0.0) {
-    return false;
-  }
-
-  // 安全余度通过足迹扩张一次实现，故这里特意不读取 inflated，避免二次膨胀。
-  const double half_length = vehicle.length * 0.5 + vehicle.safety_margin;
-  const double half_width = vehicle.width * 0.5 + vehicle.safety_margin;
-  const double cosine = std::cos(pose.yaw);
-  const double sine = std::sin(pose.yaw);
-  const double extent_x = std::abs(cosine) * half_length + std::abs(sine) * half_width;
-  const double extent_y = std::abs(sine) * half_length + std::abs(cosine) * half_width;
-  if (!std::isfinite(half_length) || !std::isfinite(half_width) ||
-      !std::isfinite(cosine) || !std::isfinite(sine) || !std::isfinite(extent_x) ||
-      !std::isfinite(extent_y)) {
-    return false;
-  }
-  int center_row = 0;
-  int center_col = 0;
-  if (!worldToCellSafe(cm, pose.x, pose.y, center_row, center_col) ||
-      !cm.inBounds(center_row, center_col)) {
-    return false;
-  }
-  const double center_ground = cm.ground_z[cm.index(center_row, center_col)];
-  if (!std::isfinite(center_ground)) {
-    if (blocked) blocked->push_back({center_row, center_col});
-    return false;
-  }
-  // 车辆姿态以中心地面为参考，整块足迹均以同一车顶高度检查净空。
-  const double vehicle_top = center_ground + vehicle.lethalHeight();
-  if (!std::isfinite(vehicle_top)) return false;
-
-  // 先扫描旋转矩形包围盒，再用分离轴定理只保留真实相交格，避免稀疏采样漏过角落。
-  int first_row = 0;
-  int first_col = 0;
-  int last_row = 0;
-  int last_col = 0;
-  const double min_x = std::nextafter(pose.x - extent_x,
-                                      -std::numeric_limits<double>::infinity());
-  const double min_y = std::nextafter(pose.y - extent_y,
-                                      -std::numeric_limits<double>::infinity());
-  const double max_x = std::nextafter(pose.x + extent_x,
-                                      std::numeric_limits<double>::infinity());
-  const double max_y = std::nextafter(pose.y + extent_y,
-                                      std::numeric_limits<double>::infinity());
-  if (!worldToCellSafe(cm, min_x, min_y, first_row, first_col) ||
-      !worldToCellSafe(cm, max_x, max_y, last_row, last_col) ||
-      first_row < 0 || first_col < 0 || last_row >= cm.rows || last_col >= cm.cols) {
-    return false;
-  }
-
-  const double cell_half = cm.resolution * 0.5;
-  const double cell_on_obb_axis = cell_half * (std::abs(cosine) + std::abs(sine));
-  bool free = true;
-  for (int row = first_row; row <= last_row; ++row) {
-    for (int col = first_col; col <= last_col; ++col) {
-      double cell_x = 0.0;
-      double cell_y = 0.0;
-      cm.cellToWorld(row, col, cell_x, cell_y);
-      const double dx = cell_x - pose.x;
-      const double dy = cell_y - pose.y;
-      const bool overlaps =
-          std::abs(dx) <= extent_x + cell_half &&
-          std::abs(dy) <= extent_y + cell_half &&
-          std::abs(dx * cosine + dy * sine) <= half_length + cell_on_obb_axis &&
-          std::abs(-dx * sine + dy * cosine) <= half_width + cell_on_obb_axis;
-      if (overlaps && !rawCellFree(cm, row, col, vehicle_top)) {
-        if (!blocked) return false;
-        blocked->push_back({row, col});
-        free = false;
-      }
-    }
-  }
-  return free;
-}
-
 bool isPoseFree(const Costmap& cm, const Vehicle& vehicle, const PathPoint& pose) {
-  return checkPoseFree(cm, vehicle, pose);
+  return VehicleTraversal(cm, false).poseFree(vehicle, pose);
 }
 
 static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx,
@@ -590,12 +722,15 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
                                                     double max_snap_distance,
                                                     const Vehicle* vehicle = nullptr,
                                                     double time_limit_s = 0.0,
+                                                    const VehicleTraversal* traversal = nullptr,
                                                     SearchDiagnostics* diagnostic = nullptr) {
   SearchDiagnostics local_diagnostic;
   if (!diagnostic) diagnostic = &local_diagnostic;
   if (!hasMapStorage(cm) || !std::isfinite(sx) || !std::isfinite(sy) ||
       !std::isfinite(gx) || !std::isfinite(gy) ||
       !std::isfinite(max_snap_distance) || max_snap_distance < 0.0) {
+    diagnostic->completion = SearchCompletion::Invalid;
+    diagnostic->stop = "栅格搜索参数无效";
     return {};
   }
 
@@ -609,6 +744,7 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
         !worldToCellSafe(cm, gx, gy, goal_row, goal_col) ||
         !cm.inBounds(start_row, start_col) || !cm.inBounds(goal_row, goal_col)) {
       diagnostic->stop = "已预检端点超出地图范围";
+      diagnostic->completion = SearchCompletion::Invalid;
       return {};
     }
   } else {
@@ -641,11 +777,11 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
     }
     return poseWithGround(cm, pose);
   };
+  const VehicleTraversal strict_traversal(cm, false);
+  const VehicleTraversal& rules = traversal ? *traversal : strict_traversal;
   const auto cellFree = [&](int row, int col) {
-    if (!gridCellFree(cm, row, col)) return false;
-    if (!vehicle) return true;
-    return rawCellFree(cm, row, col,
-        cm.ground_z[cm.index(row, col)] + vehicle->lethalHeight());
+    if (!vehicle) return gridCellFree(cm, row, col);
+    return rules.gridCellFree(row, col, vehicle);
   };
 
   if (vehicle && (!cellFree(start_row, start_col) || !cellFree(goal_row, goal_col))) {
@@ -658,7 +794,7 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
   if (vehicle && start_row == goal_row && start_col == goal_col) {
     PathPoint from = poseWithGround(cm, {sx, sy, std::atan2(gy - sy, gx - sx), 0.0});
     PathPoint to = poseWithGround(cm, {gx, gy, from.yaw, 0.0});
-    if (sweepLineFree(cm, *vehicle, from, to)) return {from, to};
+    if (sweepLineFree(cm, *vehicle, from, to, rules)) return {from, to};
     diagnostic->reject(to);
     diagnostic->stop = "同格端点之间的整车扫掠受阻";
     return {};
@@ -676,6 +812,7 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started)
                 .count() > time_limit_s) {
       diagnostic->stop = "达到时间上限";
+      diagnostic->completion = SearchCompletion::BudgetLimit;
       break;
     }
     const auto [f_score, current_g, row, col] = open.top();
@@ -733,14 +870,16 @@ static std::vector<PathPoint> planGridAStarWithSnap(const Costmap& cm, double sx
                   std::isfinite(cm.cost[next_index])
               ? std::max(0.0, std::min(100.0, cm.cost[next_index])) / 100.0
               : 0.0;
-      const float next_g = current_g + distance * static_cast<float>(1.0 + extra_cost);
-      if (next_g >= g_cost[next_index] - 1e-6F) continue;
-      // 每条候选边沿行驶方向检查整车足迹与净空；碰撞只淘汰此边，搜索继续绕行。
+      double low_exposure = 0.0;
       if (vehicle && !sweepLineFree(cm, *vehicle, position(row, col),
-                                     position(next_row, next_col))) {
+                                     position(next_row, next_col), rules,
+                                     &low_exposure)) {
         diagnostic->reject(position(next_row, next_col));
         continue;
       }
+      const float next_g = current_g + distance * static_cast<float>(1.0 + extra_cost) +
+                           static_cast<float>(rules.allowLow() ? 5.0 * low_exposure : 0.0);
+      if (next_g >= g_cost[next_index] - 1e-6F) continue;
       g_cost[next_index] = next_g;
       parent[next_index] = current_index;
       open.emplace(next_g + heuristic(next_row, next_col), next_g, next_row,
@@ -756,8 +895,9 @@ std::vector<PathPoint> planGridAStar(const Costmap& cm, double sx, double sy,
   return planGridAStarWithSnap(cm, sx, sy, gx, gy, 2.0);
 }
 
-bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
-               PathPoint& goal) {
+static bool autoGoalsWithTraversal(const Costmap& cm, const Vehicle& vehicle,
+                                   PathPoint& start, PathPoint& goal,
+                                   const VehicleTraversal& traversal) {
   if (!hasMapStorage(cm)) return false;
   const int count = cm.rows * cm.cols;
   // 自动演示端点须能容纳任意朝向的车辆。用含安全余量矩形的外接圆包围正方形筛选，
@@ -780,11 +920,11 @@ bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
   for (int row = 0; row < cm.rows; ++row) {
     for (int col = 0; col < cm.cols; ++col) {
       const int cell = cm.index(row, col);
-      if (!gridCellFree(cm, row, col)) continue;
+      if (!traversal.gridCellFree(row, col, &safe_vehicle)) continue;
       double x = 0.0;
       double y = 0.0;
       cm.cellToWorld(row, col, x, y);
-      vehicle_free[cell] = isPoseFree(cm, safe_vehicle, {x, y, 0.0, 0.0}) ? 1 : 0;
+      vehicle_free[cell] = traversal.poseFree(safe_vehicle, {x, y, 0.0, 0.0}) ? 1 : 0;
     }
   }
   const auto cellFree = [&cm, &vehicle_free](int row, int col) {
@@ -873,7 +1013,8 @@ bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
   const PathPoint checked_start = poseWithGround(cm, {sx, sy, yaw, 0.0});
   const PathPoint checked_goal = poseWithGround(cm, {gx, gy, yaw, 0.0});
   if (!std::isfinite(checked_start.z) || !std::isfinite(checked_goal.z) ||
-      !isPoseFree(cm, vehicle, checked_start) || !isPoseFree(cm, vehicle, checked_goal)) {
+      !traversal.poseFree(vehicle, checked_start) ||
+      !traversal.poseFree(vehicle, checked_goal)) {
     return false;
   }
   // 保留 NaN 语义，调用方可在有中间点时按相邻路径点推导航向。
@@ -882,9 +1023,19 @@ bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
   return true;
 }
 
-std::vector<WaypointCheck> checkWaypoints(const Costmap& cm, const Vehicle& vehicle,
-                                         const std::vector<PathPoint>& waypoints,
-                                         const PlannerOptions& options) {
+bool autoGoals(const Costmap& cm, const Vehicle& vehicle, PathPoint& start,
+               PathPoint& goal) {
+  const VehicleTraversal strict(cm, false);
+  if (autoGoalsWithTraversal(cm, vehicle, start, goal, strict)) return true;
+  return autoGoalsWithTraversal(cm, vehicle, start, goal, VehicleTraversal(cm, true));
+}
+
+namespace {
+
+std::vector<WaypointCheck> buildWaypointChecks(
+    const Costmap& cm, const Vehicle& vehicle,
+    const std::vector<PathPoint>& waypoints, const PlannerOptions& options,
+    const VehicleTraversal& traversal, const VehicleTraversal& strict) {
   std::vector<WaypointCheck> checks;
   checks.reserve(waypoints.size());
   for (size_t i = 0; i < waypoints.size(); ++i) {
@@ -906,8 +1057,11 @@ std::vector<WaypointCheck> checkWaypoints(const Costmap& cm, const Vehicle& vehi
     pose.yaw = std::isfinite(pose.yaw) ? normalizeYaw(pose.yaw) : 0.0;
     pose = poseWithGround(cm, pose);
     check.accepted = pose;
-    check.requested_valid = checkPoseFree(cm, vehicle, pose, &check.blocked_cells);
-    check.valid = snapPose(cm, vehicle, pose, options, check.explicit_yaw, check.accepted);
+    check.requested_valid = strict.poseFree(vehicle, pose, &check.blocked_cells);
+    check.valid = snapPose(cm, vehicle, pose, options, check.explicit_yaw,
+                           traversal, check.accepted);
+    check.low_obstacle_required = check.valid && !strict.poseFree(
+        vehicle, check.accepted);
     if (!hasMapStorage(cm)) {
       check.reason = "代价地图数据不完整";
     } else if (!std::isfinite(pose.x) || !std::isfinite(pose.y)) {
@@ -920,6 +1074,8 @@ std::vector<WaypointCheck> checkWaypoints(const Costmap& cm, const Vehicle& vehi
              << (check.explicit_yaw ? "保持指定朝向" : "检查离散朝向")
              << "未找到完整车辆足迹和净空均有效的位姿";
       check.reason = stream.str();
+    } else if (check.low_obstacle_required) {
+      check.reason = "完整车辆足迹仅在允许低障通行时有效";
     } else if (check.requested_valid) {
       check.reason = "原始位姿通过整车足迹和净空检查";
     } else if (std::hypot(check.accepted.x - pose.x, check.accepted.y - pose.y) < 1e-9) {
@@ -932,121 +1088,281 @@ std::vector<WaypointCheck> checkWaypoints(const Costmap& cm, const Vehicle& vehi
   return checks;
 }
 
-PlanResult planWaypoints(const Costmap& cm, const Vehicle& vehicle,
-                         const std::vector<PathPoint>& waypoints,
-                         const PlannerOptions& options) {
-  PlanResult result;
-  if (!hasMapStorage(cm)) {
-    result.message = "代价地图数据不完整，无法规划";
-    return result;
+double pathLowExposure(const Costmap& cm, const Vehicle& vehicle,
+                      const std::vector<PathPoint>& path,
+                      const VehicleTraversal& traversal, bool use_curves,
+                      bool& touched_low, size_t begin = 0,
+                      size_t end = std::numeric_limits<size_t>::max()) {
+  double exposure = 0.0;
+  touched_low = false;
+  if (path.empty() || begin >= path.size()) {
+    return path.empty() ? std::numeric_limits<double>::infinity() : 0.0;
   }
-  if (waypoints.size() < 2) {
-    result.message = "至少需要起点和终点";
-    return result;
+  end = std::min(end, path.size() - 1);
+  if (begin > end) return 0.0;
+  for (size_t i = begin; i <= end; ++i) {
+    const auto& pose = path[i];
+    double fraction = 0.0;
+    if (!traversal.poseFree(vehicle, pose, nullptr, &fraction)) {
+      return std::numeric_limits<double>::infinity();
+    }
+    touched_low = touched_low || fraction > 0.0;
   }
-  if (options.planner != "hybrid" && options.planner != "grid") {
-    result.message = "未知规划器：" + options.planner;
-    return result;
-  }
-
-  result.checks = checkWaypoints(cm, vehicle, waypoints, options);
-  std::vector<PathPoint> snapped;
-  snapped.reserve(waypoints.size());
-  for (size_t i = 0; i < result.checks.size(); ++i) {
-    const auto& check = result.checks[i];
-    if (!check.valid) {
-      if (result.failed_waypoint < 0) {
-        result.failed_waypoint = static_cast<int>(i);
-        const std::string name = i == 0 ? "起点" :
-            i + 1 == waypoints.size() ? "终点" : "中间点 " + std::to_string(i);
-        result.message = name + "（第 " + std::to_string(i + 1) +
-                         " 个路径点）预检失败：" + check.reason;
+  for (size_t i = begin + 1; i <= end; ++i) {
+    bool safe = false;
+    if (use_curves) {
+      double signed_length = 0.0;
+      double curvature = 0.0;
+      if (!makeConstantCurve(path[i - 1], path[i], vehicle, signed_length,
+                             curvature)) {
+        return std::numeric_limits<double>::infinity();
       }
+      safe = sweepCurveFree(cm, vehicle, path[i - 1], signed_length, curvature,
+                            traversal, &exposure);
     } else {
-      snapped.push_back(check.accepted);
+      safe = sweepLineFree(cm, vehicle, path[i - 1], path[i], traversal,
+                           &exposure);
+    }
+    if (!safe) {
+      return std::numeric_limits<double>::infinity();
     }
   }
-  if (result.failed_waypoint >= 0) return result;
-  result.waypoints = snapped;
+  touched_low = touched_low || exposure > 1e-9;
+  return exposure;
+}
 
-  PathPoint current = snapped.front();
-  bool used_reference = options.planner == "grid";
-  std::vector<PathPoint> full_path;
-  for (size_t segment = 0; segment + 1 < snapped.size(); ++segment) {
-    const PathPoint& target = snapped[segment + 1];
-    std::vector<PathPoint> section;
-    SearchDiagnostics hybrid_diagnostic, grid_diagnostic;
-    bool section_reference = options.planner == "grid";
-    if (!section_reference) {
-      section = planHybrid(cm, vehicle, current, target, options,
-                           result.checks[segment + 1].explicit_yaw,
-                           &hybrid_diagnostic);
+struct SegmentSearch {
+  std::vector<PathPoint> path;
+  bool reference = false;
+  SearchDiagnostics hybrid, grid;
+};
+
+class WaypointPlanner {
+ public:
+  WaypointPlanner(const Costmap& map, Vehicle vehicle, PlannerOptions options)
+      : map_(map), vehicle_(vehicle), options_(std::move(options)) {}
+
+  PlanResult plan(const std::vector<PathPoint>& waypoints) const {
+    PlanResult result;
+    if (!hasMapStorage(map_)) {
+      result.message = "代价地图数据不完整，无法规划";
+      return result;
     }
-    if (section.empty()) {
-      section = planGridAStarWithSnap(cm, current.x, current.y, target.x, target.y,
-                                      options.snap_distance, &vehicle,
-                                      options.time_limit_s, &grid_diagnostic);
-      section_reference = true;
-      if (!section.empty()) {
-        section.front().yaw = current.yaw;
-        if (result.checks[segment + 1].explicit_yaw) section.back().yaw = target.yaw;
-        if (!referencePathSafe(cm, vehicle, section)) {
-          grid_diagnostic.stop = "最终整车路径复核未通过";
-          section.clear();
-        }
-      }
+    if (waypoints.size() < 2) {
+      result.message = "至少需要起点和终点";
+      return result;
     }
-    if (section.empty()) {
-      std::ostringstream stream;
-      stream << "第 " << (segment + 1) << "/" << (snapped.size() - 1)
-             << " 段规划失败：";
-      if (options.planner == "hybrid") {
-        stream << hybrid_diagnostic.describe("Hybrid") << "；";
-      }
-      stream << grid_diagnostic.describe("整车栅格参考搜索")
-             << "。端点预检通过不代表两点之间可达";
-      result.message = stream.str();
-      result.failed_segment = static_cast<int>(segment);
-      result.path.clear();
+    if (options_.planner != "hybrid" && options_.planner != "grid") {
+      result.message = "未知规划器：" + options_.planner;
       return result;
     }
 
-    for (auto& pose : section) pose = poseWithGround(cm, pose);
-    if (options.smooth) {
-      const auto smoothed = smoothCurvaturePath(cm, vehicle, section);
-      if (referencePathSafe(cm, vehicle, smoothed)) section = smoothed;
-    }
-    if (full_path.empty()) {
-      full_path.insert(full_path.end(), section.begin(), section.end());
-    } else {
-      const size_t begin =
-          std::hypot(full_path.back().x - section.front().x,
-                     full_path.back().y - section.front().y) < 1e-6
-              ? 1
-              : 0;
-      full_path.insert(full_path.end(), section.begin() + begin, section.end());
-    }
-    current = section.back();
-    // 自动航向的候选只用于放车预检；下一段从路径实际到达位姿继续，
-    // 不强行旋回候选朝向。waypoints 保持吸附目标语义，实际位姿保存在 path。
-    used_reference = used_reference || section_reference;
-  }
+    const VehicleTraversal strict(map_, false);
+    const VehicleTraversal relaxed(map_, true);
+    const bool explicit_allow = options_.low_obstacle_policy == LowObstaclePolicy::Allow;
+    const bool may_relax = options_.low_obstacle_policy == LowObstaclePolicy::PreferAvoid;
+    const auto strict_checks = buildWaypointChecks(map_, vehicle_, waypoints,
+                                                    options_, strict, strict);
+    const auto conditional_checks = may_relax
+        ? buildWaypointChecks(map_, vehicle_, waypoints, options_, relaxed, strict)
+        : std::vector<WaypointCheck>{};
+    result.checks = explicit_allow
+        ? buildWaypointChecks(map_, vehicle_, waypoints, options_, relaxed, strict)
+        : strict_checks;
+    if (explicit_allow) result.preference_message = "按显式配置允许低障通行";
 
-  if (full_path.empty()) {
-    result.message = "规划结果为空";
+    if (may_relax) {
+      for (size_t i = 0; i < result.checks.size(); ++i) {
+        if (!strict_checks[i].valid && conditional_checks[i].valid) {
+          result.checks[i] = conditional_checks[i];
+        }
+      }
+    }
+    for (size_t i = 0; i < result.checks.size(); ++i) {
+      if (result.checks[i].valid) continue;
+      setWaypointFailure(result, i, waypoints.size());
+      return result;
+    }
+
+    std::vector<PathPoint> selected_waypoints;
+    selected_waypoints.reserve(result.checks.size());
+    for (const auto& check : result.checks) selected_waypoints.push_back(check.accepted);
+    result.waypoints = selected_waypoints;
+    PathPoint current = selected_waypoints.front();
+    bool used_reference = options_.planner == "grid";
+    std::vector<PathPoint> full_path;
+    double low_exposure = 0.0;
+    bool touched_low = false;
+
+    for (size_t segment = 0; segment + 1 < selected_waypoints.size(); ++segment) {
+      const PathPoint target = selected_waypoints[segment + 1];
+      const bool strict_start = strict_checks[segment].valid && strict.poseFree(vehicle_, current);
+      const bool strict_goal = strict_checks[segment + 1].valid;
+      bool use_relaxed = explicit_allow || (may_relax && (!strict_start || !strict_goal));
+      SegmentSearch search;
+      if (!use_relaxed) {
+        search = planSegment(current, target, result.checks[segment + 1].explicit_yaw,
+                             strict);
+        if (search.path.empty() && may_relax && strictSearchExhausted(search)) {
+          use_relaxed = true;
+          result.preference_message = "严格路段搜索队列耗尽，才开始评估低障次优路线";
+        }
+      } else if (may_relax) {
+        result.preference_message = "必需路径点或当前位姿只有在允许低障通行时有效";
+      }
+
+      if (use_relaxed) {
+        result.low_obstacle_relaxed = true;
+        search = planSegment(current, target, result.checks[segment + 1].explicit_yaw,
+                             relaxed);
+      }
+      if (search.path.empty()) {
+        result.failed_segment = static_cast<int>(segment);
+        if (may_relax && !result.low_obstacle_relaxed &&
+            !strictSearchExhausted(search)) {
+          result.preference_message = "严格搜索达到预算或未完成，无法确认是否存在安全路线；未放行低障";
+        }
+        result.message = segmentFailure(segment, selected_waypoints.size() - 1,
+                                        search, use_relaxed);
+        return result;
+      }
+
+      const VehicleTraversal& traversal = use_relaxed ? relaxed : strict;
+      for (auto& pose : search.path) pose = poseWithGround(map_, pose);
+      if (options_.smooth) {
+        const auto smoothed = smoothCurvaturePath(map_, vehicle_, search.path,
+                                                   traversal, !search.reference);
+        bool ignored_low = false;
+        const double smoothed_exposure = pathLowExposure(
+            map_, vehicle_, smoothed, traversal, !search.reference, ignored_low);
+        if (std::isfinite(smoothed_exposure)) search.path = smoothed;
+      }
+      bool segment_touched_low = false;
+      const double segment_exposure = pathLowExposure(
+          map_, vehicle_, search.path, traversal, !search.reference,
+          segment_touched_low);
+      if (!std::isfinite(segment_exposure)) {
+        result.failed_segment = static_cast<int>(segment);
+        result.message = "最终路径复核未通过车辆足迹、净空或路径几何检查";
+        return result;
+      }
+      low_exposure += segment_exposure;
+      touched_low = touched_low || segment_touched_low;
+      if (full_path.empty()) {
+        full_path.insert(full_path.end(), search.path.begin(), search.path.end());
+      } else {
+        const size_t begin = std::hypot(full_path.back().x - search.path.front().x,
+                                        full_path.back().y - search.path.front().y) < 1e-6
+                                 ? 1 : 0;
+        full_path.insert(full_path.end(), search.path.begin() + begin, search.path.end());
+      }
+      current = search.path.back();
+      used_reference = used_reference || search.reference;
+    }
+
+    if (full_path.empty()) {
+      result.message = "规划结果为空";
+      return result;
+    }
+    for (auto& pose : full_path) pose = poseWithGround(map_, pose);
+    result.low_obstacle_used = touched_low || low_exposure > 1e-9;
+    result.success = true;
+    result.fallback = used_reference;
+    result.path = std::move(full_path);
+    if (used_reference) {
+      result.message = "已返回经过车辆足迹碰撞检查的栅格参考路径；该路径不保证满足最小转弯半径";
+    } else {
+      result.message = "Hybrid A* 曲率路径规划成功";
+    }
+    if (result.low_obstacle_used) result.message += "；路线按次优策略接触了低障";
+    else if (result.low_obstacle_relaxed) result.message += "；已评估低障次优策略，但最终路径未接触低障";
+    else if (may_relax) result.preference_message = "已找到无低障路线，未进入次优阶段";
     return result;
   }
-  for (auto& pose : full_path) pose = poseWithGround(cm, pose);
-  result.success = true;
-  result.fallback = used_reference;
-  result.path = std::move(full_path);
-  if (used_reference) {
-    result.message =
-        "已返回经过车辆足迹碰撞检查的栅格参考路径；该路径不保证满足最小转弯半径";
-  } else {
-    result.message = "Hybrid A* 曲率路径规划成功";
+
+ private:
+  bool strictSearchExhausted(const SegmentSearch& search) const {
+    return options_.planner == "grid"
+        ? search.grid.completion == SearchCompletion::QueueExhausted
+        : search.hybrid.completion == SearchCompletion::QueueExhausted &&
+              search.grid.completion == SearchCompletion::QueueExhausted;
   }
-  return result;
+
+  SegmentSearch planSegment(const PathPoint& start, const PathPoint& goal,
+                            bool explicit_goal_yaw,
+                            const VehicleTraversal& traversal) const {
+    SegmentSearch result;
+    if (options_.planner == "hybrid") {
+      result.path = planHybrid(map_, vehicle_, start, goal, options_,
+                               explicit_goal_yaw, traversal, &result.hybrid);
+    }
+    if (!result.path.empty()) return result;
+    result.path = planGridAStarWithSnap(map_, start.x, start.y, goal.x, goal.y,
+                                        options_.snap_distance, &vehicle_,
+                                        options_.time_limit_s, &traversal,
+                                        &result.grid);
+    result.reference = true;
+    if (!result.path.empty()) {
+      result.path.front().yaw = start.yaw;
+      if (explicit_goal_yaw) result.path.back().yaw = goal.yaw;
+      if (!referencePathSafe(map_, vehicle_, result.path, traversal)) {
+        result.grid.stop = "最终整车路径复核未通过";
+        result.grid.completion = SearchCompletion::Invalid;
+        result.path.clear();
+      }
+    }
+    return result;
+  }
+
+  void setWaypointFailure(PlanResult& result, size_t i, size_t count) const {
+    result.failed_waypoint = static_cast<int>(i);
+    const std::string name = i == 0 ? "起点" :
+        i + 1 == count ? "终点" : "中间点 " + std::to_string(i);
+    result.message = name + "（第 " + std::to_string(i + 1) +
+                     " 个路径点）预检失败：" + result.checks[i].reason;
+  }
+
+  std::string segmentFailure(size_t segment, size_t count,
+                             const SegmentSearch& search,
+                             bool relaxed) const {
+    std::ostringstream stream;
+    stream << "第 " << (segment + 1) << "/" << count << " 段规划失败：";
+    if (options_.planner == "hybrid") stream << search.hybrid.describe("Hybrid") << "；";
+    stream << search.grid.describe("整车栅格参考搜索")
+           << "。端点预检通过不代表两点之间可达";
+    if (relaxed) stream << "；低障策略下仍未找到可验证路线";
+    return stream.str();
+  }
+
+  const Costmap& map_;
+  Vehicle vehicle_;
+  PlannerOptions options_;
+};
+
+}  // namespace
+
+std::vector<WaypointCheck> checkWaypoints(const Costmap& cm, const Vehicle& vehicle,
+                                         const std::vector<PathPoint>& waypoints,
+                                         const PlannerOptions& options) {
+  const VehicleTraversal strict(cm, false);
+  const VehicleTraversal allow(cm, true);
+  const VehicleTraversal& selected = options.low_obstacle_policy == LowObstaclePolicy::Allow
+                                          ? allow : strict;
+  auto checks = buildWaypointChecks(cm, vehicle, waypoints, options, selected, strict);
+  if (options.low_obstacle_policy != LowObstaclePolicy::PreferAvoid) return checks;
+  const VehicleTraversal relaxed(cm, true);
+  const auto conditional = buildWaypointChecks(cm, vehicle, waypoints, options,
+                                                relaxed, strict);
+  for (size_t i = 0; i < checks.size(); ++i) {
+    if (!checks[i].valid && conditional[i].valid) checks[i] = conditional[i];
+  }
+  return checks;
+}
+
+PlanResult planWaypoints(const Costmap& cm, const Vehicle& vehicle,
+                         const std::vector<PathPoint>& waypoints,
+                         const PlannerOptions& options) {
+  return WaypointPlanner(cm, vehicle, options).plan(waypoints);
 }
 
 }  // namespace pcdnav

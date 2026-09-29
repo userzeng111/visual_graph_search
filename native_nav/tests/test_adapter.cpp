@@ -50,6 +50,10 @@ void checkAdapter() {
   require(map.ground_patch[slope]==-1 && map.ground_model_cell[slope]==slope &&
           map.ground_evidence[slope]==1,"外部模型来源记录错误");
   require((map.layer_mask[obstacle]&14)==14 && map.lethal[obstacle],"同格多高度实体被覆盖");
+  require(std::fabs(map.ceiling_z[obstacle]-height(3.25,3.25)-.15)<1e-6 &&
+          std::fabs(map.non_low_ceiling_z[obstacle]-height(3.25,3.25)-.7)<1e-6,
+          "排除低障后的净空必须保留同格车体实体，不能跳到高空层");
+  require(std::isnan(map.non_low_ceiling_z[hole]),"未观测地面的低障通行净空必须保持未知");
   require(map.region[hole]==5 && std::isnan(map.ground_z[hole]),"模拟面擅自填充未观测空格");
   require(map.region[0]==5 && std::isnan(map.ground_z[0]),"模型边界擅自变成可行地面");
 
@@ -61,6 +65,8 @@ void checkAdapter() {
           completed.ground_evidence[hole]==3 && completed.ground_patch[hole]==-1 &&
           completed.ground_model_cell[hole]==-1,"小孔坡度或推断来源错误");
   require(completed.region[0]==5 && completed.lethal[obstacle],"补全放行了边缘缺测或实体");
+  require(completed.non_low_ceiling_z[hole]==completed.ceiling_z[hole],
+          "补全后的条件通行净空必须沿用审核通过的净空来源");
 
   GroundResult no_observation=ground;
   no_observation.ground=CloudPtr(new CloudT);

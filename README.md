@@ -8,6 +8,8 @@
 
 点云功能已整合到主目录：`electron_app/` 为主窗口，`native_nav/` 为 C++/PCL/VTK 核心。原 PyGame 二维演示仍由 `runner.py` 启动。
 
+Electron已按MVC拆分：`models/`管理状态和参数，`views/`负责表单、二维画布及VTK帧展示，`controllers/`协调用户操作；`renderer.js`仅装配入口。原生任务由`services/pcd_navigation_service.js`统一调用，不依赖Electron或DOM，C++算法保持独立。MVC与独立服务已通过自动回归和用户实测。可运行`node electron_app/check_service.js`直接验证无界面的建图与规划；结构、调用方式及回归见[Electron MVC与算法解耦](native_nav/docs/20260928-ElectronMVC与算法解耦.md)。
+
 日常使用可双击根目录 `start_pcd_nav.cmd`，或执行下面命令。普通启动复用已有Release程序；没有可执行文件时自动构建。修改C++后先关闭主窗口，再使用 `-Build` 重新编译并启动。
 
 ```powershell
@@ -17,6 +19,10 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 ```
 
 启动脚本兼容 Windows PowerShell 5.1 和 PowerShell 7；含中文的 `.ps1` 文件须保留 UTF-8 BOM 编码。
+
+`start_pcd_nav.cmd` 调用 PowerShell 脚本；脚本通过 CMake 构建 `native_nav/` 中的 C++ 核心，再启动 Electron 主窗口。界面 HTML/CSS/JavaScript 由已安装的 Electron 直接加载，当前未接入 CMake 启动目标或发布打包流程。`file:///` 地址用于访问文件，启动请双击 `.cmd` 或在终端执行上述命令；当前界面使用 Electron，未使用 Qt。
+
+对外交付还需收集 Electron 运行时、C++ Release 程序及其 DLL，并适配发布目录路径；当前启动脚本用于开发环境，尚未生成独立发行包。外部程序可通过原生 `pcdnav_cli` 命令行传参调用算法。
 
 本机默认依赖 PCL `D:/DevTools/PCL 1.12.1`、Electron `D:/DevTools/electron/node_modules/electron/dist/electron.exe`；可用 `PCDNAV_PCL_ROOT`、`PCDNAV_ELECTRON` 指定安装位置。主程序会保留原有 Path/PATH 并补齐 PCL、VTK、Boost 和 OpenNI2 的运行库路径。真实地图置于 `PCD/maps`，程序中选择 PCD 文件运行。
 
@@ -51,6 +57,8 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 
 当前仅完成阶段归档，用户仍反馈导航存在问题，尚未通过整体验收。新反馈复现与更广路线验证保留在 [后续待办](worklog/active/pcd_nav/20260921-13-导航剩余问题与后续验证.md)，garden五点首段继续待复测。
 
+低障通行已改为普通路线优先，必要时才评估条件通行；车体障碍、未知/待定实体及顶部净空约束继续有效。主窗口和内嵌VTK分别说明端点是否需要低障通行、最终路线是否实际经过低障。原地图分类保留，规划策略封装为对象；C++、界面状态及真实地图回归通过，用户已认可，已与MVC重构共同归档。见[设计与验证](native_nav/docs/20260928-低障优先避让与条件通行.md)及本机[路线图](native_nav/validation/low_obstacle_20260928/index.html)。
+
 三后端已接入主窗口：自实现（默认）、固定版本 grid_map、CSF，共用 C++ `CostmapAdapter`、车辆分类、预检与规划。两张真实地图×三后端建图/曲率规划、主窗口选点/地图复用/内嵌VTK及重启恢复已验证，原自实现地图与改造前逐格一致。参数和显示自动保存，切换后端需重建。见 [实施与验证](native_nav/docs/20260921-三后端实施与验证.md)；旧66张阶段图属于已清理的过程产物。本阶段已按用户要求归档；CSF地面容差较宽，减少低障不等于更准确，整图语义及原导航问题继续保留待验。
 
 开源后端另提供原生输出入口：完整原始 PCD 按固定上游默认参数直接生成 grid_map 高程地图，或 CSF 地面/非地面分类及布料面。该入口跳过项目去噪、二次分类和补全，结果在主窗口内嵌 VTK 查看，不用于车辆规划。原始矩阵、索引和点云单独导出；CLI 使用 `--native-output --ground-backend grid_map` 或 `csf`，详见 [原生输出说明](native_nav/README.md#开源算法原生输出)。
@@ -80,6 +88,7 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 | 3 | 真实地图全流程、同区域对照与固定路线失败诊断 | [全流程运行与多算法对比](native_nav/docs/20260922-全流程运行与多算法对比.md) |
 | 4 | 自定义与CSF统一0.06m参数的基线测试 | [统一参数测试](native_nav/docs/20260923-自定义与CSF统一参数测试.md) |
 | 5 | 分类/拟合0.2m参数、变化分析与复现命令 | [0.2m测试报告](native_nav/docs/20260924-自定义与CSF二十厘米阈值测试.md) |
+| 6 | Electron MVC职责、独立算法服务调用与回归 | [MVC与算法解耦](native_nav/docs/20260928-ElectronMVC与算法解耦.md) |
 
 文档与验证脚本随Git保存；PCD、截图和大型导出数据保存在本机 `native_nav/validation/`，仅检出代码不会获得全部图片。旧阶段过程截图、日志和已被C++方案取代的Python/Open3D方案已清理，仍可从Git历史恢复；本机现有0.06m、0.2m结果保留。grid_map保留历史原理与对比结果，当前优化范围仍为自定义和CSF。
 
@@ -105,7 +114,7 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 | `hybrid_astar.py` | 简化 Hybrid A\* 恢复规划器 |
 | `ui_metrics.py` | 算法运行耗时统计 |
 | `native_nav/` | 当前离线 PCD 导航核心：C++17、PCL、VTK、局部地面与车辆规划 CLI |
-| `electron_app/` | 当前点云导航 UI：调用 `native_nav` CLI，显示代价图与分步点云 |
+| `electron_app/` | 点云导航MVC界面及独立Node算法服务：调用 `native_nav` CLI，显示代价图与分步点云 |
 | `tests/` | 原 2D 演示的单元测试 |
 
 ### PCD 车辆导航（当前 C++ 离线入口）

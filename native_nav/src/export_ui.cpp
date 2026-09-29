@@ -52,6 +52,7 @@ std::string waypointChecksJson(const std::vector<WaypointCheck>& checks) {
     f<<",\"valid\":"<<(check.valid?"true":"false")
      <<",\"requested_valid\":"<<(check.requested_valid?"true":"false")
      <<",\"explicit_yaw\":"<<(check.explicit_yaw?"true":"false")
+     <<",\"low_obstacle_required\":"<<(check.low_obstacle_required?"true":"false")
      <<",\"reason\":"<<quoted(check.reason)<<",\"blocked_cells\":[";
     for(size_t j=0;j<check.blocked_cells.size();++j) {
       if(j)f<<',';
@@ -65,7 +66,10 @@ std::string planResultJson(const PlanResult& plan) {
   std::ostringstream f;f<<std::setprecision(17);
   f<<"{\"success\":"<<(plan.success?"true":"false")<<",\"fallback\":"<<(plan.fallback?"true":"false")
    <<",\"message\":"<<quoted(plan.message)<<",\"failed_segment\":"<<plan.failed_segment
-   <<",\"failed_waypoint\":"<<plan.failed_waypoint<<",\"points\":";
+   <<",\"failed_waypoint\":"<<plan.failed_waypoint
+   <<",\"low_obstacle_used\":"<<(plan.low_obstacle_used?"true":"false")
+   <<",\"low_obstacle_relaxed\":"<<(plan.low_obstacle_relaxed?"true":"false")
+   <<",\"preference_message\":"<<quoted(plan.preference_message)<<",\"points\":";
   points(f,plan.path);f<<",\"waypoints\":";points(f,plan.waypoints);
   f<<",\"checks\":"<<waypointChecksJson(plan.checks)<<'}';return f.str();
 }
@@ -186,6 +190,26 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     }
     const std::string backend_id=ground.backend_id.empty()?options.ground_backend:ground.backend_id;
     const std::string backend_label=ground.backend_label.empty()?backend_id:ground.backend_label;
+    if(cm.non_low_ceiling_z.size()!=cm.region.size()) {
+      throw std::runtime_error("排除低障后的净空图层尺寸无效");
+    }
+    std::vector<uint8_t> non_low_ceiling_known(cm.non_low_ceiling_z.size(),0);
+    for(size_t i=0;i<cm.non_low_ceiling_z.size();++i) {
+      const double ceiling=cm.non_low_ceiling_z[i];
+      non_low_ceiling_known[i]=std::isfinite(ceiling)?2:
+          (std::isinf(ceiling)&&ceiling>0?1:0);
+    }
+    for(const auto& record:cm.ground_completions) {
+      if(record.clearance_inferred&&record.index>=0&&
+         static_cast<size_t>(record.index)<non_low_ceiling_known.size()&&
+         non_low_ceiling_known[record.index]) {
+        non_low_ceiling_known[record.index]+=2;
+      }
+    }
+    auto non_low_known_output=output(dir/"non_low_ceiling_known.raw");
+    non_low_known_output.write(reinterpret_cast<const char*>(non_low_ceiling_known.data()),
+                               static_cast<std::streamsize>(non_low_ceiling_known.size()));
+    non_low_known_output.close();
     const std::string ground_model=backend_id=="local"
         ? "粗 RANSAC 种子与区域生长保留局部高程；补全记录区分真实点回收和有界缺口推断，净空推断单独标记；ground_surface=-1表示粗种子来源"
         : backend_id=="grid_map"
@@ -255,6 +279,8 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     for(size_t i=0;i<cm.reference_ground_z.size();++i){if(i)f<<',';number(f,cm.reference_ground_z[i]);}
     f<<"],\"ceiling_z\":[";
     for(size_t i=0;i<cm.ceiling_z.size();++i){if(i)f<<',';number(f,cm.ceiling_z[i]);}
+    f<<"],\"non_low_ceiling_z\":[";
+    for(size_t i=0;i<cm.non_low_ceiling_z.size();++i){if(i)f<<',';number(f,cm.non_low_ceiling_z[i]);}
     f<<"],\"cost\":[";
     for(size_t i=0;i<cm.cost.size();++i){if(i)f<<',';number(f,cm.cost[i]);}
     f<<"],\"patches\":[";

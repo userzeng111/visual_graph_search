@@ -9,7 +9,9 @@ const os = require('os');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const output = process.argv[2] ? path.resolve(process.argv[2]) : path.join(root, 'native_nav', 'validation', 'native_outputs_20260921', 'ui');
+const output = process.argv[2] ? path.resolve(process.argv[2]) : process.env.PCDNAV_UI_OUTPUT
+  ? path.resolve(process.env.PCDNAV_UI_OUTPUT)
+  : path.join(root, 'native_nav', 'validation', 'native_outputs_20260921', 'ui');
 const defaultElectron = 'D:\\DevTools\\electron\\node_modules\\electron\\dist\\electron.exe';
 const defaultPlaywright = 'C:\\Users\\曾云飞\\AppData\\Local\\npm-cache\\_npx\\31e32ef8478fbf80\\node_modules\\playwright';
 const defaultMap = path.join(root, 'PCD', 'maps', 'lio_park_GlobalMap.pcd');
@@ -63,7 +65,8 @@ async function pageFor(browser) {
       .find((candidate) => candidate.url().startsWith('file:'));
     if (page) {
       await page.waitForLoadState('domcontentloaded');
-      await page.waitForFunction(() => typeof settingsReady !== 'undefined' && settingsReady, null, { timeout: 30000 });
+      await page.waitForFunction(() => window.pcdnavMVC?.controller?.getState()?.settingsReady === true,
+        null, { timeout: 30000 });
       return page;
     }
     await wait(250);
@@ -81,8 +84,14 @@ async function launch(playwright, wrapper, userData) {
   });
   child.stdout.on('data', (data) => { stdout = (stdout + data).slice(-8000); });
   child.stderr.on('data', (data) => { stderr = (stderr + data).slice(-8000); });
-  const browser = await connect(playwright, port, child, () => `${stdout}\n${stderr}`);
-  return { child, browser, page: await pageFor(browser) };
+  let browser;
+  try {
+    browser = await connect(playwright, port, child, () => `${stdout}\n${stderr}`);
+    return { child, browser, page: await pageFor(browser) };
+  } catch (error) {
+    await disposeFailedLaunch(browser, child);
+    throw error;
+  }
 }
 
 async function closeApplication(session) {
@@ -91,6 +100,20 @@ async function closeApplication(session) {
   for (let attempt = 0; attempt < 100 && session.child.exitCode === null; ++attempt) await wait(100);
   await session.browser.close().catch(() => {});
   if (session.child.exitCode === null) session.child.kill();
+}
+
+async function disposeFailedLaunch(browser, child) {
+  if (browser) {
+    try {
+      const page = browser.contexts().flatMap((context) => context.pages())
+        .find((candidate) => candidate.url().startsWith('file:'));
+      if (page) await page.evaluate(() => window.close());
+    } catch (_) { /* 测试窗口可能尚未创建，继续结束本脚本启动的进程。 */ }
+    await browser.close().catch(() => {});
+  }
+  for (let attempt = 0; attempt < 100 && child.exitCode === null; ++attempt) await wait(100);
+  if (child.exitCode === null) child.kill();
+  for (let attempt = 0; attempt < 100 && child.exitCode === null; ++attempt) await wait(100);
 }
 
 async function setMap(page, file) {
@@ -103,13 +126,15 @@ async function setMap(page, file) {
 }
 
 async function diagnostics(page, name) {
-  const state = await page.evaluate(() => ({
-    running,
-    hasCostmap: !!navView,
-    nativeBackend: nativeView?.meta?.backend_id || '',
+  const state = await page.evaluate(() => {
+    const ui = window.pcdnavMVC.controller.getState();
+    return {
+    running: ui.running,
+    hasCostmap: !!ui.navView,
+    nativeBackend: ui.nativeView?.meta?.backend_id || '',
     status: document.getElementById('statusNav').textContent,
     log: document.getElementById('log').textContent.slice(-5000),
-  }));
+  }; });
   const screenshot = path.join(output, name);
   await page.screenshot({ path: screenshot }).catch(() => {});
   return { ...state, screenshot };
@@ -121,15 +146,44 @@ function diagnosticText(state) {
 }
 
 async function vtkState(page) {
-  return page.evaluate(() => ({ sequence: vtkFrameSequence, src: document.getElementById('cvDbg').src }));
+  return page.evaluate(() => ({ sequence: window.pcdnavMVC.controller.getState().vtkFrameSequence,
+    src: document.getElementById('cvDbg').src }));
 }
 
-async function waitFrame(page, before, name) {
-  await page.waitForFunction(({ sequence, src }) => vtkFrameSequence > sequence && document.getElementById('cvDbg').src !== src,
-    before, { timeout: 45000 }).catch(async () => {
-      const state = await diagnostics(page, `99_${name}_frame_failure.png`);
-      throw new Error(`原生 VTK ${name} 未生成新图像帧：${diagnosticText(state)}`);
-    });
+async function waitFrame(page, before, name, minimumSequence = before.sequence + 1) {
+  try {
+    for (let attempt = 0; attempt < 4; ++attempt) {
+      await page.waitForFunction(({ sequence, src, minimumSequence }) => {
+        const state = window.pcdnavMVC.controller.getState();
+        const image = document.getElementById('cvDbg');
+        const idle = !state.vtkBusy && !state.vtkScheduled && !state.vtkNeedView &&
+          !state.vtkDirect && !state.vtkWheel && !state.vtkDrag;
+        return idle && state.vtkFrameSequence >= minimumSequence &&
+          state.vtkFrameSequence > sequence && image.src !== src &&
+          image.complete && image.naturalWidth > 0;
+      }, { ...before, minimumSequence }, { timeout: 45000 });
+
+      const decoded = await page.locator('#cvDbg').evaluate(async (image) => {
+        const src = image.src;
+        const sequence = window.pcdnavMVC.controller.getState().vtkFrameSequence;
+        await image.decode();
+        const state = window.pcdnavMVC.controller.getState();
+        return {
+          stable: image.src === src && state.vtkFrameSequence === sequence &&
+            !state.vtkBusy && !state.vtkScheduled && !state.vtkNeedView &&
+            !state.vtkDirect && !state.vtkWheel && !state.vtkDrag &&
+            image.complete && image.naturalWidth > 0,
+          sequence,
+          src,
+        };
+      });
+      if (decoded.stable && decoded.sequence > before.sequence && decoded.src !== before.src) return;
+    }
+    throw new Error('图像帧在解码期间仍有更新，无法确认最终帧');
+  } catch (error) {
+    const state = await diagnostics(page, `99_${name}_frame_failure.png`);
+    throw new Error(`原生 VTK ${name} 未完成新帧队列或图像解码：${diagnosticText(state)}；${error.message || error}`);
+  }
 }
 
 async function nativeRun(page, backend) {
@@ -142,22 +196,27 @@ async function nativeRun(page, backend) {
   await page.locator('#goal').fill('59.45,-51.92');
   await page.locator('#btnNativeOutput').click();
   try {
-    await page.waitForFunction((id) => !running && !navView && nativeView?.meta?.backend_id === id, backend,
+    await page.waitForFunction((id) => {
+      const ui = window.pcdnavMVC.controller.getState();
+      return !ui.running && !ui.navView && ui.nativeView?.meta?.backend_id === id;
+    }, backend,
       { timeout: 300000 });
   } catch (_) {
     const state = await diagnostics(page, `99_${backend}_native_failure.png`);
     throw new Error(`${backend} 原生输出没有建立独立会话：${diagnosticText(state)}`);
   }
-  const result = await page.evaluate(() => ({
-    meta: nativeView.meta,
-    stages: nativeView.stages,
+  const result = await page.evaluate(() => {
+    const native = window.pcdnavMVC.controller.getState().nativeView;
+    return {
+    meta: native.meta,
+    stages: native.stages,
     enabledStages: [...document.querySelectorAll('#stageSel option')].filter((option) => !option.disabled).map((option) => option.value),
     runDisabled: document.getElementById('btnRun').disabled,
     autoDisabled: document.getElementById('btnAuto').disabled,
     start: document.getElementById('start').value,
     goal: document.getElementById('goal').value,
     status: document.getElementById('statusNav').textContent,
-  }));
+  }; });
   if (result.meta?.mode !== 'native_output' || result.meta?.backend_id !== backend ||
       JSON.stringify(result.stages) !== JSON.stringify(expectedStages[backend]) ||
       JSON.stringify(result.enabledStages) !== JSON.stringify(expectedStages[backend]) ||
@@ -165,9 +224,10 @@ async function nativeRun(page, backend) {
       !result.status.includes('非车辆代价地图') || !Number.isFinite(result.meta?.counts?.raw) || result.meta.counts.raw < 100000) {
     throw new Error(`${backend} 原生结果、阶段范围或规划禁用状态无效`);
   }
-  await page.waitForFunction(() => vtkFrameSequence >= 2 &&
+  await page.waitForFunction(() => window.pcdnavMVC.controller.getState().vtkFrameSequence >= 2 &&
     document.getElementById('cvDbg').complete && document.getElementById('cvDbg').naturalWidth > 0,
     null, {timeout:30000});
+  await waitFrame(page, { sequence: -1, src: '' }, `${backend}_initial`, 2);
   await page.screenshot({ path: path.join(output, `01_${backend}_native_result.png`) });
   for (const stage of expectedStages[backend]) {
     const before = await vtkState(page);
@@ -223,7 +283,10 @@ async function recoverCostmap(page) {
   await page.locator('#groundBackend').selectOption('grid_map');
   await page.locator('#btnBuild').click();
   try {
-    await page.waitForFunction(() => !running && !!navView && !nativeView, null, { timeout: 180000 });
+    await page.waitForFunction(() => {
+      const ui = window.pcdnavMVC.controller.getState();
+      return !ui.running && !!ui.navView && !ui.nativeView;
+    }, null, { timeout: 180000 });
   } catch (_) {
     const state = await diagnostics(page, '99_custom_costmap_failure.png');
     throw new Error(`原生输出后无法恢复定制代价地图：${diagnosticText(state)}`);
@@ -232,7 +295,7 @@ async function recoverCostmap(page) {
     runDisabled: document.getElementById('btnRun').disabled,
     autoDisabled: document.getElementById('btnAuto').disabled,
     costmapEnabled: !document.querySelector('#stageSel option[value="costmap"]').disabled,
-    backend: navView.meta.backend_id,
+    backend: window.pcdnavMVC.controller.getState().navView.meta.backend_id,
   }));
   if (recovered.runDisabled || recovered.autoDisabled || !recovered.costmapEnabled || recovered.backend !== 'grid_map') {
     throw new Error('回到定制代价地图后规划入口或阶段没有恢复');
@@ -240,7 +303,7 @@ async function recoverCostmap(page) {
   // 导出完成不代表VTK首帧已显示；必须看到切换后的地图并验证会话仍可响应。
   await page.locator('#stageSel').selectOption('top');
   try {
-    await page.waitForFunction(() => vtkFrameSequence >= 1 &&
+    await page.waitForFunction(() => window.pcdnavMVC.controller.getState().vtkFrameSequence >= 1 &&
       document.getElementById('cvDbg').complete && document.getElementById('cvDbg').naturalWidth > 0 &&
       document.getElementById('stageInfo').textContent.includes('已显示 VTK 帧'), null, { timeout: 30000 });
     const before = await vtkState(page);
@@ -284,7 +347,8 @@ async function main() {
     fs.writeFileSync(path.join(output, 'ui_native_check.json'), JSON.stringify(summary, null, 2) + '\n', 'utf8');
     const resolved = path.resolve(temporary);
     if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith('pcdnav-native-ui-')) {
-      fs.rmSync(resolved, { recursive: true, force: true });
+      try { fs.rmSync(resolved, { recursive: true, force: true }); }
+      catch (error) { console.error(`临时目录清理警告：${error.message}`); }
     }
   }
 }

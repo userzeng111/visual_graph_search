@@ -9,7 +9,9 @@ const os = require('os');
 const path = require('path');
 
 const root = path.resolve(__dirname, '..');
-const output = path.join(root, 'native_nav', 'validation', 'backends_20260921', 'ui');
+const output = process.env.PCDNAV_UI_OUTPUT
+  ? path.resolve(process.env.PCDNAV_UI_OUTPUT)
+  : path.join(root, 'native_nav', 'validation', 'backends_20260921', 'ui');
 const defaultElectron = 'D:\\DevTools\\electron\\node_modules\\electron\\dist\\electron.exe';
 const defaultPlaywright = 'C:\\Users\\曾云飞\\AppData\\Local\\npm-cache\\_npx\\31e32ef8478fbf80\\node_modules\\playwright';
 const defaultMap = path.join(root, 'PCD', 'maps', 'lio_park_GlobalMap.pcd');
@@ -65,7 +67,8 @@ async function pageFor(browser) {
       .find(candidate => candidate.url().startsWith('file:'));
     if (page) {
       await page.waitForLoadState('domcontentloaded');
-      await page.waitForFunction(() => typeof settingsReady !== 'undefined' && settingsReady, null, { timeout: 30000 });
+      await page.waitForFunction(() => window.pcdnavMVC?.controller?.getState()?.settingsReady === true,
+        null, { timeout: 30000 });
       return page;
     }
     await wait(250);
@@ -110,14 +113,16 @@ async function setMap(page, file) {
 }
 
 async function pipelineState(page, screenshotName = '') {
-  const state = await page.evaluate(() => ({
-    running,
-    hasMap: !!navView,
-    backend: navView?.meta?.backend_id || '',
+  const state = await page.evaluate(() => {
+    const ui = window.pcdnavMVC.controller.getState();
+    return {
+    running: ui.running,
+    hasMap: !!ui.navView,
+    backend: ui.navView?.meta?.backend_id || '',
     status: document.getElementById('statusNav').textContent,
     log: document.getElementById('log').textContent.slice(-5000),
-    mapNeedsRebuild,
-  }));
+    mapNeedsRebuild: ui.mapNeedsRebuild,
+  }; });
   if (screenshotName) {
     const screenshot = path.join(output, screenshotName);
     await page.screenshot({ path: screenshot }).catch(() => {});
@@ -140,12 +145,12 @@ async function build(page, backend) {
   if (visible.length !== 1 || visible[0] !== backend.id) throw new Error(`${backend.id} 参数区未正确显示`);
   for (const [id, value] of Object.entries(backend.values)) await page.locator(`#${id}`).fill(value);
   if (backend.slope !== undefined) await page.locator('#csfSlopeSmoothing').setChecked(backend.slope);
-  const invalidated = await page.evaluate(() => mapNeedsRebuild);
+  const invalidated = await page.evaluate(() => window.pcdnavMVC.controller.getState().mapNeedsRebuild);
   await page.screenshot({ path: path.join(output, `01_${backend.id}_configured.png`) });
   await page.locator('#btnBuild').click();
   try {
     // 先等待本次请求完成；若导出校验失败，不能再以 navView 条件静默等待至超时。
-    await page.waitForFunction(() => !running, null, { timeout: 240000 });
+    await page.waitForFunction(() => !window.pcdnavMVC.controller.getState().running, null, { timeout: 240000 });
   } catch (error) {
     const state = await pipelineState(page, `99_${backend.id}_build_timeout.png`);
     throw new Error(`${backend.id} 构建在 240 秒内没有结束：${pipelineStateText(state)}`);
@@ -155,10 +160,11 @@ async function build(page, backend) {
     const failure = await pipelineState(page, `99_${backend.id}_build_failure.png`);
     throw new Error(`${backend.id} 构建没有建立匹配的地图：${pipelineStateText(failure)}`);
   }
-  const result = await page.evaluate(() => ({
-    backend: navView.meta.backend_id, label: navView.meta.backend_label, revision: navView.meta.backend_revision,
-    status: document.getElementById('statusNav').textContent, result: navView.result,
-  }));
+  const result = await page.evaluate(() => {
+    const view = window.pcdnavMVC.controller.getState().navView;
+    return { backend: view.meta.backend_id, label: view.meta.backend_label, revision: view.meta.backend_revision,
+      status: document.getElementById('statusNav').textContent, result: view.result };
+  });
   if (result.backend !== backend.id) throw new Error(`${backend.id} 构建结果后端元数据不匹配`);
   await page.screenshot({ path: path.join(output, `02_${backend.id}_costmap.png`) });
   return { ...result, invalidated };
@@ -167,8 +173,9 @@ async function build(page, backend) {
 async function clickWaypoint(page, role, point) {
   await page.locator('#pickMode').selectOption(role);
   const target = await page.evaluate(([x, y]) => {
-    if (!navView || !T) throw new Error('代价地图尚未准备好点选');
-    const [px, py] = worldToPix(x, y);
+    const ui = window.pcdnavMVC.controller.getState();
+    if (!ui.navView || !ui.T) throw new Error('代价地图尚未准备好点选');
+    const [px, py] = window.pcdnavMVC.view.worldToPix(x, y);
     const rect = cvNav.getBoundingClientRect();
     return { x: rect.left + px / devicePixelRatio, y: rect.top + py / devicePixelRatio };
   }, [point.x, point.y]);
@@ -181,26 +188,32 @@ async function planWithMouse(page, backend) {
   await page.evaluate(() => { document.getElementById('start').value = ''; document.getElementById('goal').value = ''; });
   await clickWaypoint(page, 'start', route.start);
   await clickWaypoint(page, 'goal', route.goal);
-  await page.waitForFunction(() => !mapNeedsRebuild && waypointChecks.length >= 2, null, { timeout: 30000 });
-  const checks = await page.evaluate(() => waypointChecks.map(check => ({ valid: check.valid, requested_valid: check.requested_valid, reason: check.reason })));
+  await page.waitForFunction(() => {
+    const ui = window.pcdnavMVC.controller.getState();
+    return !ui.mapNeedsRebuild && ui.waypointChecks.length >= 2;
+  }, null, { timeout: 30000 });
+  const checks = await page.evaluate(() => window.pcdnavMVC.controller.getState().waypointChecks
+    .map(check => ({ valid: check.valid, requested_valid: check.requested_valid, reason: check.reason })));
   const logBefore = await page.locator('#log').textContent();
   await page.locator('#btnRun').click();
-  await page.waitForFunction(before => !running && document.getElementById('log').textContent.length > before.length,
+  await page.waitForFunction(before => !window.pcdnavMVC.controller.getState().running && document.getElementById('log').textContent.length > before.length,
     logBefore, { timeout: 120000 });
-  const result = await page.evaluate((before) => ({
-    success: navView?.result?.success === true, message: navView?.result?.message || '',
+  const result = await page.evaluate((before) => {
+    const result = window.pcdnavMVC.controller.getState().navView?.result;
+    return { success: result?.success === true, message: result?.message || '',
     reused: document.getElementById('log').textContent.slice(before.length).includes('未重建地图'),
     status: document.getElementById('statusNav').textContent,
-  }), logBefore);
+  }; }, logBefore);
   await page.screenshot({ path: path.join(output, `03_${backend.id}_mouse_plan.png`) });
   return { route: route.file, checks, ...result };
 }
 
 async function inspectVtk(page, backend) {
   await page.locator('[data-panel="dbg"]').click();
-  const state = () => page.evaluate(() => ({ sequence: vtkFrameSequence, src: document.getElementById('cvDbg').src }));
+  const state = () => page.evaluate(() => ({ sequence: window.pcdnavMVC.controller.getState().vtkFrameSequence,
+    src: document.getElementById('cvDbg').src }));
   const waitFrame = async (before, name) => page.waitForFunction(({ sequence, src }) =>
-    vtkFrameSequence > sequence && document.getElementById('cvDbg').src !== src, before,
+    window.pcdnavMVC.controller.getState().vtkFrameSequence > sequence && document.getElementById('cvDbg').src !== src, before,
   { timeout: 30000 }).catch(() => { throw new Error(`VTK ${name} 未生成新的图像帧`); });
   const beforeTerrain = await state();
   await page.locator('#stageSel').selectOption('terrain');
@@ -248,6 +261,20 @@ async function closeApplication(page, browser, child) {
   if (child.exitCode === null) child.kill();
 }
 
+async function disposeFailedLaunch(browser, child) {
+  if (browser) {
+    try {
+      const page = browser.contexts().flatMap(context => context.pages())
+        .find(candidate => candidate.url().startsWith('file:'));
+      if (page) await page.evaluate(() => window.close());
+    } catch (_) { /* 测试窗口可能尚未创建，继续结束本脚本启动的进程。 */ }
+    await browser.close().catch(() => {});
+  }
+  for (let attempt = 0; attempt < 100 && child.exitCode === null; ++attempt) await wait(100);
+  if (child.exitCode === null) child.kill();
+  for (let attempt = 0; attempt < 100 && child.exitCode === null; ++attempt) await wait(100);
+}
+
 async function launch(playwright, wrapper, userData) {
   const port = await freePort();
   let stderr = '', stdout = '';
@@ -257,8 +284,14 @@ async function launch(playwright, wrapper, userData) {
   });
   child.stdout.on('data', data => { stdout = (stdout + data).slice(-8000); });
   child.stderr.on('data', data => { stderr = (stderr + data).slice(-8000); });
-  const browser = await connect(playwright, port, child, () => `${stdout}\n${stderr}`);
-  return { child, browser, page: await pageFor(browser) };
+  let browser;
+  try {
+    browser = await connect(playwright, port, child, () => `${stdout}\n${stderr}`);
+    return { child, browser, page: await pageFor(browser) };
+  } catch (error) {
+    await disposeFailedLaunch(browser, child);
+    throw error;
+  }
 }
 
 async function main() {
@@ -288,7 +321,8 @@ async function main() {
         const canvas = document.getElementById('cvNav');
         const rect = canvas.getBoundingClientRect();
         return {
-          settingsReady, settings: document.getElementById('settingsStatus').textContent,
+          settingsReady: window.pcdnavMVC.controller.getState().settingsReady,
+          settings: document.getElementById('settingsStatus').textContent,
           backendBeforeBuild: !!(backend.compareDocumentPosition(build) & Node.DOCUMENT_POSITION_FOLLOWING),
           backend: backend.value, canvas: { cssWidth: rect.width, cssHeight: rect.height,
             pixelsWidth: canvas.width, pixelsHeight: canvas.height, ratio: devicePixelRatio },
@@ -368,7 +402,7 @@ async function main() {
     }
     await setMap(session.page, map);
     for (const backend of backends) {
-      const before = await session.page.evaluate(() => !!navView);
+      const before = await session.page.evaluate(() => !!window.pcdnavMVC.controller.getState().navView);
       const built = await build(session.page, backend);
       if (before && !built.invalidated) throw new Error(`切换到 ${backend.id} 后仍允许复用旧地图`);
       const planned = await planWithMouse(session.page, backend);
@@ -390,7 +424,7 @@ async function main() {
     await session.page.locator('#csfRigidness').fill('3');
     await session.page.locator('#csfIterations').fill('700');
     await session.page.locator('#csfSlopeSmoothing').setChecked(false);
-    if (!await session.page.evaluate(() => mapNeedsRebuild)) throw new Error('后端参数变化未使已建地图失效');
+    if (!await session.page.evaluate(() => window.pcdnavMVC.controller.getState().mapNeedsRebuild)) throw new Error('后端参数变化未使已建地图失效');
     await session.page.locator('#stageSel').selectOption('terrain');
     // 最后一轮 CSF 的参数与显示选项必须保存；地图、ROI 和路径点故意填入后验证不会恢复。
     await session.page.locator('#roi').fill('0,0,1,1');
@@ -436,7 +470,8 @@ async function main() {
     writeSummary(summary, summaryFile);
     const resolved = path.resolve(temporary);
     if (path.dirname(resolved) === path.resolve(os.tmpdir()) && path.basename(resolved).startsWith('pcdnav-backends-ui-')) {
-      fs.rmSync(resolved, { recursive: true, force: true });
+      try { fs.rmSync(resolved, { recursive: true, force: true }); }
+      catch (error) { console.error(`临时目录清理警告：${error.message}`); }
     }
   }
 }

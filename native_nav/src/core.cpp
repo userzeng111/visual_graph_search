@@ -808,6 +808,7 @@ void makeUnknownCostmap(Costmap& map) {
   map.ground_z.assign(1, missingHeight);
   map.reference_ground_z.assign(1, missingHeight);
   map.ceiling_z.assign(1, missingHeight);
+  map.non_low_ceiling_z.assign(1, missingHeight);
   map.cost.assign(1, 100.0);
   map.ground_patch.assign(1, -1);
   map.ground_surface.assign(1, -1);
@@ -1136,6 +1137,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
   map.ground_z.assign(count, missingHeight);
   map.reference_ground_z.assign(count, missingHeight);
   map.ceiling_z.assign(count, missingHeight);
+  map.non_low_ceiling_z.assign(count, missingHeight);
   map.cost.assign(count, 100.0);
   map.ground_patch.assign(count, -1);
   map.ground_surface.assign(count, -1);
@@ -1314,6 +1316,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
     map.ground_evidence[id] = 2;
     map.reference_ground_z[id] = map.ground_z[id];
     map.ceiling_z[id] = std::numeric_limits<double>::infinity();
+    map.non_low_ceiling_z[id] = std::numeric_limits<double>::infinity();
     map.region[id] = 0;
     map.lethal[id] = 0;
     map.cost[id] = 0.0;
@@ -1671,6 +1674,12 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       } else {
         double& ceiling = map.ceiling_z[index];
         if (!std::isfinite(ceiling) || point.z < ceiling) ceiling = point.z;
+        if (band != ObstacleBand::low) {
+          double& non_low_ceiling = map.non_low_ceiling_z[index];
+          if (!std::isfinite(non_low_ceiling) || point.z < non_low_ceiling) {
+            non_low_ceiling = point.z;
+          }
+        }
         if (band == ObstacleBand::low) {
           map.low_points->push_back(point);
         } else if (band == ObstacleBand::body) {
@@ -2076,6 +2085,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       const auto& evidence = candidate.evidence;
       const int id = evidence.index;
       map.ground_z[id] = candidate.ground;map.ceiling_z[id] = candidate.ceiling;
+      map.non_low_ceiling_z[id] = candidate.ceiling;
       map.ground_patch[id] = evidence.source_patch;map.ground_surface[id] = evidence.source_surface;
       map.ground_model_cell[id] = evidence.source_model_cell;
       map.ground_evidence[id] = evidence.kind == 1 ? 2 : 3;

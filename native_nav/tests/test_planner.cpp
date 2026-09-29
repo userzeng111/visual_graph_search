@@ -415,6 +415,196 @@ void testAutomaticGoalKeepsFreeHeading() {
           "自动航向目标须保留吸附点语义，路径按位置容差到达且保持整车安全");
 }
 
+Costmap lowBarrierMap(int last_row = 39) {
+  auto map = makeMap(40, 65, .2);
+  map.layer_mask.assign(map.region.size(), 1);
+  map.unclassified.assign(map.region.size(), 0);
+  map.non_low_ceiling_z = map.ceiling_z;
+  for (int row = 0; row <= last_row; ++row) {
+    const int id = map.index(row, 30);
+    map.layer_mask[id] = 1U << 2;
+    map.region[id] = 2;
+    map.lethal[id] = 1;
+    map.cost[id] = 100;
+    map.ceiling_z[id] = map.ground_z[id] + .2;
+  }
+  return map;
+}
+
+Vehicle lowTestVehicle() {
+  Vehicle vehicle;
+  vehicle.length = .6;vehicle.width = .4;vehicle.safety_margin = 0;
+  vehicle.min_turn_radius = .6;
+  return vehicle;
+}
+
+void testLowBarrierConditionalRoute() {
+  const auto map = lowBarrierMap();
+  const auto original_layers = map.layer_mask;
+  const auto original_lethal = map.lethal;
+  const auto vehicle = lowTestVehicle();
+  PlannerOptions options;
+  options.max_expansions = 150000;options.time_limit_s = 4;
+  options.snap_distance = 0;
+  const std::vector<PathPoint> points{{2.1, 4.1, 0, 0}, {10.1, 4.1, 0, 0}};
+  const auto plan = pcdnav::planWaypoints(map, vehicle, points, options);
+  require(plan.success && !plan.fallback && plan.low_obstacle_used && plan.low_obstacle_relaxed,
+          "低障唯一路应在优先搜索耗尽后生成条件通行的曲率路线");
+  require(!plan.preference_message.empty(), "条件通行须保留优先搜索原因");
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::Forbid;
+  const auto forbidden = pcdnav::planWaypoints(map, vehicle, points, options);
+  require(!forbidden.success && !forbidden.low_obstacle_relaxed && !forbidden.low_obstacle_used,
+          "条件规划不得污染同图后续禁止低障策略");
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::Allow;
+  const auto allowed = pcdnav::planWaypoints(map, vehicle, points, options);
+  require(allowed.success && allowed.low_obstacle_used && allowed.low_obstacle_relaxed,
+          "显式允许低障的策略必须执行实际搜索");
+  require(map.layer_mask == original_layers && map.lethal == original_lethal,
+          "规划不能通过删除地图低障层或lethal标记实现通行");
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::PreferAvoid;
+  const auto multi = pcdnav::planWaypoints(map, vehicle,
+      {{2.1, 4.1, 0, 0}, {4.1, 4.1, 0, 0}, {8.1, 4.1, 0, 0}, {10.1, 4.1, 0, 0}}, options);
+  require(multi.success && !multi.fallback && multi.low_obstacle_used && multi.checks.size() == 4,
+          "多段路径与平滑必须保持低障条件通行并保留全部路径点诊断");
+}
+
+void testLowDetourPriorityAndBudget() {
+  const auto vehicle = lowTestVehicle();
+  const auto map = lowBarrierMap(26);
+  PlannerOptions options;options.planner = "grid";options.snap_distance = 0;
+  const std::vector<PathPoint> points{{2.1, 4.1, 0, 0}, {10.1, 4.1, 0, 0}};
+  const auto detour = pcdnav::planWaypoints(map, vehicle, points, options);
+  require(detour.success && detour.fallback && !detour.low_obstacle_relaxed && !detour.low_obstacle_used,
+          "存在普通绕行时不得选择更短低障捷径，参考路径仍明确标记");
+  bool went_around = false;
+  for (const auto& pose : detour.path) {
+    went_around = went_around || pose.y > 5.6;
+    require(pcdnav::isPoseFree(map, vehicle, pose), "优先路线不得擦碰低障");
+  }
+  require(went_around, "优先路线应绕过低障条带尽头");
+  options.planner = "hybrid";options.time_limit_s = 1e-12;
+  const auto limited = pcdnav::planWaypoints(lowBarrierMap(), vehicle, points, options);
+  require(!limited.success && !limited.low_obstacle_relaxed && !limited.preference_message.empty(),
+          "优先搜索预算截止不能冒称无普通路线并自动放行低障");
+  options.time_limit_s = 2;options.max_expansions = 1;
+  const auto hybrid_limited = pcdnav::planWaypoints(lowBarrierMap(), vehicle, points, options);
+  require(!hybrid_limited.success && !hybrid_limited.low_obstacle_relaxed,
+          "曲率搜索预算截止时，即使栅格参考耗尽，也不能认定普通曲率路线不存在");
+}
+
+void testLowPoseHardLayersAndClearance() {
+  auto map = lowBarrierMap();
+  const auto vehicle = lowTestVehicle();
+  PlannerOptions options;options.snap_distance = 0;
+  const PathPoint pose{6.1, 4.1, 0, 0};
+  const auto check = [&]() { return pcdnav::checkWaypoints(map, vehicle, {pose}, options).front(); };
+  require(check().valid && check().low_obstacle_required,
+          "低障上的有效端点应明确显示条件可放置");
+  require(!pcdnav::isPoseFree(map, vehicle, pose), "旧普通足迹接口应保留避让低障语义");
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::Allow;
+  const int id = map.index(20, 30);
+  for (const uint8_t hard : {uint8_t{2}, uint8_t{32}, uint8_t{64}, uint8_t{128}}) {
+    map.layer_mask[id] = 4 | hard;
+    require(!check().valid, "低障同格的车体、未知、地形或待定层必须继续阻挡");
+  }
+  map.layer_mask[id] = 4 | 8;
+  map.non_low_ceiling_z[id] = map.ground_z[id] + vehicle.lethalHeight() + .1;
+  require(check().valid, "高空满足净空时可以与可通行低障共存");
+  map.non_low_ceiling_z[id] -= .2;
+  require(!check().valid, "高空低于当前车顶余量时必须阻挡低障通行");
+  for (double ceiling : {pcdnav::missingHeight, -std::numeric_limits<double>::infinity()}) {
+    map.non_low_ceiling_z[id] = ceiling;
+    require(!check().valid, "未知或负无穷净空不可放行低障");
+  }
+  map.non_low_ceiling_z[id] = std::numeric_limits<double>::infinity();
+  map.unclassified[id] = 1;
+  require(!check().valid, "实体待定标记不能被开放净空覆盖");
+  map.unclassified[id] = 0;
+  map.non_low_ceiling_z.clear();
+  require(!check().valid, "缺少条件净空数组的旧地图不得放行低障");
+  map = lowBarrierMap();map.layer_mask.clear();
+  require(!check().valid, "缺少共存图层证据时不能仅凭主类别放行低障");
+  map = lowBarrierMap();options.low_obstacle_policy = pcdnav::LowObstaclePolicy::PreferAvoid;
+  const std::vector<PathPoint> partial{{-100, -100, 0, 0}, pose};
+  const auto preview = pcdnav::checkWaypoints(map, vehicle, partial, options);
+  const auto failed = pcdnav::planWaypoints(map, vehicle, partial, options);
+  require(!failed.success && failed.failed_waypoint == 0 && failed.checks.size() == 2 &&
+              preview[1].valid && preview[1].low_obstacle_required &&
+              failed.checks[1].valid && failed.checks[1].low_obstacle_required,
+          "前点硬失败后，规划结果仍须保留后续低障条件点的完整预检状态");
+}
+
+void testLowSideFootprintExposure() {
+  const auto map = lowBarrierMap();
+  const auto vehicle = lowTestVehicle();
+  PlannerOptions options;options.snap_distance = 0;
+  const double yaw = 1.5707963267948966;
+  const std::vector<PathPoint> points{{5.9, 2.1, yaw, 0}, {5.9, 6.1, yaw, 0}};
+  const auto plan = pcdnav::planWaypoints(map, vehicle, points, options);
+  require(plan.success && !plan.fallback && plan.low_obstacle_used &&
+              plan.checks.front().low_obstacle_required && plan.checks.back().low_obstacle_required,
+          "车中心在空闲格但侧面经过低障时，预检和最终路线均须标记条件通行");
+  require(std::hypot(plan.checks.back().accepted.x - points.back().x,
+                     plan.checks.back().accepted.y - points.back().y) < 1e-9 &&
+              std::hypot(plan.path.back().x - points.back().x,
+                         plan.path.back().y - points.back().y) <= options.goal_tolerance,
+          "条件端点必须保持各自坐标，不能将终点替换为首个条件候选");
+  auto all_low = lowBarrierMap();
+  for (size_t i = 0; i < all_low.region.size(); ++i) {
+    all_low.region[i] = 2;all_low.layer_mask[i] = 4;all_low.lethal[i] = 1;
+    all_low.ceiling_z[i] = all_low.ground_z[i] + .2;all_low.cost[i] = 100;
+  }
+  PathPoint start, goal;
+  require(pcdnav::autoGoals(all_low, vehicle, start, goal),
+          "没有普通演示区域时，自动选点也应检查具备可靠地面和净空的低障区域");
+}
+
+void testLowExposureUsesHybridArc() {
+  auto map = makeMap(120, 120, .05);
+  const size_t count = map.region.size();
+  map.layer_mask.assign(count, 0);
+  map.non_low_ceiling_z = map.ceiling_z;
+
+  Vehicle vehicle;
+  vehicle.length = .04;
+  vehicle.width = .04;
+  vehicle.safety_margin = 0;
+  vehicle.height = .05;
+  vehicle.headroom = 0;
+  vehicle.min_turn_radius = 1.0;
+
+  const double start_x = 3.025, start_y = 3.025;
+  const double goal_x = 4.025, goal_y = 4.025;
+  const double arc_angle = 3.14159265358979323846 / 8.0;
+  const double low_x = start_x + std::sin(arc_angle);
+  const double low_y = goal_y - std::cos(arc_angle);
+  int row = 0, col = 0;
+  map.worldToCell(low_x, low_y, row, col);
+  const int low_id = map.index(row, col);
+  map.layer_mask[low_id] = 1U << 2;
+  map.region[low_id] = 2;
+  map.lethal[low_id] = 1;
+  map.ceiling_z[low_id] = map.ground_z[low_id] + .02;
+
+  PlannerOptions options;
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::Allow;
+  options.heading_bins = 8;
+  options.step_size = .05;
+  options.goal_tolerance = .03;
+  options.snap_distance = 0;
+  options.time_limit_s = 3;
+  options.max_expansions = 150000;
+  options.smooth = true;
+  const auto plan = pcdnav::planWaypoints(map, vehicle,
+      {{start_x, start_y, 0, 0},
+       {goal_x, goal_y, 3.14159265358979323846 / 2.0, 0}}, options);
+  require(plan.success && !plan.fallback && plan.low_obstacle_used &&
+              plan.low_obstacle_relaxed,
+          "Hybrid 最终路径必须按实际圆弧计入只与圆弧相交的低障");
+  require(plan.path.size() == 2,
+          "圆弧平滑应将四分之一圆保留为起终点之间的一段曲率路径");
+}
+
 void runTest(const char* name, void (*test)()) {
   std::cerr << "[开始] " << name << '\n';
   test();
@@ -439,6 +629,11 @@ int main() {
     runTest("隔断道路保留端点预检与具体失败原因", testBlockedRouteKeepsValidEndpointsAndReason);
     runTest("自动航向与全部路径点预检", testAutomaticHeadingPrecheck);
     runTest("自动目标保留自由航向", testAutomaticGoalKeepsFreeHeading);
+    runTest("低障唯一通道、多段平滑与策略隔离", testLowBarrierConditionalRoute);
+    runTest("低障绕行优先与预算门禁", testLowDetourPriorityAndBudget);
+    runTest("低障端点、共存硬层与独立净空", testLowPoseHardLayersAndClearance);
+    runTest("车侧低障暴露标记", testLowSideFootprintExposure);
+    runTest("Hybrid 圆弧低障暴露统计", testLowExposureUsesHybridArc);
   } catch (const std::exception& error) {
     std::cerr << "[失败] " << error.what() << '\n';
     return 1;

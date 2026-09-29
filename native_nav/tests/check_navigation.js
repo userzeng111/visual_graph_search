@@ -1,4 +1,4 @@
-// 真实离线地图端到端验证：构建、自动车辆规划、路径高程与地图导出。
+// 真实离线地图端到端验证：构建、车辆规划、路径高程与地图导出；默认自动选点。
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -16,7 +16,9 @@ pathKeys.forEach(key => delete env[key]);
 env.PATH = [pcl+'/bin',pcl+'/3rdParty/VTK/bin',pcl+'/3rdParty/Boost/bin',
   pcl+'/3rdParty/OpenNI2/Redist',inherited].join(path.delimiter);
 const run = spawnSync(path.resolve(__dirname, '../build/bin/Release/pcdnav_cli.exe'), [
-  '--pcd', path.resolve(pcd), '--ground-backend', backend, ...backendArgs, '--auto-goals', '--export-dir', output,
+  '--pcd', path.resolve(pcd), '--ground-backend', backend, ...backendArgs,
+  ...(backendArgs.includes('--start') || backendArgs.includes('--goal') ? [] : ['--auto-goals']),
+  '--export-dir', output,
   '--save-png', path.join(output, 'costmap.png'),
 ], {
   env, encoding: 'utf8', windowsHide: true, timeout: 300000,
@@ -29,6 +31,9 @@ const result = JSON.parse(fs.readFileSync(path.join(output, 'path.json')));
 const meta = JSON.parse(fs.readFileSync(path.join(output, 'meta.json')));
 assert.equal(meta.backend_id,backend,'实际后端与请求不符');
 assert(result.success && !result.fallback, '必须生成车辆曲率路径，不能用参考路径代替');
+assert.equal(typeof result.low_obstacle_used, 'boolean', '缺少路线实际低障通行状态');
+assert.equal(typeof result.low_obstacle_relaxed, 'boolean', '缺少低障条件规划阶段状态');
+assert.equal(typeof result.preference_message, 'string', '缺少优先避让阶段说明');
 assert(result.points.length >= 2 && meta.path_length > 0, '路径为空');
 assert.equal(meta.path_count, result.points.length, '路径统计不一致');
 for (const point of result.points) {
@@ -46,6 +51,8 @@ assert.equal(meta.voxel_size, 0, '默认不得启用降采样');
 assert.equal(meta.inflation_enabled, false, '默认不得启用膨胀');
 assert.equal(fs.readFileSync(path.join(output, 'costmap.png')).subarray(1, 4).toString(), 'PNG', '导出图片不是PNG');
 const summary = { backend, parameters: meta.backend_parameters, success: true, fallback: result.fallback, points: result.points.length,
-  length: meta.path_length, message: result.message };
+  length: meta.path_length, message: result.message,
+  low_obstacle_used: result.low_obstacle_used, low_obstacle_relaxed: result.low_obstacle_relaxed,
+  preference_message: result.preference_message };
 fs.writeFileSync(path.join(output, 'navigation_check.json'), JSON.stringify(summary, null, 2));
 console.log('真实地图车辆导航验证通过：' + JSON.stringify(summary));

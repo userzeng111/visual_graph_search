@@ -164,6 +164,10 @@ void testLowObstacleIsNotGround() {
   map.worldToCell(1.0, 1.0, row, col);
   require(map.region[static_cast<std::size_t>(map.index(row, col))] == 2,
           "高于分类阈值的低障被平面拟合容差吞掉");
+  const auto id = static_cast<std::size_t>(map.index(row, col));
+  require(std::isfinite(map.ceiling_z[id]) &&
+              std::isinf(map.non_low_ceiling_z[id]) && map.non_low_ceiling_z[id] > 0,
+          "低障原始高度必须保留，条件通行净空应排除已分类低障");
 }
 
 void testObstacleUsesNeighbourPlaneWithoutMakingGroundFree() {

@@ -608,7 +608,7 @@ void addOverlay(vtkRenderer* renderer, const VtkScene& scene, const std::array<s
     } else {
       legend << "彩色: 当前阶段点云  绿: 地面/内点  红: 剔除/外点\n";
     }
-    legend << "代价图实体: 红=致命障碍  橙=低障（同样阻挡）  紫=高空  亮灰=待定高度占据（不可通行）\n"
+    legend << "代价图实体: 红=致命障碍  橙=低障（优先避让；无可行避障路线且整车净空通过时条件通行）  紫=高空  亮灰=待定高度占据（不可通行）\n"
            << "亮青面: 连续验收局部地面  暗青细框: 粗候选范围  青线: 三维路径\n"
            << "坐标轴: 红=X  绿=Y  蓝=Z\n"
            << "代价图底图格/实体点: ";
@@ -748,8 +748,28 @@ struct EmbeddedState {
   uint8_t overlay_mask = 27;
   int width = 1280;
   int height = 820;
+  std::string route_status = "路径状态：尚未规划";
   Bounds focus; // 仅限制显示点云的XY窗口；从不裁切参与计算或导出的原始数据。
 };
+
+std::string lowObstacleRouteStatus(const PlanResult& plan) {
+  std::string status;
+  if (plan.low_obstacle_used) {
+    status = "路径状态：已条件通行低障；低障优先避让阶段未完成路线";
+  } else if (plan.low_obstacle_relaxed && !plan.path.empty()) {
+    status = "路径状态：条件通行复核成功，最终路线未经过低障";
+  } else if (plan.low_obstacle_relaxed) {
+    status = "路径状态：低障优先避让与条件通行阶段均未找到路线";
+  } else if (!plan.path.empty()) {
+    status = "路径状态：路线已优先避开低障";
+  } else if (plan.success) {
+    status = "路径状态：尚未请求路径";
+  } else {
+    status = "路径状态：未生成路线";
+  }
+  if (!plan.preference_message.empty()) status += "；" + plan.preference_message;
+  return status;
+}
 
 const char* embeddedStageName(EmbeddedStage stage) {
   switch (stage) {
@@ -869,14 +889,16 @@ bool focusEmbeddedCamera(vtkRenderer* renderer, const Bounds& bounds,
 
 void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, EmbeddedStage stage,
                         const GroundResult& ground, const Costmap& costmap, const std::vector<PathPoint>& path,
-                        const Vehicle& vehicle, int height, bool relative_z, bool model_overlay) {
+                        const Vehicle& vehicle, int height, bool relative_z, bool model_overlay,
+                        const std::string& route_status) {
   std::ostringstream text;
   text << title << " | " << embeddedStageName(stage);
   if (relative_z) {
     text << "\n本阶段 Z 为相对局部地面高度，不叠加原坐标平面、路径或车辆";
   } else {
     if (isCostmapStage(stage)) {
-      text << "\n红=致命实体，橙=低障实体，紫=高空实体，亮灰=待定高度占据（不可通行）";
+      text << "\n红=致命实体，橙=低障（优先避让；无可行避障路线且整车净空通过时条件通行），紫=高空实体，亮灰=待定高度占据（不可通行）";
+      text << "\n" << route_status;
     }
     if (stage == EmbeddedStage::Filtered) {
       text << "\n青蓝=去噪保留点，红=去噪剔除点";
@@ -1053,7 +1075,7 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   axes->AxisLabelsOff();
   renderer->AddActor(axes);
   addEmbeddedOverlay(renderer, title, state.stage, ground, costmap, path, vehicle, state.height,
-                     relative_stage, show_patches);
+                     relative_stage, show_patches, state.route_status);
   if (display_focus) {
     focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
         (focus.min_x + focus.max_x) * .5, (focus.min_y + focus.max_y) * .5, focus.max_y - focus.min_y);
@@ -1485,7 +1507,8 @@ void showVtk(const VtkScene& scene, const std::string& title, const std::string&
 }
 
 void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, const Costmap& costmap,
-                     const std::vector<PathPoint>& initial_path, const PipelineOptions& options,
+                     const std::vector<PathPoint>& initial_path, const PlanResult& initial_plan,
+                     const PipelineOptions& options,
                      const PlannerOptions& initial_planner,
                      const std::string& title, const std::string& frame_path) {
   if (frame_path.empty()) throw std::runtime_error("内嵌VTK缺少帧图像路径");
@@ -1500,6 +1523,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
   window->SetOffScreenRendering(1);
 
   EmbeddedState state;
+  state.route_status = lowObstacleRouteStatus(initial_plan);
   window->SetSize(state.width, state.height);
   Bounds bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle,
                                      title, true);
@@ -1609,6 +1633,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
           }
           path = result.path;
           vehicle = requested_vehicle;
+          state.route_status = lowObstacleRouteStatus(result);
           bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
           if (!render_frame()) { fail("路径计算已完成，但刷新内嵌视图失败");continue; }
           std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"elapsed_ms\":" << elapsed << ','

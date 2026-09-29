@@ -167,11 +167,44 @@ function rendererContext(picked) {
 }
 
 function loadRenderer(context) {
-  const source = fs.readFileSync(path.join(__dirname, 'renderer.js'), 'utf8');
-  vm.runInContext(`${source}\n;globalThis.__mapState = () => ({ navView, nativeView, stages, T });\n` +
-                  'globalThis.__setMapState = (value) => { navView = value.navView; nativeView = value.nativeView || null; stages = value.stages; T = value.T; };\n' +
-                  'globalThis.__requestVtk = requestVtkView;',
-                  context, { filename: 'renderer.js' });
+  const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+  for (const match of html.matchAll(/<script\b[^>]*\bsrc="([^"]+)"[^>]*><\/script>/g)) {
+    const file = path.join(__dirname, match[1]);
+    vm.runInContext(fs.readFileSync(file, 'utf8'), context, { filename: path.basename(file) });
+    if (match[1] === 'models/app_model.js') {
+      context.window.PcdNavMVC = context.PcdNavMVC;
+    }
+  }
+  vm.runInContext(`
+    const __mvc = window.pcdnavMVC;
+    globalThis.__mapState = () => __mvc.controller.getState();
+    globalThis.__setMapState = (value) => Object.assign(__mvc.model.state, {
+      navView: value.navView, nativeView: value.nativeView || null, stages: value.stages, T: value.T,
+    });
+    globalThis.__requestVtk = (...args) => __mvc.controller.requestVtkView(...args);
+    globalThis.requestVtkView = (...args) => __mvc.controller.requestVtkView(...args);
+    globalThis.__lowObstacleCellStatus = (index) => __mvc.view.lowObstacleCellStatus(index);
+    globalThis.__lowObstaclePlanStatus = (result) => __mvc.view.lowObstaclePlanStatus(result);
+    globalThis.__showWaypointChecks = (checks) => __mvc.controller.showWaypointChecks(checks, ['起点'], false);
+    globalThis.settingsInitialized = window.pcdnavMVC.ready;
+    globalThis.clearVtk = () => __mvc.view.clearVtkImage();
+    globalThis.updateBackendResult = (...args) => __mvc.view.updateBackendResult(...args);
+    globalThis.visibleRegion = (...args) => __mvc.view.visibleRegion(...args);
+    globalThis.drawNav = (...args) => __mvc.view.drawNav(...args);
+    globalThis.resizeAll = (...args) => __mvc.view.resizeAll(...args);
+    globalThis.worldToPix = (...args) => __mvc.view.worldToPix(...args);
+    globalThis.cssToWorldNav = (...args) => __mvc.view.cssToWorldNav(...args);
+    globalThis.regionMask = (...args) => __mvc.view.regionMask(...args);
+    globalThis.overlayMask = (...args) => __mvc.view.overlayMask(...args);
+    for (const name of ['navView','nativeView','stages','T','running','mapNeedsRebuild',
+      'routeCurrent','vtkVehicleCurrent','establishedInspect','waypointChecks','checkRoles']) {
+      Object.defineProperty(globalThis, name, {
+        configurable: true,
+        get: () => __mvc.controller.getState()[name],
+        set: (value) => { __mvc.model.state[name] = value; },
+      });
+    }
+  `, context, { filename: 'test_mvc_compat.js' });
 }
 
 async function testRendererMapSwitch() {
@@ -302,16 +335,19 @@ async function testRendererNativeOutput() {
 async function testVtkLateCommandAcrossReset() {
   for (const rejected of [false, true]) {
     const { context, elements } = rendererContext({ value: null });
+    context.window.pcdnav.pickPcd = async () => 'D:\\maps\\replacement.pcd';
     loadRenderer(context);
     let resolve, reject;
     context.window.pcdnav.vtkCommand = () => new Promise((yes, no) => { resolve = yes; reject = no; });
-    vm.runInContext('navView = {}; requestVtkView(); clearVtk(); nativeView = {stages:["raw"]}; navView = null;', context);
+    vm.runInContext('navView = {}; requestVtkView();', context);
+    await elements.get('btnPick').onclick();
     elements.get('stageInfo').textContent = '新会话等待首帧';
     if (rejected) reject(new Error('旧会话已关闭'));
     else resolve({image:'data:image/png;base64,stale-command',sequence:99});
     await new Promise(done => setImmediate(done));
     assert.equal(elements.get('stageInfo').textContent, '新会话等待首帧', '旧请求的成功或失败不得覆盖重置后的会话');
     assert.notEqual(elements.get('cvDbg').src, 'data:image/png;base64,stale-command', '旧请求图像不得污染新会话');
+    vm.runInContext('__setMapState({navView:null,nativeView:{meta:{backend_id:"csf"},stages:["raw"]},stages:null,T:null});', context);
     context.window.pcdnav.vtkCommand = async () => { throw new Error('当前会话真实故障'); };
     vm.runInContext('requestVtkView()', context);
     await new Promise(done => setImmediate(done));
@@ -429,10 +465,30 @@ async function testManualMapPicking() {
 
 async function testMainPickHandler() {
   let choice = { canceled: true, filePaths: [] };
+  let ready;
+  let window;
+  let resetKey = null;
+  const navigation = {
+    lastExport: '旧导出',
+    resetMapSession(key) { resetKey = key; this.lastExport = null; },
+    latestMapImage() { return this.lastExport; },
+    closeSession() {}, closeActiveSession() {},
+  };
   const handlers = new Map();
   const electron = {
-    app: { whenReady: () => ({ then() {} }), on() {} },
-    BrowserWindow: class {},
+    app: { whenReady: () => ({ then(callback) { ready = callback; } }), on() {} },
+    BrowserWindow: class extends require('events').EventEmitter {
+      constructor() {
+        super();
+        this.destroyed = false;
+        this.webContents = Object.assign(new (require('events').EventEmitter)(), {
+          id: 41, mainFrame: {}, isDestroyed: () => false, send() {},
+        });
+        window = this;
+      }
+      isDestroyed() { return this.destroyed; }
+      loadFile() {}
+    },
     ipcMain: { handle(name, callback) { handlers.set(name, callback); } },
     dialog: { async showOpenDialog() { return choice; } },
   };
@@ -444,25 +500,31 @@ async function testMainPickHandler() {
     if (name === 'child_process') return require('child_process');
     if (name === 'readline') return { createInterface() { return { on() {} }; } };
     if (name === './settings') return require('./settings');
+    if (name === './services/pcd_navigation_service') return {
+      PcdNavigationService: class { constructor() { return navigation; } },
+    };
+    if (name === './services/pipeline_data') return require('./services/pipeline_data');
     throw new Error(`不允许加载模块：${name}`);
   };
   const context = vm.createContext({ require: requireStub, process, console, __dirname });
   const source = fs.readFileSync(path.join(__dirname, 'main.js'), 'utf8');
-  vm.runInContext(`${source}\n;globalThis.__mainState = () => ({ lastExport });\n` +
-                  'globalThis.__setLastExport = (value) => { lastExport = value; };',
-                  context, { filename: 'main.js' });
+  vm.runInContext(source, context, { filename: 'main.js' });
+  ready();
   const pick = handlers.get('pick-pcd');
   assert.ok(pick, 'main.js 必须注册 pick-pcd 处理器');
+  const event = { sender: window.webContents, senderFrame: window.webContents.mainFrame };
 
-  vm.runInContext('__setLastExport("旧导出")', context);
-  assert.strictEqual(await pick(), null, '取消选择必须返回 null');
-  assert.strictEqual(vm.runInContext('__mainState().lastExport', context), '旧导出',
+  assert.strictEqual(await pick(event), null, '取消选择必须返回 null');
+  assert.strictEqual(navigation.latestMapImage(), '旧导出',
                      '取消选择不得使旧导出失效');
 
   choice = { canceled: false, filePaths: ['D:\\maps\\new_map.pcd'] };
-  assert.strictEqual(await pick(), 'D:\\maps\\new_map.pcd', '成功选择必须返回新路径');
-  assert.strictEqual(vm.runInContext('__mainState().lastExport', context), null,
+  assert.strictEqual(await pick(event), 'D:\\maps\\new_map.pcd', '成功选择必须返回新路径');
+  assert.strictEqual(navigation.latestMapImage(), null,
                      '成功选择新 PCD 必须使旧导出失效');
+  assert.strictEqual(resetKey, '41', '新地图必须重置发起选择的窗口会话');
+  assert.strictEqual(await pick({ sender: {}, senderFrame: {} }), null,
+    '非主窗口选择请求必须在打开系统文件对话框前拒绝');
 }
 
 async function testWaypointPrecheck() {
@@ -491,7 +553,8 @@ async function testWaypointPrecheck() {
   elements.get('via').value = '4,4';
   const checks = [
     { requested: { x: 2.1, y: 2, yaw: Math.PI / 2, z: 2 }, accepted: { x: 2.6, y: 2.1, yaw: 0, z: 2 },
-      valid: true, requested_valid: false, explicit_yaw: false, reason: '偏好方向与低障冲突', blocked_cells: [[2, 2]] },
+      valid: true, requested_valid: false, explicit_yaw: false, low_obstacle_required: true,
+      reason: '偏好方向与低障冲突', blocked_cells: [[2, 2]] },
     { requested: { x: 4, y: 4, yaw: 0, z: 2 }, valid: false, requested_valid: false,
       explicit_yaw: false, reason: '2 米内无有效位姿', blocked_cells: [[4, 4]] },
     { requested: { x: 5, y: 5, yaw: 0, z: 2 }, accepted: { x: 5, y: 5, yaw: 0, z: 2 },
@@ -510,6 +573,9 @@ async function testWaypointPrecheck() {
   assert(elements.get('waypointStatus').textContent.includes('中间点 1 (4.000, 4.000)：未找到有效整车位姿'),
     '必须显示原生失败点的准确角色、坐标和原因');
   assert(elements.get('waypointStatus').textContent.includes('偏移 0.510 m'), '自动朝向候选必须显示真实位移');
+  assert(elements.get('waypointStatus').textContent.includes('低障条件通行才可放置') &&
+    elements.get('planHint').textContent.includes('先完整避开低障'), '低障候选必须明确显示为条件通行并优先避让');
+  assert(canvas.paints.some(paint => paint.color === '#f5a336'), '低障条件候选应以橙色显示，不得误标成致命冲突红色');
   const corners = canvas.polygons[0].map(([x, y]) => vm.runInContext(`cssToWorldNav(${x},${y})`, context));
   assert(Math.abs(Math.max(...corners.map(p => p[0])) - Math.min(...corners.map(p => p[0])) - 1.4) < 1e-9 &&
     Math.abs(Math.max(...corners.map(p => p[1])) - Math.min(...corners.map(p => p[1])) - 2.4) < 1e-9,
@@ -525,13 +591,16 @@ async function testWaypointPrecheck() {
     runOptions = options;
     return { ok: false, reusedMap: true, payload: { ...map, path: [],
       meta: { ...map.meta, path_count: 0, path_length: 0 },
-      result: { message: '中间点无法放置整车', checks, failed_waypoint: 1, failed_segment: -1 } } };
+      result: { message: '中间点无法放置整车', checks, failed_waypoint: 1, failed_segment: -1,
+        low_obstacle_used: false, low_obstacle_relaxed: true, preference_message: '搜索预算耗尽' } } };
   };
   await elements.get('btnRun').onclick();
   assert.deepStrictEqual(JSON.parse(JSON.stringify(runOptions)), JSON.parse(JSON.stringify(checkedOptions)),
     '预检与真正规划必须使用完全相同的参数收集');
   assert(elements.get('statusNav').textContent.includes('复用已建地图'), '规划响应必须如实显示复用状态');
   assert(elements.get('log').textContent.includes('失败点：中间点 1'), '规划失败必须明确具体点位角色');
+  assert(elements.get('statusNav').textContent.includes('低障优先避让与条件通行阶段均未找到路径'),
+    '失败时必须显示低障优先阶段和条件通行阶段均未找到路线');
   assert(vm.runInContext('__mapState().navView !== null', context), '失败必须保留地图供调整');
 
   elements.get('pickMode').value = 'inspect';
@@ -563,6 +632,41 @@ async function testWaypointPrecheck() {
   elements.get('csfSlopeSmoothing').checked = false;
   elements.get('csfSlopeSmoothing').listeners.get('change')();
   assert.equal(vm.runInContext('mapNeedsRebuild', context), true, 'CSF 坡面后处理变化必须立即使地图失效');
+}
+
+async function testLowObstacleDiagnostics() {
+  const { context, elements } = rendererContext({ value: null });
+  loadRenderer(context);
+  const map = {
+    rows: 1, cols: 3, path: [], baseRegion: [0, 2, 2], region: [0, 2, 2],
+    layerMask: [1, 4, 4], lethal: [0, 1, 1],
+    nonLowCeilingKnown: [1, 0, 1],
+    meta: { rows: 1, cols: 3, resolution: 1, origin_x: 0, origin_y: 0,
+      ground_z: [0, 0, 0], ceiling_z: [null, 0.15, 0.15],
+      non_low_ceiling_z: [null, null, null], cost: [0, 100, 100], vehicle_height: 1.5, headroom: 0.5 },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null}); resizeAll();`, context);
+  assert(vm.runInContext('__lowObstacleCellStatus(1)', context).includes('净空证据，保持阻挡'),
+    '未知的排除低障净空必须保持阻挡，不能把null当作开放净空');
+  assert(vm.runInContext('__lowObstacleCellStatus(2)', context).includes('观测净空满足单格车顶净空'),
+    '排除低障后的已知开放净空应报告为可做条件通行检查');
+  const previousLayers = map.layerMask[2];
+  map.layerMask[2] |= 1 << 1;
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
+  assert(vm.runInContext('__lowObstacleCellStatus(2)', context).includes('仍按硬阻挡处理'),
+    '低障与致命实体共存时不能放宽阻挡');
+  map.layerMask[2] = previousLayers;
+  delete map.layerMask;
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
+  assert(vm.runInContext('__lowObstacleCellStatus(2)', context).includes('缺少同格共存层证据'),
+    '旧导出缺少分层掩码时必须保守处理');
+  assert(vm.runInContext('__lowObstaclePlanStatus({success:true,points:[{}],low_obstacle_used:true,low_obstacle_relaxed:true})', context)
+    .includes('本路线已条件通行低障'), '路线结果必须将实际低障通行标成条件状态');
+  assert(vm.runInContext('__lowObstaclePlanStatus({success:true,points:[{}],low_obstacle_used:false,low_obstacle_relaxed:false})', context)
+    .includes('未使用低障'), '普通路线应明确报告已优先避开低障');
+  vm.runInContext('__showWaypointChecks([{requested:{x:.5,y:.5,yaw:0},accepted:{x:.5,y:.5,yaw:0},valid:true,requested_valid:false,low_obstacle_required:true,blocked_cells:[[0,1]]}])', context);
+  assert(elements.get('waypointStatus').textContent.includes('低障条件通行才可放置'),
+    '预检摘要必须透传低障条件字段');
 }
 
 async function testGroundCompletionEvidence() {
@@ -632,6 +736,7 @@ async function testGroundCompletionEvidence() {
 
 async function testSettingsPersistence() {
   const { context, elements, backendFields, flushTimers } = rendererContext({ value: null });
+  const htmlDefaults = { veh: elements.get('veh').value, radius: elements.get('radius').value };
   const clone = value => JSON.parse(JSON.stringify(value));
   const saved = [], flushCallbacks = [];
   let finishRead, failure = false, warning = '';
@@ -738,8 +843,8 @@ async function testSettingsPersistence() {
   for (const [id, value] of Object.entries(mapFields)) elements.get(id).value = value;
   await elements.get('btnDefaults').onclick();
   for (const [id, value] of Object.entries(mapFields)) assert.equal(elements.get(id).value, value, `恢复默认设置必须保留${id}`);
-  assert.equal(elements.get('veh').value, vm.runInContext('settingsDefaults.values.veh', context), '默认车辆参数必须来自HTML初始值');
-  assert.equal(elements.get('radius').value, vm.runInContext('settingsDefaults.values.radius', context), '默认转弯半径必须来自HTML初始值');
+  assert.equal(elements.get('veh').value, htmlDefaults.veh, '默认车辆参数必须来自HTML初始值');
+  assert.equal(elements.get('radius').value, htmlDefaults.radius, '默认转弯半径必须来自HTML初始值');
   assert(vm.runInContext('mapNeedsRebuild', context), '恢复不同的建图参数必须标明原地图需要重建');
   assert(vm.runInContext('navView !== null && navView.path.length === 0', context), '恢复规划相关默认值须清除旧路径且保留地图');
 }
@@ -780,6 +885,7 @@ async function testSettingsReadFailure() {
   await testVtkLateCommandAcrossReset();
   await testManualMapPicking();
   await testWaypointPrecheck();
+  await testLowObstacleDiagnostics();
   await testGroundCompletionEvidence();
   await testSettingsPersistence();
   await testSettingsReadFailure();

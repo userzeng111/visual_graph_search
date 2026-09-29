@@ -104,7 +104,7 @@
     <div class="row"><button id="btnViaUndo">删除末点</button><button id="btnViaClear">清空中间点</button></div>
     <div id="planHint" class="hint" role="status">先选择 PCD 并构建代价地图，再设置路径点。</div>
     <div id="waypointStatus" class="hint" role="status" aria-live="polite"></div>
-    <div class="hint">点选后自动检查整车足迹；参数一致时直接在已建地图上规划。未填朝向时搜索可用方向，位姿可用仍需验证全程可达。</div>
+    <div class="hint">点选后自动检查整车足迹；参数一致时直接在已建地图上规划。未填朝向时搜索可用方向，位姿可用仍需验证全程可达。路径先完整避开低障；无可行避障路线且整车净空通过后，才尝试条件通行。</div>
     </section>
     <details id="mapSettings"><summary>建图参数 · 通用去噪与代价层</summary><div class="settings">
     <label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" />
@@ -221,7 +221,7 @@
       <div class="vtk-layers" aria-label="VTK 图层">
         <label><input type="checkbox" data-region="0" checked />空闲</label>
         <label><input type="checkbox" data-region="1" checked />致命</label>
-        <label><input type="checkbox" data-region="2" checked />低障</label>
+        <label><input type="checkbox" data-region="2" checked />低障（优先避让）</label>
         <label><input type="checkbox" data-region="3" checked />高空</label>
         <label><input type="checkbox" data-region="4" checked />膨胀</label>
         <label><input type="checkbox" data-region="5" checked />未确定空间</label>
@@ -241,6 +241,9 @@
     <details id="logPanel"><summary>运行日志与错误详情</summary><div id="log">就绪&#10;</div></details>
   </main>
 </div>
+<script src="models/app_model.js"></script>
+<script src="views/app_view.js"></script>
+<script src="controllers/app_controller.js"></script>
 <script src="renderer.js"></script>
 </body>
 </html>

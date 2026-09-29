@@ -109,6 +109,9 @@ struct Costmap {
   // ground_z 代表地面支撑或有明确ground_completions证据的已批准小孔推断。
   // reference_ground_z 仅供障碍相对高度分类，不能单独放行未知格。
   std::vector<double> ground_z,reference_ground_z,ceiling_z,cost;
+  // 低障条件通行时的净空：仅排除已分类低障，仍保留车体/高空最低点。
+  // NaN表示缺测，正无穷表示有可信地面且没有其他高度实体；不修改原ceiling_z。
+  std::vector<double> non_low_ceiling_z;
   // 实测地面的来源面；ground_surface=-1 表示严格粗RANSAC种子。
   // 纯孔洞推断两者保持-1，其来源只记录在ground_completions中，不能冒充实测种子。
   std::vector<int> ground_patch,ground_surface;
@@ -169,8 +172,10 @@ struct PipelineOptions {
   Vehicle vehicle;
 };
 struct PathPoint { double x=0,y=0,yaw=0,z=0; };
+enum class LowObstaclePolicy { PreferAvoid, Forbid, Allow };
 struct PlannerOptions {
   std::string planner="hybrid";
+  LowObstaclePolicy low_obstacle_policy=LowObstaclePolicy::PreferAvoid;
   bool allow_reverse=false,smooth=true;
   int heading_bins=48,max_expansions=150000;
   double step_size=.35,time_limit_s=6,goal_tolerance=.3,snap_distance=2;
@@ -179,11 +184,14 @@ struct WaypointCheck {
   // requested 的 yaw 是用于预览的偏好朝向，是否由用户指定以 explicit_yaw 为准。
   PathPoint requested,accepted;
   bool valid=false,requested_valid=false,explicit_yaw=false;
+  bool low_obstacle_required=false; // 接受位姿仅在允许低障时有效，不等同无障碍。
   std::string reason;
   std::vector<std::array<int,2>> blocked_cells; // 原始足迹冲突格，按行、列记录。
 };
 struct PlanResult {
   bool success=false,fallback=false;
+  bool low_obstacle_used=false,low_obstacle_relaxed=false;
+  std::string preference_message; // 优先避让阶段的失败/预算原因，不能冒称全图无路。
   std::string message;
   int failed_segment=-1,failed_waypoint=-1;
   std::vector<PathPoint> path,waypoints;
@@ -217,7 +225,7 @@ struct VtkScene {
   bool ground_completion=false;
 };
 void showVtk(const VtkScene& scene,const std::string& title,const std::string& screenshot="",bool interactive=true);
-void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const PipelineOptions& options,const PlannerOptions& planner,const std::string& title,const std::string& frame_path);
+void showEmbeddedVtk(const DebugStages& stages,const GroundResult& ground,const Costmap& cm,const std::vector<PathPoint>& path,const PlanResult& plan,const PipelineOptions& options,const PlannerOptions& planner,const std::string& title,const std::string& frame_path);
 // 仅显示上游原生输出；不构建代价地图，也不提供车辆检查或路径规划。
 void showEmbeddedNativeVtk(const NativeOutput& output,const std::string& title,const std::string& frame_path);
 std::string waypointChecksJson(const std::vector<WaypointCheck>& checks);

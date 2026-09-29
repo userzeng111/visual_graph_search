@@ -240,7 +240,7 @@ int main(int argc,char** argv) {
     if(embedded) {
       std::cout<<"@@NAV_READY 1\n";
       std::cout<<"@@VTK_READY\n";
-      showEmbeddedVtk(stages,ground,cm,display,opt,planner,fs::u8path(pcd).filename().u8string(),(fs::u8path(out)/"vtk_frame.png").u8string());
+      showEmbeddedVtk(stages,ground,cm,display,plan,opt,planner,fs::u8path(pcd).filename().u8string(),(fs::u8path(out)/"vtk_frame.png").u8string());
     }
     return plan.success?0:3;
   }catch(const std::exception& e){std::cerr<<"[错误] "<<e.what()<<"\n";return 2;}

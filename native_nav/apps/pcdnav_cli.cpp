@@ -4,6 +4,7 @@
 #include <chrono>
 #include <filesystem>
 #include <iostream>
+#include <initializer_list>
 #include <sstream>
 #include <stdexcept>
 
@@ -25,12 +26,36 @@ static PathPoint pose(const std::string& s,const std::string& key) {
   auto v=values(s,key);if(v.size()<2||v.size()>3)throw std::runtime_error(key+" 格式应为 x,y 或 x,y,yaw");
   return {v[0],v[1],v.size()==3?v[2]:missingHeight,0};
 }
+static void emitPipelineStage(const PipelineStageRecord& record) {
+  std::cout<<"@@PIPELINE_STAGE {\"stage\":\""<<record.stage
+    <<"\",\"elapsed_ms\":"<<record.elapsed_ms
+    <<",\"skipped\":"<<(record.skipped?"true":"false")
+    <<",\"input_count\":"<<record.input_count
+    <<",\"input_kind\":\""<<record.input_kind
+    <<"\",\"output_count\":"<<record.output_count
+    <<",\"output_kind\":\""<<record.output_kind<<"\"";
+  for(const auto& metric:record.metrics) std::cout<<",\""<<metric.first<<"\":"<<metric.second;
+  std::cout<<"}\n";
+}
+static PipelineStageRecord pipelineStage(const std::string& stage,std::int64_t elapsed_ms,
+    bool skipped,std::size_t input_count,const std::string& input_kind,
+    std::size_t output_count,const std::string& output_kind,
+    std::initializer_list<std::pair<std::string,std::size_t>> metrics={}) {
+  PipelineStageRecord record;
+  record.stage=stage;record.elapsed_ms=elapsed_ms;record.skipped=skipped;
+  record.input_count=input_count;record.input_kind=input_kind;
+  record.output_count=output_count;record.output_kind=output_kind;
+  record.metrics.assign(metrics.begin(),metrics.end());
+  return record;
+}
 static void usage() {
   std::cout<<"离线点云代价地图与车辆规划（C++/PCL/VTK）\n"
     <<"pcdnav_cli --pcd 地图.pcd [--export-dir 目录] [--mode full|debug]\n"
     <<"  默认仅建图；--start x,y[,yaw] --goal x,y[,yaw] 或 --auto-goals 执行规划\n"
     <<"  --via x,y 可重复；--planner hybrid|grid；--allow-reverse；--no-smooth\n"
     <<"  --resolution 0.2 --voxel 0（默认关闭） --noise-radius 0.35 --noise-min-neighbors 3\n"
+    <<"  --no-noise 关闭半径离群点滤波；--no-local-surface-growth 保留严格粗平面种子\n"
+    <<"  --no-ground-normalization --no-ground-ghost-removal 分别关闭近地归一和小残影移除\n"
     <<"  --ground-voxel 6 --ground-inlier 0.12 --ground-classify 0.06\n"
     <<"  --min-inlier-ratio 0.5 --min-coverage-ratio 0.2 --ground-cluster-tolerance 0.4\n"
     <<"  --ground-backend local|grid_map|csf（默认 local）\n"
@@ -100,6 +125,10 @@ int main(int argc,char** argv) {
       else if(a=="--inflate")opt.enable_inflation=true;
       else if(a=="--terrain-limits")opt.enable_terrain_limits=true;
       else if(a=="--no-ground-completion")opt.enable_ground_completion=false;
+      else if(a=="--no-noise")opt.enable_noise_filter=false;
+      else if(a=="--no-local-surface-growth")opt.ground.enable_surface_growth=false;
+      else if(a=="--no-ground-normalization")opt.enable_ground_normalization=false;
+      else if(a=="--no-ground-ghost-removal")opt.enable_ground_ghost_removal=false;
       else if(a=="--obstacle-ground-radius")opt.obstacle_ground_radius=num();
       else if(a=="--vehicle"){auto v=values(next(),a);if(v.size()!=4)throw std::runtime_error("车辆参数应为 长,宽,高,顶部余量");opt.vehicle.length=v[0];opt.vehicle.width=v[1];opt.vehicle.height=v[2];opt.vehicle.headroom=v[3];}
       else if(a=="--length")opt.vehicle.length=num();else if(a=="--width")opt.vehicle.width=num();else if(a=="--height")opt.vehicle.height=num();
@@ -143,7 +172,14 @@ int main(int argc,char** argv) {
       stages.raw=CloudPtr(new CloudT);
       if(pcl::io::loadPCDFile<PointT>(pcd,*stages.raw)<0 || stages.raw->empty())
         throw std::runtime_error("无法读取原始PCD或点云为空："+pcd);
-    } else stages.raw=loadPcd(pcd);
+    } else {
+      const auto load_started=std::chrono::steady_clock::now();
+      stages.raw=loadPcd(pcd);
+      const auto load_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now()-load_started).count();
+      emitPipelineStage(pipelineStage("load",load_ms,false,0,"none",
+                                      stages.raw->size(),"points"));
+    }
     if(native_output) {
       std::cout<<"[原生] 原始点云 "<<stages.raw->size()<<"；采用固定上游默认参数，不执行项目预处理或代价地图转换\n";
       const auto result=buildNativeOutput(stages.raw,opt.ground_backend);
@@ -166,19 +202,16 @@ int main(int argc,char** argv) {
       }
       return 0;
     }
-    if(!roi.empty()) {
-      CloudPtr local(new CloudT);
-      for(const auto& p:stages.raw->points)if(p.x>=roi[0]&&p.y>=roi[1]&&p.x<=roi[2]&&p.y<=roi[3])local->push_back(p);
-      if(local->empty())throw std::runtime_error("选定的离线区域内没有点云");
-      stages.raw=local;
-    }
+    stages=preparePointCloud(stages.raw,opt,roi,emitPipelineStage);
     std::cout<<"[1] 原始点云 "<<stages.raw->size()<<"\n";VtkScene scene;scene.cloud=stages.raw;stage(scene,"1 原始离线地图","01_raw.png");
-    stages.voxel=voxelDownsample(stages.raw,opt.voxel_size);
     std::cout<<"[2] "<<(opt.voxel_size>0?"体素降采样":"未降采样（保留原始点）")<<" "<<stages.voxel->size()<<"\n";scene.cloud=stages.voxel;stage(scene,"2 体素降采样","02_voxel.png");
-    stages.filtered=removeIsolatedPoints(stages.voxel,opt.noise_radius,opt.noise_min_neighbors,stages.rejected);
-    std::cout<<"[2.1] 孤立点去噪 保留 "<<stages.filtered->size()<<" 剔除 "<<stages.rejected->size()<<"\n";
+    std::cout<<"[2.1] "<<(opt.enable_noise_filter?"孤立点去噪":"已关闭孤立点去噪")
+             <<" 保留 "<<stages.filtered->size()<<" 剔除 "<<stages.rejected->size()<<"\n";
     scene={};scene.cloud=stages.filtered;scene.rejected=stages.rejected;stage(scene,"2.1 孤立点去噪","02_filtered.png");
+    const auto ground_started=std::chrono::steady_clock::now();
     auto ground=extractGround(stages.filtered,opt);
+    const auto ground_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-ground_started).count();
     stages.candidates=ground.candidates;stages.ground=ground.ground;stages.obstacles=ground.obstacles;stages.relative=ground.relative;
     int valid=0,recovered=0;size_t local_surface_cells=0;
     for(const auto& p:ground.patches){
@@ -190,11 +223,24 @@ int main(int argc,char** argv) {
       model_cells=ground.terrain->height.size();
       observed_model_cells=static_cast<size_t>(std::count(ground.terrain->observed.begin(),ground.terrain->observed.end(),uint8_t{1}));
     }
+    emitPipelineStage(pipelineStage("ground",ground_ms,false,stages.filtered->size(),"points",
+        ground.ground->size()+ground.obstacles->size(),"points",
+        {{"ground_points",ground.ground->size()},
+         {"non_ground_points",ground.obstacles->size()},
+         {"model_points",ground.model_points->size()},
+         {"valid_patches",static_cast<std::size_t>(valid)},
+         {"local_surface_cells",local_surface_cells},
+         {"surface_growth_enabled",opt.ground.enable_surface_growth?1U:0U}}));
     std::cout<<"[3] 地面后端 "<<ground.backend_label<<"（"<<ground.backend_id;
     if(!ground.backend_revision.empty())std::cout<<" @ "<<ground.backend_revision;
     std::cout<<"）地面点 "<<ground.ground->size()<<" 非地面点 "<<ground.obstacles->size()
              <<" 模型点 "<<ground.model_points->size()<<" 模型格 "<<model_cells<<"（实测支撑 "<<observed_model_cells<<"）";
-    if(ground.backend_id=="local")std::cout<<"；局部平面 "<<valid<<"/"<<ground.patches.size()<<"（低分位恢复 "<<recovered<<"，区域生长局部面 "<<local_surface_cells<<"）";
+    if(ground.backend_id=="local") {
+      std::cout<<"；局部平面 "<<valid<<"/"<<ground.patches.size()<<"（低分位恢复 "<<recovered;
+      if(opt.ground.enable_surface_growth)std::cout<<"，区域生长局部面 "<<local_surface_cells;
+      else std::cout<<"，局部面生长已关闭";
+      std::cout<<"）";
+    }
     std::cout<<"\n";
     scene={};
     if(ground.backend_id=="local") {
@@ -206,7 +252,16 @@ int main(int argc,char** argv) {
     }
     scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles;scene.patches=&ground.patches;stage(scene,"4 地面内点与非地面点","04_segmentation.png");
     scene={};scene.cloud=stages.relative;stage(scene,"5 非地面点相对高度（仅此图使用相对 Z）","05_relative.png");
+    const auto costmap_started=std::chrono::steady_clock::now();
     auto cm=CostmapAdapter::convert(stages.filtered,ground,opt);
+    const auto costmap_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now()-costmap_started).count();
+    const std::size_t free_cells=static_cast<std::size_t>(std::count(cm.region.begin(),cm.region.end(),uint8_t{0}));
+    const std::size_t unknown_cells=static_cast<std::size_t>(std::count(cm.region.begin(),cm.region.end(),uint8_t{5}));
+    const std::size_t occupied_cells=static_cast<std::size_t>(std::count(cm.occupied.begin(),cm.occupied.end(),uint8_t{1}));
+    emitPipelineStage(pipelineStage("costmap",costmap_ms,false,stages.filtered->size(),"points",
+        cm.region.size(),"cells",{{"free_cells",free_cells},{"unknown_cells",unknown_cells},
+        {"occupied_cells",occupied_cells}}));
     const auto recovered_cells=std::count_if(cm.ground_completions.begin(),cm.ground_completions.end(),[](const GroundCompletion& c){return c.kind==1;});
     std::cout<<"[5.1] 地面补全：真实点回收 "<<recovered_cells<<" 格，内部缺口推断 "
              <<cm.ground_completions.size()-static_cast<size_t>(recovered_cells)<<" 格；净空推断单独标记\n";
@@ -216,6 +271,8 @@ int main(int argc,char** argv) {
     size_t legacy_free=0;for(auto r:cm.region)if(r==0)++legacy_free;
     std::cout<<"[6] 代价地图 "<<cm.rows<<"x"<<cm.cols<<" 图层位统计（同一格可共存）：可行 "<<layer_counts[0]<<" 车体障碍 "<<layer_counts[1]<<" 低障 "<<layer_counts[2]<<" 高空 "<<layer_counts[3]<<" 膨胀 "<<layer_counts[4]<<" 未知空间 "<<layer_counts[5]<<" 地形超限 "<<layer_counts[6]<<" 已占据待定 "<<layer_counts[7]<<"；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 "<<legacy_free<<"/"<<cm.region.size()<<"\n";
     PlanResult plan;const bool planning=!cost_only&&(auto_goals||has_start||has_goal||!via.empty());
+    bool planning_attempted=false;std::size_t planning_input_count=0;
+    std::int64_t planning_ms=0;
     if(planning) {
       bool endpoints_ready=true;
       if(auto_goals||!has_start||!has_goal) {
@@ -226,9 +283,16 @@ int main(int argc,char** argv) {
       }
       if(endpoints_ready) {
         std::vector<PathPoint> points{start};points.insert(points.end(),via.begin(),via.end());points.push_back(goal);
+        planning_attempted=true;planning_input_count=points.size();
+        const auto planning_started=std::chrono::steady_clock::now();
         plan=planWaypoints(cm,opt.vehicle,points,planner);
+        planning_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now()-planning_started).count();
       }
     }else{plan.success=std::any_of(cm.lethal.begin(),cm.lethal.end(),[](uint8_t v){return v==0;});plan.message=plan.success?"代价地图构建完成，未请求路径规划":"建图结果没有经过验证的可通行地面";}
+    emitPipelineStage(pipelineStage("plan",planning_ms,!planning_attempted,
+        planning_input_count,"waypoints",plan.path.size(),"path_points",
+        {{"success",plan.success?1U:0U}}));
     std::cout<<"[7] "<<plan.message<<" 路径点 "<<plan.path.size()<<"\n";
     std::vector<PathPoint> display=plan.path;
     if(has_inspect){inspect.z=cm.groundAt(inspect.x,inspect.y);if(!std::isfinite(inspect.z))throw std::runtime_error("检查位置没有有效地面");if(!std::isfinite(inspect.yaw))inspect.yaw=0;display={inspect};}

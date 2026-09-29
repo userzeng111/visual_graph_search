@@ -90,8 +90,14 @@ class MockChild extends EventEmitter {
             waypoints: checks.map((check) => check.accepted),
             points: this.planFails ? [] : checks.map((check) => check.accepted), elapsed_ms: 3,
           };
-          if (parts[0] === 'plan') this.frame(this.nextSequence++);
-          process.nextTick(() => this.stdout.write(`@@NAV_RESULT ${parts[1]} ${JSON.stringify(result)}\n`));
+          const sendResult = () => this.stdout.write(`@@NAV_RESULT ${parts[1]} ${JSON.stringify(result)}\n`);
+          if (parts[0] === 'plan') {
+            const sequence = this.nextSequence++;
+            process.nextTick(() => {
+              sendResult();
+              setTimeout(() => this.frame(sequence), this.planFrameDelayMs || 0);
+            });
+          } else process.nextTick(sendResult);
         }
         callback();
       },
@@ -315,6 +321,13 @@ async function run() {
     assert.equal(readExport(completionDir).payload.completionKind, null, '旧地图不能伪造补全记录');
     const backendMetaDir = path.join(temporary, 'backend-meta');
     writeExport(backendMetaDir, true);
+    fs.writeFileSync(path.join(backendMetaDir, 'stage_raw.xyz'), '1 2 3\n4 5 6\n');
+    const compatibleExport = readExport(backendMetaDir);
+    assert(Array.isArray(compatibleExport.payload.region), '普通 Node 调用必须保留旧 Array 图层类型');
+    assert.deepStrictEqual(compatibleExport.stages.raw.xs, [1, 4], '普通 Node 调用必须保留阶段点云对象');
+    const compactExport = readExport(backendMetaDir, { includeStageClouds: false, compactLayers: true });
+    assert(compactExport.payload.region instanceof Uint8Array, '内嵌视图图层应使用紧凑 Uint8Array');
+    assert.deepStrictEqual(compactExport.stages, ['raw'], '内嵌视图只需阶段清单，不跨 IPC 传点云坐标');
     const backendMeta = JSON.parse(fs.readFileSync(path.join(backendMetaDir, 'meta.json'), 'utf8'));
     Object.assign(backendMeta, { backend_id: 'grid_map', backend_label: 'grid_map 高程',
       backend_revision: 'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4' });
@@ -394,6 +407,9 @@ async function run() {
     assert.deepStrictEqual(Array.from(first.payload.occupied), [1],
       '必须读取已占据高度待定图层');
     assert.deepStrictEqual(Array.from(first.payload.ceilingKnown), [1], '开放净空不得再显示成未知');
+    assert(first.payload.region instanceof Uint8Array && first.payload.layerMask instanceof Uint8Array,
+      '内嵌地图的字节图层必须以紧凑定型数组返回');
+    assert(Array.isArray(first.stages), '内嵌 VTK 仅返回阶段名称清单');
     assert.ok(children[0].commands.length === 0, '初始帧前不得预发视图命令');
     await waitFor(() => firstSender.events.some((event) =>
       event.channel === 'vtk-frame' && event.payload.sequence === 1), '同一输出块中的初始帧未送达');
@@ -437,15 +453,25 @@ async function run() {
       vehicle: '3,1,1.5,0.5', margin: '.3', radius: '5' };
     const checked = await checkWaypoints(mainEvent(mainHarness), { ...sameMap, goal: undefined });
     assert(checked.ok && checked.checks.length === 1, '只有起点也应直接在已有地图上检查车辆');
+    const frameCountBeforePlan = firstSender.events.filter(event => event.channel === 'vtk-frame').length;
+    children[0].planFrameDelayMs = 30;
     const planned = await runPipeline(mainEvent(mainHarness), sameMap);
     assert(planned.ok && planned.reusedMap && children.length === 1,
       '只改点位、平面车体尺寸或规划参数不得重新启动点云程序');
-    assert.equal(planned.payload.meta.path_count, 2);
-    assert.equal(planned.payload.meta.path_length, 5, '复用地图后路径统计必须更新');
+    assert.deepStrictEqual(Array.from(planned.planResult.points, point => [point.x, point.y]),
+      [[0, 0], [3, 4]], '复用规划必须返回新路径点');
+    assert.equal(planned.planResult.elapsed_ms, 3, '轻量规划响应保留C++耗时');
+    assert(!Object.hasOwn(planned, 'payload') && !Object.hasOwn(planned, 'stages'),
+      '复用规划不得将整图图层或阶段点云重复跨IPC返回');
+    assert.equal(firstSender.events.filter(event => event.channel === 'vtk-frame').length, frameCountBeforePlan,
+      '规划 IPC 应先返回，不能等待后续 VTK 刷帧');
+    await waitFor(() => firstSender.events.filter(event => event.channel === 'vtk-frame').length > frameCountBeforePlan,
+      '规划响应后的 VTK 帧仍应正常送达');
     children[0].planFails = true;
     const noRoute = await runPipeline(mainEvent(mainHarness), sameMap);
-    assert(!noRoute.ok && noRoute.payload && noRoute.payload.path.length === 0,
-      '规划失败仍返回现有地图和新的诊断，不得遗留旧路线');
+    assert(!noRoute.ok && noRoute.planResult && noRoute.planResult.points.length === 0 &&
+      !Object.hasOwn(noRoute, 'payload'),
+      '规划失败返回轻量诊断，不得重复传地图或遗留旧路线');
     children[0].planFails = false;
     const mismatch = await checkWaypoints(mainEvent(mainHarness), { ...sameMap, vehicle: '3,1,2,0.5' });
     assert(mismatch.requiresRebuild, '车高影响障碍分类，修改后不得复用旧地图');
@@ -468,7 +494,9 @@ async function run() {
     const gridChild = backendHarness.children[0];
     for (const [flag, value] of [['--ground-backend', 'grid_map'], ['--grid-cluster-tolerance', '.18'],
       ['--grid-min-cluster-points', '6']]) {
-      assert.strictEqual(gridChild.argv[gridChild.argv.indexOf(flag) + 1], value, `未转发 ${flag}`);
+      const actual = gridChild.argv[gridChild.argv.indexOf(flag) + 1];
+      assert.equal(flag === '--ground-backend' ? actual : Number(actual),
+        flag === '--ground-backend' ? value : Number(value), `未转发 ${flag}`);
     }
     const gridPlan = await backendHarness.handlers.get('run-pipeline')(mainEvent(backendHarness), {
       ...gridOptions, costmapOnly: false, start: '0,0', goal: '3,4', vehicle: '3,1,1.5,.5', margin: '.2', radius: '4',
@@ -488,7 +516,9 @@ async function run() {
     const csfChild = backendHarness.children[1];
     for (const [flag, value] of [['--ground-backend', 'csf'], ['--csf-resolution', '.4'], ['--csf-threshold', '.1'],
       ['--csf-rigidness', '3'], ['--csf-iterations', '700']]) {
-      assert.strictEqual(csfChild.argv[csfChild.argv.indexOf(flag) + 1], value, `未转发 ${flag}`);
+      const actual = csfChild.argv[csfChild.argv.indexOf(flag) + 1];
+      assert.equal(flag === '--ground-backend' ? actual : Number(actual),
+        flag === '--ground-backend' ? value : Number(value), `未转发 ${flag}`);
     }
     assert(csfChild.argv.includes('--csf-no-slope-smoothing'), '关闭 CSF 坡面后处理时必须转发禁用参数');
     assert(!csfChild.argv.includes('--grid-cluster-tolerance'), 'CSF 不得携带 grid_map 专属参数');

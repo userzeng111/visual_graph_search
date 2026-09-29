@@ -1,5 +1,6 @@
 #include "pcdnav/core.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -111,6 +112,9 @@ LocalPlane manualSurfacePatch(double x, double y, double coarse_z, double local_
 void testDefaultPipelineSafetyOptions() {
   const PipelineOptions options;
   require(options.voxel_size == 0.0, "默认仍启用了体素降采样");
+  require(options.enable_noise_filter && options.ground.enable_surface_growth &&
+              options.enable_ground_normalization && options.enable_ground_ghost_removal,
+          "新增前处理和近地后处理开关默认值改变");
   require(!options.enable_terrain_limits, "默认仍启用了地形超限筛查");
   require(std::fabs(options.obstacle_ground_radius - 3.0) < 1e-9,
           "障碍局部参考半径默认值错误");
@@ -150,6 +154,39 @@ void testIsolatedNoiseFilter() {
   require(rejected && rejected->size() == 1, "半径去噪未导出孤立飞点");
   require(std::fabs(rejected->points[0].x - 8.0F) < 1e-6F,
           "导出的剔除点不是孤立飞点");
+}
+
+void testSharedPreprocessingStagesAndNoiseSwitch() {
+  auto points = makeCloud();
+  addSurface(points, 0.0, 0.2, 0.0, 0.2, 0.1, 0.0, 0.0, 0.0);
+  addPoint(points, 8.0, 8.0, 3.0);
+  PipelineOptions options;
+  options.noise_radius = 0.25;
+  options.noise_min_neighbors = 3;
+  std::vector<PipelineStageRecord> records;
+  const auto prepared = preparePointCloud(points, options, {},
+      [&](const PipelineStageRecord& record) { records.push_back(record); });
+  require(prepared.raw->size() == points->size() && prepared.voxel->size() == points->size() &&
+              prepared.filtered->size() == 9 && prepared.rejected->size() == 1,
+          "共用预处理阶段未保留原始、降采样和去噪结果");
+  require(records.size() == 3 && records[0].stage == "roi" && records[0].skipped &&
+              records[1].stage == "voxel" && records[1].skipped &&
+              records[2].stage == "noise" && !records[2].skipped &&
+              records[2].input_count == points->size() && records[2].output_count == 9,
+          "预处理阶段事件没有稳定记录实际跳过状态和点数");
+
+  options.enable_noise_filter = false;
+  records.clear();
+  // PointXYZ以float保存，标称0.2可能略大于double边界0.2；给ROI留出容差，
+  // 让用例只验证裁切与去噪开关，不把浮点边界误差当成ROI功能要求。
+  const auto unfiltered = preparePointCloud(points, options, {0.0, 0.0, 0.25, 0.25},
+      [&](const PipelineStageRecord& record) { records.push_back(record); });
+  require(unfiltered.raw->size() == 9 && unfiltered.voxel->size() == 9 &&
+              unfiltered.filtered->size() == 9 && unfiltered.rejected->empty(),
+          "关闭去噪或ROI后，三后端共用输入阶段不正确");
+  require(records.size() == 3 && !records[0].skipped && records[0].input_count == 10 &&
+              records[0].output_count == 9 && records[2].skipped,
+          "ROI和关闭去噪没有在阶段事件中体现");
 }
 
 void testLowObstacleIsNotGround() {
@@ -900,6 +937,38 @@ void testContinuousLocalSurfaceGrowthKeepsSafetyBands() {
             "锐边-8厘米坑或-20厘米下层点被局部面错误放行，x="+
                 std::to_string(x));
   }
+  auto disabled_options = options;
+  disabled_options.ground.enable_surface_growth = false;
+  const GroundResult without_growth = fitLocalGround(points, disabled_options.ground);
+  const bool has_grown_surface = std::any_of(without_growth.patches.begin(), without_growth.patches.end(),
+      [](const LocalPlane& candidate) {
+        return std::any_of(candidate.local_surfaces.begin(), candidate.local_surfaces.end(),
+            [](const LocalSurface& surface) { return surface.plane.valid; });
+      });
+  require(!has_grown_surface,
+          "关闭局部面生长后仍生成了RANSAC种子以外的细格地面模型");
+}
+
+void testZeroGroundSupportRadiusKeepsOnlyExactCellEvidence() {
+  auto cloud = makeCloud();
+  GroundResult ground = supportedFlatGround(cloud);
+  auto options = testOptions();
+  // 该手工平面覆盖2m见方，地面粗块也按2m设置，确保边缘点仍命中有效来源块。
+  options.ground.voxel_xy = 2.0;
+  options.ground.support_radius = 0.0;
+  options.enable_ground_completion = false;
+
+  // 输入点落在格边而不是格心。零半径应保留观测点自身栅格的地面，
+  // 但不能向四周扩展；同时覆盖 support_cells=ceil(0/resolution) 的无除零路径。
+  const Costmap map = buildLocalCostmap(cloud, ground, options);
+  for (const auto& point : ground.ground->points) {
+    int row=0,col=0;
+    map.worldToCell(point.x,point.y,row,col);
+    require(map.inBounds(row,col) && std::isfinite(map.ground_z[map.index(row,col)]),
+            "零支撑半径丢弃了真实观测所在栅格的地面证据");
+  }
+  require(!std::isfinite(map.ground_z[map.index(0,0)]),
+          "零支撑半径把地面高程扩散到了没有观测点的邻接边缘栅格");
 }
 
 void testContinuousUphillGrowsBeyondCoarsePlane() {
@@ -1493,6 +1562,35 @@ CompletionFixture completionFixture(const std::vector<std::array<int,2>>& holes)
   return fixture;
 }
 
+void testNormalizationAndGhostRemovalSwitches() {
+  auto normalized_cloud = makeCloud();
+  GroundResult normalized_ground = supportedFlatGround(normalized_cloud, 6.0);
+  for (int i = 0; i < 3; ++i) {
+    addObstacleObservation(normalized_cloud, normalized_ground, 1.05, 1.05, -0.08);
+  }
+  PipelineOptions options;
+  options.enable_ground_ghost_removal = false;
+  const Costmap normalized = buildLocalCostmap(normalized_cloud, normalized_ground, options);
+  require(normalized.normalized_ground_points->size() == 3 &&
+              normalized.removed_ghost_points->empty() && normalized.unclassified_points->empty(),
+          "关闭残影移除后改变了独立的近地归一行为");
+
+  options.enable_ground_normalization = false;
+  const Costmap retained = buildLocalCostmap(normalized_cloud, normalized_ground, options);
+  require(retained.normalized_ground_points->empty() && retained.removed_ghost_points->empty() &&
+              retained.unclassified_points->size() == 3,
+          "同时关闭归一和残影移除后，待定点没有按原始证据保留");
+
+  auto ghost_cloud = makeCloud();
+  GroundResult ghost_ground = supportedFlatGround(ghost_cloud, 6.0);
+  addObstacleObservation(ghost_cloud, ghost_ground, 1.05, 1.05, -0.14);
+  options.enable_ground_ghost_removal = true;
+  const Costmap removed = buildLocalCostmap(ghost_cloud, ghost_ground, options);
+  require(removed.normalized_ground_points->empty() && removed.removed_ghost_points->size() == 1 &&
+              removed.unclassified_points->empty(),
+          "单独启用残影移除时没有移除严格审核通过的小残影");
+}
+
 void testSmallHoleCompletionKeepsMeasuredEvidence() {
   const std::vector<std::array<int,2>> holes{{9,9},{9,10},{10,9},{10,10}};
   auto fixture = completionFixture(holes);
@@ -1625,12 +1723,14 @@ int main() {
     testSmallHoleCompletionKeepsMeasuredEvidence();
     testSmallHoleCompletionRejectsUnreliableRegions();
     testIsolatedNoiseFilter();
+    testSharedPreprocessingStagesAndNoiseSwitch();
     testLowObstacleIsNotGround();
     testObstacleUsesNeighbourPlaneWithoutMakingGroundFree();
     testObstacleWithoutReferenceStaysUnclassified();
     testDirectReferenceUsesPointHeight();
     testNegativeRelativePointStaysUnknown();
     testDefaultNearGroundGhostIsRemovedWithoutChangingGround();
+    testNormalizationAndGhostRemovalSwitches();
     testGhostAllowsFourVotesAndKeepsHighLayer();
     testSmallNearGroundPendingIsNormalized();
     testSmallNearGroundPendingNeedsSupportAndSizeLimit();
@@ -1650,6 +1750,7 @@ int main() {
     testCoverageRejectsLocalNoise();
     testLowerPercentileRecoversWallContaminatedGround();
     testContinuousLocalSurfaceGrowthKeepsSafetyBands();
+    testZeroGroundSupportRadiusKeepsOnlyExactCellEvidence();
     testContinuousUphillGrowsBeyondCoarsePlane();
     testAreaRaisedStepIsNotGrownAsGround();
     testLocalSurfaceDoesNotBiasSymmetricFlatNoise();

@@ -5,9 +5,11 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 namespace pcdnav {
 struct NativeOutput;
@@ -156,11 +158,13 @@ struct GroundOptions {
   double voxel_xy=6,low_percentile=30,inlier_threshold=.12,classification_threshold=.06,min_normal_z=.92;
   int iterations=150,min_inliers=6;
   double max_rms=.08,max_step=.20,support_radius=.35,min_inlier_ratio=.5,min_coverage_ratio=.2,cluster_tolerance=.4;
+  bool enable_surface_growth=true;
 };
 struct PipelineOptions {
   // 障碍高度参照可跨越墙边遮挡，但始终受有限半径约束；不用于填充可通行地面。
   double voxel_size=0,resolution=.2,noise_radius=.35,obstacle_ground_radius=3.0;
   int min_points_per_cell=1,noise_min_neighbors=3;
+  bool enable_noise_filter=true,enable_ground_normalization=true,enable_ground_ghost_removal=true;
   bool enable_inflation=false,enable_terrain_limits=false,enable_ground_completion=true;
   std::string ground_backend="local"; // local、grid_map、csf。
   double grid_cluster_tolerance=.15;
@@ -213,7 +217,19 @@ std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,doubl
 bool autoGoals(const Costmap& cm,const Vehicle& vehicle,PathPoint& start,PathPoint& goal);
 std::vector<WaypointCheck> checkWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
 PlanResult planWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
+struct PipelineStageRecord {
+  std::string stage;
+  std::int64_t elapsed_ms=0;
+  bool skipped=false;
+  std::size_t input_count=0,output_count=0;
+  std::string input_kind="points",output_kind="points";
+  std::vector<std::pair<std::string,std::size_t>> metrics;
+};
+using PipelineStageCallback=std::function<void(const PipelineStageRecord&)>;
 struct DebugStages { CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative; };
+DebugStages preparePointCloud(const CloudPtr& input,const PipelineOptions& options,
+                              const std::vector<double>& roi={},
+                              const PipelineStageCallback& on_stage={});
 // 各阶段保留地图坐标，支持离屏截图。
 struct VtkScene {
   CloudPtr cloud,highlight,rejected;

@@ -186,14 +186,25 @@ async function waitFrame(page, before, name, minimumSequence = before.sequence +
   }
 }
 
+async function openPipeline(page) {
+  await page.locator('[data-side-panel="pipeline"]').click();
+  await page.locator('details[id^="pipeline-stage-"]').evaluateAll(elements => {
+    for (const element of elements) element.open = true;
+  });
+}
+
 async function nativeRun(page, backend) {
+  await openPipeline(page);
   await page.locator('#groundBackend').selectOption(backend);
   if (await page.locator('#btnNativeOutput').isDisabled()) throw new Error(`${backend} 原生输出入口被错误禁用`);
   // 原生模式必须忽略 ROI、车辆与路径输入；保留此值用于界面层回归。
-  await page.locator('#mapSettings').evaluate((element) => { element.open = true; });
   await page.locator('#roi').fill('49,-52,60,-50');
+  await page.locator('#noiseFilterEnabled').setChecked(false);
+  await page.locator('#groundNormalizationEnabled').setChecked(false);
+  await page.locator('[data-side-panel="waypoints"]').click();
   await page.locator('#start').fill('49.85,-51.92');
   await page.locator('#goal').fill('59.45,-51.92');
+  await openPipeline(page);
   await page.locator('#btnNativeOutput').click();
   try {
     await page.waitForFunction((id) => {
@@ -280,6 +291,9 @@ async function nativeRun(page, backend) {
 }
 
 async function recoverCostmap(page) {
+  await openPipeline(page);
+  await page.locator('#noiseFilterEnabled').setChecked(true);
+  await page.locator('#groundNormalizationEnabled').setChecked(true);
   await page.locator('#groundBackend').selectOption('grid_map');
   await page.locator('#btnBuild').click();
   try {

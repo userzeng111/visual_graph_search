@@ -136,16 +136,110 @@ function pipelineStateText(state) {
     `实际后端：${state.backend || '无'}；地图日志：${state.log || '无'}`;
 }
 
-async function build(page, backend) {
-  await page.locator('#mapSettings').evaluate(element => { element.open = true; });
-  await page.locator('#backendSettings').evaluate(element => { element.open = true; });
+async function openPipeline(page) {
+  await page.locator('[data-side-panel="pipeline"]').click();
+  await page.locator('details[id^="pipeline-stage-"]').evaluateAll(elements => {
+    for (const element of elements) element.open = true;
+  });
+}
+
+async function checkBackendFields(page, backend) {
+  const invalid = await page.evaluate(selected => window.PcdNavPipeline.fields
+    .filter(field => field.backends && document.querySelector(`[data-pipeline-field="${field.id}"]`).hidden ===
+      field.backends.includes(selected)).map(field => field.id), backend);
+  if (invalid.length) throw new Error(`${backend}专属参数显隐错误：${invalid.join('、')}`);
+}
+
+async function backendPickerState(page) {
+  return page.evaluate(() => {
+    const selectors = [...document.querySelectorAll('#groundBackend')];
+    const element = selectors[0];
+    if (!element) return { count: 0 };
+    const rect = element.getBoundingClientRect();
+    const style = getComputedStyle(element);
+    const side = document.querySelector('.side');
+    return {
+      count: selectors.length,
+      value: element.value,
+      disabled: element.disabled,
+      visible: rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden',
+      inViewport: rect.left >= 0 && rect.top >= 0 && rect.right <= innerWidth && rect.bottom <= innerHeight,
+      options: [...element.options].map(option => option.value),
+      sideScrollTop: side?.scrollTop ?? 0,
+      sideScrollHeight: side?.scrollHeight ?? 0,
+      sideMaxScroll: side ? Math.max(0, side.scrollHeight - side.clientHeight) : 0,
+      activeSide: document.querySelector('[data-side-panel].active')?.dataset.sidePanel || '',
+      activeView: document.querySelector('.tab.active')?.dataset.panel || '',
+      openPipelineStages: [...document.querySelectorAll('details[id^="pipeline-stage-"]')]
+        .filter(details => details.open).map(details => details.id),
+    };
+  });
+}
+
+async function assertBackendPicker(page, context) {
+  const state = await backendPickerState(page);
+  if (state.count !== 1 || !state.visible || !state.inViewport || state.disabled) {
+    throw new Error(`${context}算法选择器必须唯一、可见、启用且位于视口内：${JSON.stringify(state)}`);
+  }
+  return state;
+}
+
+async function changePipelineSettings(page) {
+  await openPipeline(page);
+  await page.locator('#groundBackend').selectOption('local');
+  await page.locator('#ransacIters').fill('240');
+  await page.locator('#groundLowPercentile').fill('25');
+  await page.locator('#minPointsPerCell').fill('2');
+  await page.locator('#supportRadius').fill('0');
+  await page.locator('#noiseRadius').fill('.7');
+  await page.locator('#noiseNeighbors').fill('7');
+  for (const id of ['noiseFilterEnabled', 'localSurfaceGrowthEnabled', 'groundNormalizationEnabled',
+    'groundGhostRemovalEnabled', 'groundCompletion']) await page.locator(`#${id}`).setChecked(false);
+  if (!await page.locator('#noiseRadius').isDisabled()) throw new Error('关闭去噪后其参数仍可编辑');
+}
+
+async function verifyPipelineSettings(page) {
+  const restored = await page.evaluate(() => Object.fromEntries([
+    'ransacIters', 'groundLowPercentile', 'minPointsPerCell', 'supportRadius', 'noiseFilterEnabled',
+    'noiseRadius', 'noiseNeighbors', 'groundMinNormalZ', 'localSurfaceGrowthEnabled',
+    'groundNormalizationEnabled', 'groundGhostRemovalEnabled', 'groundCompletion',
+  ].map(id => { const element = document.getElementById(id);
+    return [id, element.type === 'checkbox' ? element.checked : Number(element.value)]; })));
+  const dependencies = await page.evaluate(() => ({
+    noiseRadiusDisabled: document.getElementById('noiseRadius').disabled,
+    noiseNeighborsDisabled: document.getElementById('noiseNeighbors').disabled,
+    csfFieldDisabled: document.getElementById('csfResolution').disabled,
+    normalVisible: !document.querySelector('[data-pipeline-field="groundMinNormalZ"]').hidden,
+    normalDisabled: document.getElementById('groundMinNormalZ').disabled,
+  }));
+  const expected = { ransacIters: 240, groundLowPercentile: 25, minPointsPerCell: 2, supportRadius: 0,
+    noiseFilterEnabled: false, noiseRadius: .7, noiseNeighbors: 7, groundMinNormalZ: .9,
+    localSurfaceGrowthEnabled: false, groundNormalizationEnabled: false,
+    groundGhostRemovalEnabled: false, groundCompletion: false };
+  for (const [id, value] of Object.entries(expected)) {
+    if (restored[id] !== value) throw new Error(`新增流程参数重启未恢复：${id}`);
+  }
+  if (!dependencies.noiseRadiusDisabled || !dependencies.noiseNeighborsDisabled ||
+      dependencies.csfFieldDisabled || !dependencies.normalVisible || dependencies.normalDisabled) {
+    throw new Error('重启后后端显隐或去噪依赖禁用状态未恢复');
+  }
+  return restored;
+}
+
+async function build(page, backend, fromNavigation = false) {
+  await openPipeline(page);
   await page.locator('#groundBackend').selectOption(backend.id);
-  const visible = await page.evaluate(() => [...document.querySelectorAll('[data-ground-backend]')]
-    .filter(element => !element.hidden).map(element => element.dataset.groundBackend));
-  if (visible.length !== 1 || visible[0] !== backend.id) throw new Error(`${backend.id} 参数区未正确显示`);
+  await checkBackendFields(page, backend.id);
   for (const [id, value] of Object.entries(backend.values)) await page.locator(`#${id}`).fill(value);
   if (backend.slope !== undefined) await page.locator('#csfSlopeSmoothing').setChecked(backend.slope);
   const invalidated = await page.evaluate(() => window.pcdnavMVC.controller.getState().mapNeedsRebuild);
+  if (fromNavigation) {
+    await page.locator('[data-side-panel="waypoints"]').click();
+    const picker = await assertBackendPicker(page, `${backend.id}导航页建图`);
+    if (picker.activeSide !== 'waypoints' || picker.value !== backend.id) {
+      throw new Error(`${backend.id} 导航页顶部构建入口未保留算法选择`);
+    }
+  }
   await page.screenshot({ path: path.join(output, `01_${backend.id}_configured.png`) });
   await page.locator('#btnBuild').click();
   try {
@@ -163,9 +257,22 @@ async function build(page, backend) {
   const result = await page.evaluate(() => {
     const view = window.pcdnavMVC.controller.getState().navView;
     return { backend: view.meta.backend_id, label: view.meta.backend_label, revision: view.meta.backend_revision,
-      status: document.getElementById('statusNav').textContent, result: view.result };
+      status: document.getElementById('statusNav').textContent, result: view.result,
+      parameters: view.meta.pipeline_parameters,
+      stages: [...document.querySelectorAll('#pipelineProgress li')].map(item => ({
+        stage: item.dataset.stage, state: item.dataset.state, text: item.textContent,
+      })),
+      rawProtocolVisible: document.getElementById('log').textContent.includes('@@PIPELINE_STAGE'),
+    };
   });
   if (result.backend !== backend.id) throw new Error(`${backend.id} 构建结果后端元数据不匹配`);
+  for (const stage of ['load', 'roi', 'voxel', 'noise', 'ground', 'costmap', 'plan']) {
+    if (!result.stages.some(item => item.stage === stage && ['done', 'skipped'].includes(item.state))) {
+      throw new Error(`${backend.id}的实际阶段进度未显示：${stage}`);
+    }
+  }
+  if (result.rawProtocolVisible) throw new Error('内部阶段协议未从用户日志中过滤');
+  if (result.parameters?.groundBackend !== backend.id) throw new Error('界面结果缺少实际生效的流程参数');
   await page.screenshot({ path: path.join(output, `02_${backend.id}_costmap.png`) });
   return { ...result, invalidated };
 }
@@ -184,6 +291,7 @@ async function clickWaypoint(page, role, point) {
 
 async function planWithMouse(page, backend) {
   const route = routeFor(backend.id);
+  await page.locator('[data-side-panel="waypoints"]').click();
   await page.locator('[data-panel="nav"]').click();
   await page.evaluate(() => { document.getElementById('start').value = ''; document.getElementById('goal').value = ''; });
   await clickWaypoint(page, 'start', route.start);
@@ -310,7 +418,9 @@ async function main() {
   const summary = { validatedAt: new Date().toISOString(), map, output, backends: [], error: '' };
   const startupOnly = process.env.PCDNAV_UI_STARTUP_ONLY === '1';
   const settingsOnly = process.env.PCDNAV_UI_SETTINGS_ONLY === '1';
-  const summaryFile = startupOnly ? 'ui_startup_check.json' : settingsOnly ? 'ui_settings_check.json' : 'ui_check.json';
+  const buildOnly = process.env.PCDNAV_UI_BUILD_ONLY === '1';
+  const summaryFile = startupOnly ? 'ui_startup_check.json' : settingsOnly ? 'ui_settings_check.json'
+    : buildOnly ? 'ui_build_check.json' : 'ui_check.json';
   let session;
   try {
     session = await launch(playwright, wrapper, userData);
@@ -323,32 +433,71 @@ async function main() {
         return {
           settingsReady: window.pcdnavMVC.controller.getState().settingsReady,
           settings: document.getElementById('settingsStatus').textContent,
-          backendBeforeBuild: !!(backend.compareDocumentPosition(build) & Node.DOCUMENT_POSITION_FOLLOWING),
-          backend: backend.value, canvas: { cssWidth: rect.width, cssHeight: rect.height,
+          actionsVisible: [build, document.getElementById('btnRun')].every(button => {
+            const box = button.getBoundingClientRect();
+            return box.width > 0 && box.top >= 0 && box.bottom <= innerHeight;
+          }),
+          defaultWorkspace: document.querySelector('[data-side-panel].active')?.dataset.sidePanel === 'waypoints' &&
+            document.querySelector('.tab.active')?.dataset.panel === 'nav',
+          pipelineCollapsed: [...document.querySelectorAll('details[id^="pipeline-stage-"]')].every(details => !details.open),
+          waypointsVisible: document.getElementById('pickMode').getBoundingClientRect().width > 0,
+          pipelineGroups: document.querySelectorAll('details[id^="pipeline-stage-"]').length,
+          backend: backend?.value, canvas: { cssWidth: rect.width, cssHeight: rect.height,
             pixelsWidth: canvas.width, pixelsHeight: canvas.height, ratio: devicePixelRatio },
         };
       });
-      if (!layout.settingsReady || !layout.backendBeforeBuild || layout.backend !== 'local' ||
+      if (!layout.settingsReady || !layout.actionsVisible || !layout.defaultWorkspace || !layout.pipelineCollapsed ||
+          !layout.waypointsVisible || layout.pipelineGroups !== 4 || layout.backend !== 'local' ||
           layout.canvas.pixelsWidth !== Math.floor(layout.canvas.cssWidth * layout.canvas.ratio) ||
           layout.canvas.pixelsHeight !== Math.floor(layout.canvas.cssHeight * layout.canvas.ratio)) {
         throw new Error('初始窗口控件顺序、配置读取或画布 CSS 像素比例无效');
       }
-      await session.page.locator('#mapSettings').evaluate(element => { element.open = true; });
-      await session.page.locator('#backendSettings').evaluate(element => { element.open = true; });
+      const initialPicker = await assertBackendPicker(session.page, '默认导航页');
+      if (!['local', 'grid_map', 'csf'].every(value => initialPicker.options.includes(value))) {
+        throw new Error(`默认导航页算法选择器缺少后端选项：${JSON.stringify(initialPicker.options)}`);
+      }
+      await session.page.screenshot({ path: path.join(output, '00_ui_startup.png') });
+
+      const pickerChoices = [];
       for (const backend of backends) {
         await session.page.locator('#groundBackend').selectOption(backend.id);
-        const visible = await session.page.evaluate(() => [...document.querySelectorAll('[data-ground-backend]')]
-          .filter(element => !element.hidden).map(element => element.dataset.groundBackend));
-        if (visible.length !== 1 || visible[0] !== backend.id) throw new Error(`${backend.id} 参数折叠区未正确显示`);
+        const selected = await assertBackendPicker(session.page, `默认导航页选择${backend.id}`);
+        if (selected.value !== backend.id) throw new Error(`默认导航页无法选择 ${backend.id}`);
+        pickerChoices.push(selected.value);
       }
       await session.page.locator('#groundBackend').selectOption('local');
-      await session.page.screenshot({ path: path.join(output, '00_ui_startup.png') });
-      summary.startup = layout;
+      await session.page.locator('[data-side-panel="pipeline"]').click();
+      const pipelineTab = await assertBackendPicker(session.page, '建图流程侧栏');
+      if (pipelineTab.activeSide !== 'pipeline' || pipelineTab.openPipelineStages.length) {
+        throw new Error('算法入口测试意外改变了默认折叠的阶段参数');
+      }
+      await session.page.locator('[data-side-panel="waypoints"]').click();
+      const waypointTab = await assertBackendPicker(session.page, '导航选点侧栏');
+      if (waypointTab.activeSide !== 'waypoints') throw new Error('切回导航选点后算法选择器不可用');
+      await session.page.locator('[data-panel="dbg"]').click();
+      const debugView = await assertBackendPicker(session.page, 'VTK视图');
+      if (debugView.activeView !== 'dbg') throw new Error('VTK视图下算法选择器不可用');
+      await session.page.locator('[data-panel="nav"]').click();
+      const navView = await assertBackendPicker(session.page, '代价地图导航视图');
+      if (navView.activeView !== 'nav') throw new Error('代价地图导航视图下算法选择器不可用');
+      await session.page.locator('.side').evaluate(element => { element.scrollTop = element.scrollHeight; });
+      await session.page.waitForTimeout(50);
+      const scrolled = await assertBackendPicker(session.page, '侧栏滚动到底部');
+      if (scrolled.count !== 1 || scrolled.sideScrollTop < scrolled.sideMaxScroll - 1) {
+        throw new Error('侧栏滚动后算法选择器不是唯一的常驻入口');
+      }
+      await session.page.locator('.side').evaluate(element => { element.scrollTop = 0; });
+      await openPipeline(session.page);
+      for (const backend of backends) {
+        await session.page.locator('#groundBackend').selectOption(backend.id);
+        await checkBackendFields(session.page, backend.id);
+      }
+      await session.page.locator('#groundBackend').selectOption('local');
+      summary.startup = { ...layout, initialPicker, pickerChoices, pipelineTab, waypointTab, debugView, navView, scrolled };
       return;
     }
     if (settingsOnly) {
-      await session.page.locator('#mapSettings').evaluate(element => { element.open = true; });
-      await session.page.locator('#backendSettings').evaluate(element => { element.open = true; });
+      await changePipelineSettings(session.page);
       await session.page.locator('#groundBackend').selectOption('grid_map');
       await session.page.locator('#gridClusterTolerance').fill('.17');
       await session.page.locator('#gridMinClusterPoints').fill('3');
@@ -357,6 +506,7 @@ async function main() {
       await session.page.locator('#csfThreshold').fill('.1');
       await session.page.locator('#csfRigidness').fill('3');
       await session.page.locator('#csfIterations').fill('700');
+      await session.page.locator('#groundMinNormalZ').fill('.9');
       await session.page.locator('#csfSlopeSmoothing').setChecked(false);
       await session.page.locator('[data-panel="dbg"]').click();
       await session.page.locator('#stageSel').selectOption('terrain');
@@ -371,6 +521,14 @@ async function main() {
         csfThreshold: document.getElementById('csfThreshold').value,
         csfRigidness: document.getElementById('csfRigidness').value,
         csfIterations: document.getElementById('csfIterations').value,
+        groundMinNormalZ: document.getElementById('groundMinNormalZ').value,
+        noiseRadius: document.getElementById('noiseRadius').value,
+        noiseNeighbors: document.getElementById('noiseNeighbors').value,
+        noiseRadiusDisabled: document.getElementById('noiseRadius').disabled,
+        noiseNeighborsDisabled: document.getElementById('noiseNeighbors').disabled,
+        csfResolutionDisabled: document.getElementById('csfResolution').disabled,
+        groundMinNormalZDisabled: document.getElementById('groundMinNormalZ').disabled,
+        groundMinNormalZVisible: !document.querySelector('[data-pipeline-field="groundMinNormalZ"]').hidden,
         csfSlopeSmoothing: document.getElementById('csfSlopeSmoothing').checked,
         terrain: document.getElementById('stageSel').value,
         lethal: document.querySelector('input[data-region="1"]').checked,
@@ -382,14 +540,20 @@ async function main() {
         inspect: document.getElementById('inspect').value,
       }));
       if (restored.backend !== 'csf' || restored.csfResolution !== '.4' || restored.csfThreshold !== '.1' ||
-          restored.csfRigidness !== '3' || restored.csfIterations !== '700' || restored.csfSlopeSmoothing ||
+          restored.csfRigidness !== '3' || restored.csfIterations !== '700' || restored.groundMinNormalZ !== '.9' ||
+          restored.noiseRadius !== '.7' || restored.noiseNeighbors !== '7' || restored.noiseRadiusDisabled !== true ||
+          restored.noiseNeighborsDisabled !== true || restored.csfResolutionDisabled !== false ||
+          restored.groundMinNormalZDisabled !== false || restored.groundMinNormalZVisible !== true ||
+          restored.csfSlopeSmoothing ||
           restored.terrain !== 'terrain' || restored.lethal || restored.pcd || restored.roi || restored.start ||
           restored.goal || restored.via || restored.inspect) {
         throw new Error('重启后的 CSF 参数、显示选项或非持久化地图状态不符合预期');
       }
+      await openPipeline(session.page);
+      summary.pipelineRestored = await verifyPipelineSettings(session.page);
       await session.page.locator('#groundBackend').selectOption('grid_map');
       const restoredGrid = await session.page.evaluate(() => ({
-        visible: !document.querySelector('[data-ground-backend="grid_map"]').hidden,
+        visible: !document.querySelector('[data-pipeline-field="gridClusterTolerance"]').hidden,
         clusterTolerance: document.getElementById('gridClusterTolerance').value,
         minClusterPoints: document.getElementById('gridMinClusterPoints').value,
       }));
@@ -398,6 +562,34 @@ async function main() {
       }
       summary.settings = { restored, restoredGrid };
       await session.page.screenshot({ path: path.join(output, '06_settings_roundtrip.png') });
+      return;
+    }
+    if (buildOnly) {
+      await setMap(session.page, map);
+      await openPipeline(session.page);
+      const roi = process.env.PCDNAV_UI_ROI || '110,248,122,268';
+      await session.page.locator('#roi').fill(roi);
+      const builds = [];
+      for (const [index, backend] of backends.entries()) {
+        await session.page.locator('#groundBackend').selectOption(backend.id);
+        await checkBackendFields(session.page, backend.id);
+        const stale = await session.page.evaluate(() => ({
+          hasMap: !!window.pcdnavMVC.controller.getState().navView,
+          needsRebuild: window.pcdnavMVC.controller.getState().mapNeedsRebuild,
+        }));
+        if (index > 0 && (!stale.hasMap || !stale.needsRebuild)) {
+          throw new Error(`切换到 ${backend.id} 后旧代价地图没有被标记为过期：${JSON.stringify(stale)}`);
+        }
+        const built = await build(session.page, backend, true);
+        if (!built.parameters || built.parameters.groundBackend !== backend.id) {
+          throw new Error(`${backend.id} 导出元数据未记录实际后端参数`);
+        }
+        const activeRoi = await session.page.locator('#roi').inputValue();
+        if (activeRoi !== roi) throw new Error(`${backend.id} 构建期间 ROI 被意外改写：${activeRoi}`);
+        builds.push({ backend: backend.id, roi: activeRoi, stale, built });
+      }
+      summary.buildOnly = { roi, builds };
+      await session.page.screenshot({ path: path.join(output, '05_build_only_final_backend.png') });
       return;
     }
     await setMap(session.page, map);
@@ -413,8 +605,7 @@ async function main() {
       summary.backends.push({ id: backend.id, built, planned, vtk, invalidated: built.invalidated });
     }
     // 规划使用默认后端参数；最后单独改非默认 CSF 参数以验证持久化和地图失效。
-    await session.page.locator('#mapSettings').evaluate(element => { element.open = true; });
-    await session.page.locator('#backendSettings').evaluate(element => { element.open = true; });
+    await changePipelineSettings(session.page);
     await session.page.locator('#groundBackend').selectOption('grid_map');
     await session.page.locator('#gridClusterTolerance').fill('.17');
     await session.page.locator('#gridMinClusterPoints').fill('3');
@@ -451,9 +642,11 @@ async function main() {
         restored.goal || restored.via || restored.inspect) {
       throw new Error('重启后的参数/显示或非持久化地图状态不符合预期');
     }
+    await openPipeline(session.page);
+    summary.pipelineRestored = await verifyPipelineSettings(session.page);
     await session.page.locator('#groundBackend').selectOption('grid_map');
     const restoredGrid = await session.page.evaluate(() => ({
-      visible: !document.querySelector('[data-ground-backend="grid_map"]').hidden,
+      visible: !document.querySelector('[data-pipeline-field="gridClusterTolerance"]').hidden,
       clusterTolerance: document.getElementById('gridClusterTolerance').value,
       minClusterPoints: document.getElementById('gridMinClusterPoints').value,
     }));

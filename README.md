@@ -26,7 +26,7 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 
 本机默认依赖 PCL `D:/DevTools/PCL 1.12.1`、Electron `D:/DevTools/electron/node_modules/electron/dist/electron.exe`；可用 `PCDNAV_PCL_ROOT`、`PCDNAV_ELECTRON` 指定安装位置。主程序会保留原有 Path/PATH 并补齐 PCL、VTK、Boost 和 OpenNI2 的运行库路径。真实地图置于 `PCD/maps`，程序中选择 PCD 文件运行。
 
-**调用已验收的0.2 m配置：** 启动后选择“自实现”或“CSF”，展开“建图参数 · 通用去噪与代价层”，按下表填写；这些是界面参数，不是启动脚本参数。随后选择 `PCD/maps/lio_park_GlobalMap.pcd` 或 `lio_garden_GlobalMap.pcd`，点击“构建代价地图”，再设置起终点并点击“开始路径规划”。
+**调用已验收的0.2 m配置：** 在顶部“代价地图算法”选择“自实现”或“CSF”，再打开左侧“建图流程”按下表填写各阶段参数；这些是界面参数，不是启动脚本参数。随后选择 `PCD/maps/lio_park_GlobalMap.pcd` 或 `lio_garden_GlobalMap.pcd`，点击“构建代价地图”，切回“导航选点”设置起终点并点击“开始路径规划”。
 
 | 界面配置 | 本轮测试值 |
 |---|---|
@@ -43,11 +43,15 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 
 参数和显示选项修改后自动保存，重启恢复；启动脚本不会替你切换到0.2 m配置，也不会覆盖保存设置。切换后端或改变建图参数后需重新构建。导航使用“构建代价地图”；“查看原生算法输出”用于算法原始结果查看。完整路径、依赖环境变量设置及操作步骤见[主程序运行说明](native_nav/docs/主程序运行说明.md)。
 
+顶部“代价地图算法”常驻在构建按钮旁，可直接切换自实现、CSF、grid_map；无需展开参数或离开导航选点页。选择CSF或grid_map后也可使用“查看原生算法输出”。默认入口、三后端真实ROI建图及配置恢复已验证；[入口截图](native_nav/validation/backend_entry_20260929/00_ui_startup.png)。
+
 默认6m局部块、0.2m栅格，不降采样、不膨胀；地面保留实际起伏，车辆高度叠加在局部地面上。低障、车体、高空层可共存；小型近地灰点按有限邻域证据归一或作为疑似残影剔除，原始坐标仍可复查。支持主窗口旋转、平移、缩放、阶段切换和类别显隐。连续灰区与车辆路径可执行性仍有后续验证任务。
 
 “自动起终点规划”先按整车尺寸和顶部净空筛选候选，再在最大安全连通域内选择连续水平或垂直路段作为演示；不代表全图最远点互通。手动起终点和多中间点仍使用完整车辆规划器。
 
-主窗口按“选择 PCD → 顶部构建代价地图 → 左侧设置路径点 → 顶部开始路径规划”操作。两个主按钮固定可见；建图、车辆参数折叠收纳，底部状态与可展开日志在二维地图和 VTK 两页共用。普通手动选点在已建 C++ 地图上即时预检和规划；PCD、建图参数或车高/顶部余量变化时重建。自动演示和独立 `inspect` 检查仍走完整构建流程。
+主窗口按“选择 PCD → 顶部构建代价地图 → 左侧导航选点 → 顶部开始路径规划”操作。两个主按钮固定可见；“建图流程”按前处理、地面提取、网格分类、审核补全四阶段折叠，提供34项统一配置及实际阶段耗时、数量和跳过状态。普通手动规划复用已建 C++ 地图，只回传路径结果，二维底图也复用；界面分别显示规划耗时和二维刷新耗时。PCD、ROI、建图参数或车高/顶部余量变化时重建，开启膨胀时车长、车宽和安全余量变化也需重建。自动演示和独立 `inspect` 检查仍走完整构建流程。说明与验证入口见[规划显示性能与建图流程配置](native_nav/docs/20260929-规划显示性能与建图流程配置.md)。
+
+本机真实park同图同点三次复测：二维显示从11.68–12.10秒降至118–122毫秒，VTK新帧在292–309毫秒完成解码；默认地图10个掩码与9个高程/来源数组一致。C++与Node检查、真实park界面及garden独立服务回归通过；性能、流程配置及顶部算法入口已通过用户实际验收并归档。见[实施与验证报告](native_nav/docs/20260929-规划显示性能与建图流程配置.md)和[本机验证汇总与截图](native_nav/validation/pipeline_20260929/index.html)。
 
 车辆、规划、建图参数及显示选项修改后自动保存，关闭前保存最后输入，重启恢复。配置位于 `%APPDATA%\pcd-nav-electron\pcd-nav\settings.json`；左侧底部显示保存状态并提供“恢复默认设置”。地图路径、ROI、起终点、中间点及检查位置不持久化；恢复默认时保留当前会话这些输入。损坏配置先备份再回退默认，保存失败会提示并保留原配置。配置回归可运行 `node electron_app/test_settings.js`、`node electron_app/test_map_state.js`、`node electron_app/test_vtk_ipc.js`。
 
@@ -63,7 +67,7 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 
 开源后端另提供原生输出入口：完整原始 PCD 按固定上游默认参数直接生成 grid_map 高程地图，或 CSF 地面/非地面分类及布料面。该入口跳过项目去噪、二次分类和补全，结果在主窗口内嵌 VTK 查看，不用于车辆规划。原始矩阵、索引和点云单独导出；CLI 使用 `--native-output --ground-backend grid_map` 或 `csf`，详见 [原生输出说明](native_nav/README.md#开源算法原生输出)。
 
-原生输出已通过两张完整真实地图、原值对照及主窗口交互验证；[原生分阶段截图](native_nav/validation/native_outputs_20260921/index.html) 同时提供全图和相同局部区域。grid_map 官方默认参数下的稀疏高程原样保留，未为改善外观补点；CSF 原生地面分类不代表车辆可通行。本阶段已按用户要求归档。
+原生输出已通过两张完整真实地图、原值对照及主窗口交互验证；最新park原生分阶段截图见[验证汇总](native_nav/validation/pipeline_20260929/index.html)。grid_map 官方默认参数下的稀疏高程原样保留，未为改善外观补点；CSF 原生地面分类不代表车辆可通行。原生输出实现阶段已按用户要求归档。
 
 [原生输出质量评估](native_nav/docs/20260922-原生输出质量评估.md)已按公开分类/高程指标梳理并量化两图观测覆盖、连通性和内部残差：grid_map 默认输出稀疏，CSF 低障保留仍需独立标注验证。当前无独立真值，不宣称准确率或导航合格；评估及原生实现已按用户要求阶段归档。
 
@@ -89,6 +93,7 @@ Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 | 4 | 自定义与CSF统一0.06m参数的基线测试 | [统一参数测试](native_nav/docs/20260923-自定义与CSF统一参数测试.md) |
 | 5 | 分类/拟合0.2m参数、变化分析与复现命令 | [0.2m测试报告](native_nav/docs/20260924-自定义与CSF二十厘米阈值测试.md) |
 | 6 | Electron MVC职责、独立算法服务调用与回归 | [MVC与算法解耦](native_nav/docs/20260928-ElectronMVC与算法解耦.md) |
+| 7 | 显示耗时、34项统一参数、四阶段界面与复用边界 | [规划显示性能与建图流程配置](native_nav/docs/20260929-规划显示性能与建图流程配置.md) |
 
 文档与验证脚本随Git保存；PCD、截图和大型导出数据保存在本机 `native_nav/validation/`，仅检出代码不会获得全部图片。旧阶段过程截图、日志和已被C++方案取代的Python/Open3D方案已清理，仍可从Git历史恢复；本机现有0.06m、0.2m结果保留。grid_map保留历史原理与对比结果，当前优化范围仍为自定义和CSF。
 

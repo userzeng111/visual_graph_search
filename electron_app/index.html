@@ -10,11 +10,15 @@
     .app-header h1 { margin:0 0 4px; }
     .actions { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
     .actions button { width:auto; margin:0; padding:10px 18px; font-weight:600; }
-    .backend-select { display:flex; align-items:center; gap:6px; color:#b0bfd0; font-size:12px; }
-    .backend-select select { width:auto; margin:0; min-width:130px; }
+    #mapAlgorithm { width:210px; }
+    #mapAlgorithm .pipeline-field { margin:0; }
+    #mapAlgorithm select { margin-bottom:0; }
     .native-output-hint { color:#e8c897; font-size:11px; }
+    #mapFreshness { color:#b0bfd0; }
+    #mapFreshness[data-state="stale"] { color:#ffd27b; }
+    #mapFreshness[data-state="current"] { color:#76d69b; }
     .wrap { display:flex; flex:1; min-height:0; }
-    .side { width:304px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; border-right:1px solid #2a3342; }
+    .side { width:324px; padding:12px; background:#1c212a; overflow:auto; flex-shrink:0; border-right:1px solid #2a3342; }
     .main { flex:1; display:flex; flex-direction:column; min-width:0; min-height:0; }
     .tabs { display:flex; background:#161b24; border-bottom:1px solid #2a3342; flex-shrink:0; }
     .tab { width:auto; margin:0; border-radius:0; padding:10px 18px; cursor:pointer; font-size:13px; color:#9ab; background:transparent; border-bottom:2px solid transparent; }
@@ -47,7 +51,31 @@
     details { border:1px solid #354052; border-radius:6px; margin:8px 0; }
     summary { cursor:pointer; padding:9px; font-size:12px; color:#c3d2e4; }
     .settings { padding:0 10px 8px; }
-    [data-ground-backend][hidden] { display:none; }
+    .side-tabs { position:sticky; top:-12px; z-index:2; display:flex; gap:6px; padding:8px 0; background:#1c212a; }
+    .side-tab { margin:0; border:1px solid #3a4558; }
+    .side-tab.active { background:#236eaf; border-color:#4d9bd5; }
+    .side-panel[hidden] { display:none; }
+    .pipeline-stage { margin:7px 0; background:#171d26; }
+    .pipeline-stage summary { color:#d7e7f7; font-weight:600; }
+    .stage-description { padding:0 10px 5px; }
+    .pipeline-field { margin:6px 0; }
+    .pipeline-field > label { display:block; }
+    .pipeline-check { display:grid; grid-template-columns:18px minmax(0,1fr); column-gap:7px; align-items:start; }
+    .pipeline-check input { width:auto; margin:2px 0; }
+    .pipeline-check .field-hint, .pipeline-check .field-error { grid-column:1 / -1; }
+    .field-hint, .field-error { display:block; margin:0 0 5px; color:#9aafc4; font-size:11px; line-height:1.4; }
+    .field-error, .pipeline-field.invalid .field-hint { color:#ff8c91; }
+    .pipeline-field input[aria-invalid="true"] { border-color:#ff626b; }
+    #pipelineValidation[data-state="error"] { color:#ff8c91; }
+    #pipelineValidation[data-state="ready"] { color:#9ab; }
+    .pipeline-progress-details { margin:5px 0 8px; }
+    .pipeline-progress-details summary { padding:5px 8px; }
+    .pipeline-progress { margin:3px 0 6px; padding-left:20px; font-size:11px; color:#aebed0; }
+    .pipeline-progress li { margin:3px 0; }
+    .pipeline-progress li[data-state="done"] { color:#82d4a1; }
+    .pipeline-progress li[data-state="skipped"] { color:#9aafc4; }
+    #pipelineRunStatus[data-state="error"] { color:#ff8c91; }
+    #pipelineRunStatus[data-state="done"] { color:#82d4a1; }
     .backend-result { color:#97caff; font-size:12px; }
     .statusbar { border-top:1px solid #354052; padding:9px 12px; font-size:12px; line-height:1.5; background:#1c2532; flex-shrink:0; overflow-wrap:anywhere; }
     #logPanel { margin:0; border:0; border-top:1px solid #2a3342; border-radius:0; flex-shrink:0; }
@@ -63,20 +91,14 @@
     .vtk-layers label { display:flex; gap:4px; align-items:center; white-space:nowrap; }
     .vtk-layers label[hidden] { display:none; }
     .vtk-layers input { width:auto; margin:0; }
-    @media (max-width:1050px) { .side { width:280px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
+    @media (max-width:1050px) { .side { width:300px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
   </style>
 </head>
 <body>
 <header class="app-header">
-  <div><h1>PCD 离线地图导航</h1><div class="hint">选择地图 → 构建代价地图 → 设置路径点 → 开始规划</div></div>
+  <div><h1>PCD 离线地图导航</h1><div class="hint">选择地图 → 调整建图流程 → 构建代价地图 → 点选并规划</div><div id="mapFreshness" class="hint" role="status">尚未构建代价地图</div></div>
   <div class="actions" aria-label="主要操作">
-    <label class="backend-select" for="groundBackend">地面后端
-      <select id="groundBackend" aria-label="地面后端">
-        <option value="local">自实现局部平面</option>
-        <option value="grid_map">grid_map 高程</option>
-        <option value="csf">CSF 地面分离</option>
-      </select>
-    </label>
+    <div id="mapAlgorithm"></div>
     <button class="ghost" id="btnBuild">构建代价地图</button>
     <button class="ghost" id="btnNativeOutput">查看原生算法输出</button>
     <span class="native-output-hint">原生输出固定官方默认 · 非车辆代价地图</span>
@@ -86,15 +108,19 @@
 <div class="wrap">
   <aside class="side" aria-label="地图与路径设置">
     <section class="section">
-    <h2>1 · 地图来源</h2>
+    <h2>地图来源</h2>
     <label for="pcd">点云文件</label>
     <input id="pcd" readonly placeholder="选择 .pcd" />
     <div id="mapName" style="font-size:13px;overflow-wrap:anywhere;margin-bottom:6px">尚未选择地图</div>
     <button id="btnPick">选择 PCD 文件</button>
-    <div class="hint">“查看原生算法输出”仅适用于 grid_map/CSF：完整原始 PCD、第三方官方默认参数；不使用本项目去噪、局部范围、车辆参数或路径点，也不会构建代价地图。</div>
+    <div class="hint" title="查看原生算法输出仅适用于 grid_map/CSF：使用完整原始 PCD 与第三方官方默认参数，不读取本项目去噪、局部范围、车辆参数或路径点，也不会构建代价地图。">原生输出用于查看分类，不参与车辆规划。</div>
     </section>
-    <section class="section">
-    <h2>2 · 路径点</h2>
+    <div class="side-tabs" role="tablist" aria-label="工作区">
+      <button class="side-tab active" type="button" data-side-panel="waypoints" role="tab" aria-selected="true">导航选点</button>
+      <button class="side-tab" type="button" data-side-panel="pipeline" role="tab" aria-selected="false">建图流程</button>
+    </div>
+    <section class="side-panel" id="side-waypoints" role="tabpanel">
+    <h2>路径点与车辆规划</h2>
     <label for="pickMode">在地图上点选</label>
     <select id="pickMode"><option value="start">设置起点</option><option value="goal">设置终点</option><option value="via">追加中间点</option><option value="inspect">VTK 车高检查位置</option></select>
     <label for="start">起点</label><input id="start" placeholder="x,y 或在地图上点选" />
@@ -105,52 +131,6 @@
     <div id="planHint" class="hint" role="status">先选择 PCD 并构建代价地图，再设置路径点。</div>
     <div id="waypointStatus" class="hint" role="status" aria-live="polite"></div>
     <div class="hint">点选后自动检查整车足迹；参数一致时直接在已建地图上规划。未填朝向时搜索可用方向，位姿可用仍需验证全程可达。路径先完整避开低障；无可行避障路线且整车净空通过后，才尝试条件通行。</div>
-    </section>
-    <details id="mapSettings"><summary>建图参数 · 通用去噪与代价层</summary><div class="settings">
-    <label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" />
-    <div class="row">
-      <div><label>分辨率</label><input id="res" value="0.2" /></div>
-      <div><label for="voxel">降采样体素（0为关闭）</label><input id="voxel" value="0" /></div>
-    </div>
-    <div class="row">
-      <div><label for="noiseRadius">去噪邻域半径（米）</label><input id="noiseRadius" value="0.35" /></div>
-      <div><label for="noiseNeighbors">最少邻居数</label><input id="noiseNeighbors" value="3" /></div>
-    </div>
-    <div class="row">
-      <div><label for="groundInlier">近地审核/局部拟合容差（米）</label><input id="groundInlier" value="0.12" /></div>
-      <div><label for="groundClassify">近地分类容差（米）</label><input id="groundClassify" value="0.06" /></div>
-    </div>
-    <details id="backendSettings"><summary id="backendSettingsSummary">当前后端参数 · 自实现局部平面</summary><div class="settings">
-      <div data-ground-backend="local">
-        <label for="groundVoxel">局部地面块尺寸（米）</label><input id="groundVoxel" value="6" />
-      </div>
-      <div data-ground-backend="grid_map" hidden>
-        <div class="row">
-          <div><label for="gridClusterTolerance">点簇距离（米）</label><input id="gridClusterTolerance" value="0.15" /></div>
-          <div><label for="gridMinClusterPoints">最少点簇点数</label><input id="gridMinClusterPoints" value="2" /></div>
-        </div>
-        <div class="hint">每个 XY 栅格对点簇聚类，使用最低有效簇的平均高程；后续仍按车辆高度生成代价层。</div>
-      </div>
-      <div data-ground-backend="csf" hidden>
-        <div class="row">
-          <div><label for="csfResolution">布料分辨率（米）</label><input id="csfResolution" value="0.5" /></div>
-          <div><label for="csfThreshold">地面阈值（米）</label><input id="csfThreshold" value="0.12" /></div>
-        </div>
-        <div class="row">
-          <div><label for="csfRigidness">布料刚度（1–3）</label><input id="csfRigidness" value="2" /></div>
-          <div><label for="csfIterations">迭代次数</label><input id="csfIterations" value="500" /></div>
-        </div>
-        <label><input id="csfSlopeSmoothing" type="checkbox" style="width:auto" checked />坡面后处理</label>
-        <div class="hint">CSF 只负责地面/非地面分离；模拟面未观测区域仍保持未知，不能自动通行。</div>
-      </div>
-    </div></details>
-    <div style="font-size:12px;color:#9ab;margin-bottom:6px">默认关闭降采样、膨胀和地形超限判定。同一位置可保留低障、致命及高空层；浅灰实体已计入占据，高度待定不等于无地图；高空实体不自动判为致命。障碍高度参考在 3m 内选择最近连续道路地面，不扩展可行地面。</div>
-    <div class="row">
-      <div><label for="supportRadius">地面支持半径（米）</label><input id="supportRadius" value="0.35" /></div>
-      <div><label for="maxStep">局部地面连续性阈值（米）</label><input id="maxStep" value="0.2" /></div>
-    </div>
-    <label for="obstacleGroundRadius">障碍地面参考半径（米）</label><input id="obstacleGroundRadius" value="3" />
-    </div></details>
     <details id="vehicleSettings"><summary>车辆与规划参数</summary><div class="settings">
     <label for="veh">车辆长、宽、高、顶部余量（米）</label>
     <input id="veh" value="2,1,1.5,0.5" />
@@ -169,6 +149,15 @@
     <div class="hint">自动选择局部安全路段，会替换手动起终点。</div>
     <button class="ghost" id="btnVtk">查看内嵌 VTK</button>
     </div></details>
+    </section>
+    <section class="side-panel" id="side-pipeline" role="tabpanel" hidden>
+      <h2>点云到代价网格</h2>
+      <div id="pipelineRunStatus" class="hint" role="status" aria-live="polite">等待任务</div>
+      <details class="pipeline-progress-details"><summary>阶段耗时与数量</summary><ol id="pipelineProgress" class="pipeline-progress" aria-label="处理阶段"></ol></details>
+      <div id="pipelineValidation" class="hint" role="status">参数格式有效</div>
+      <div id="pipelineSettings"></div>
+      <div class="hint">代价地图使用本页设置；原生输出固定采用官方默认参数。</div>
+    </section>
     <button id="btnSave">保存代价地图 PNG</button>
     <div id="settingsStatus" class="hint" role="status">正在读取配置…</div>
     <button id="btnDefaults" class="ghost">恢复默认设置</button>
@@ -241,6 +230,7 @@
     <details id="logPanel"><summary>运行日志与错误详情</summary><div id="log">就绪&#10;</div></details>
   </main>
 </div>
+<script src="pipeline_config.js"></script>
 <script src="models/app_model.js"></script>
 <script src="views/app_view.js"></script>
 <script src="controllers/app_controller.js"></script>

@@ -10,6 +10,7 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -881,6 +882,72 @@ CloudPtr removeIsolatedPoints(const CloudPtr& in, double radius, int min_neighbo
   return filtered;
 }
 
+DebugStages preparePointCloud(const CloudPtr& input, const PipelineOptions& options,
+                              const std::vector<double>& roi,
+                              const PipelineStageCallback& on_stage) {
+  using Clock = std::chrono::steady_clock;
+  if (!std::isfinite(options.voxel_size) || options.voxel_size < 0.0) {
+    throw std::invalid_argument("体素降采样尺寸必须是非负有限数值");
+  }
+  const auto report = [&](const std::string& stage, Clock::time_point started,
+                          bool skipped, std::size_t input_count,
+                          std::size_t output_count) {
+    if (!on_stage) return;
+    PipelineStageRecord record;
+    record.stage = stage;
+    record.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - started).count();
+    record.skipped = skipped;
+    record.input_count = input_count;
+    record.output_count = output_count;
+    on_stage(record);
+  };
+
+  DebugStages stages;
+  stages.raw = input ? input : makeCloud();
+  if (!roi.empty()) {
+    if (roi.size() != 4 || !std::all_of(roi.begin(), roi.end(),
+                                        [](double value) { return std::isfinite(value); }) ||
+        roi[0] >= roi[2] || roi[1] >= roi[3]) {
+      throw std::invalid_argument("局部范围应为有限的 xmin,ymin,xmax,ymax");
+    }
+    const auto started = Clock::now();
+    const std::size_t input_count = stages.raw->size();
+    CloudPtr cropped = makeCloud();
+    cropped->reserve(input_count);
+    for (const auto& point : stages.raw->points) {
+      if (point.x >= roi[0] && point.y >= roi[1] &&
+          point.x <= roi[2] && point.y <= roi[3]) {
+        cropped->push_back(point);
+      }
+    }
+    if (cropped->empty()) throw std::runtime_error("选定的离线区域内没有点云");
+    stages.raw = std::move(cropped);
+    report("roi", started, false, input_count, stages.raw->size());
+  } else {
+    report("roi", Clock::now(), true, stages.raw->size(), stages.raw->size());
+  }
+
+  const auto voxel_started = Clock::now();
+  const std::size_t voxel_input = stages.raw->size();
+  stages.voxel = voxelDownsample(stages.raw, options.voxel_size);
+  report("voxel", voxel_started, options.voxel_size == 0.0,
+         voxel_input, stages.voxel->size());
+
+  const auto noise_started = Clock::now();
+  const std::size_t noise_input = stages.voxel->size();
+  if (options.enable_noise_filter) {
+    stages.filtered = removeIsolatedPoints(stages.voxel, options.noise_radius,
+                                            options.noise_min_neighbors, stages.rejected);
+  } else {
+    stages.filtered = stages.voxel;
+    stages.rejected = makeCloud();
+  }
+  report("noise", noise_started, !options.enable_noise_filter,
+         noise_input, stages.filtered->size());
+  return stages;
+}
+
 GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options) {
   if (!std::isfinite(options.voxel_xy) || options.voxel_xy <= 0.0 ||
       !std::isfinite(options.inlier_threshold) || options.inlier_threshold <= 0.0 ||
@@ -1038,8 +1105,10 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
   for (std::size_t patch_id = 0; patch_id < result.patches.size(); ++patch_id) {
     auto& patch = result.patches[patch_id];
     if (!patch.plane.valid) continue;
-    buildLocalSurfaceRegion(patch, *cloud, *ids_by_patch[patch_id],
-                            inliers_by_patch[patch_id], options);
+    if (options.enable_surface_growth) {
+      buildLocalSurfaceRegion(patch, *cloud, *ids_by_patch[patch_id],
+                              inliers_by_patch[patch_id], options);
+    }
   }
 
   // 回收验收完成后才分割原始点；未连接锚点的块仍完整保留为障碍/待定实体。
@@ -1099,7 +1168,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       options.ground.classification_threshold <= 0.0 ||
       options.ground.classification_threshold > options.ground.inlier_threshold ||
       !std::isfinite(options.ground.support_radius) ||
-      options.ground.support_radius <= 0.0 ||
+      options.ground.support_radius < 0.0 ||
       !std::isfinite(options.ground.max_step) || options.ground.max_step < 0.0 ||
       !std::isfinite(options.obstacle_ground_radius) ||
       options.obstacle_ground_radius < 0.0 ||
@@ -1289,7 +1358,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
           map.cellToWorld(rr, cc, x, y);
           const double distance = std::hypot(x - point.x, y - point.y);
           const std::size_t id = static_cast<std::size_t>(map.index(rr, cc));
-          if (distance <= options.ground.support_radius &&
+          // 半径为0表示只在观测点所属栅格内提供支撑；真实点通常不落在格心，
+          // 因此不能把0解释为“点与格心必须精确重合”。正半径路径保持原判定。
+          if ((options.ground.support_radius == 0.0 ||
+               distance <= options.ground.support_radius) &&
               distance < support_distance[id]) {
             supported[id] = 1;
             support_distance[id] = distance;
@@ -1782,7 +1854,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       }
     }
 
-    bool normalize = component_cells.size() <= 4U;
+    bool normalize = options.enable_ground_normalization && component_cells.size() <= 4U;
     std::size_t point_count = 0;
     int road_id = -1;
     for (int id : component_cells) {
@@ -1824,7 +1896,8 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
 
     // 规范失败后才检查残影：仍必须是完整小分量、同一路面已有真实支撑，且每点
     // 都是靠近地面的负残差。它不会写成地面，目的是移除离散残影诊断而非填补洞。
-    bool remove_ghost = component_cells.size() <= 4U && point_count <= 12U &&
+    bool remove_ghost = options.enable_ground_ghost_removal &&
+                        component_cells.size() <= 4U && point_count <= 12U &&
                         road_id >= 0;
     int reliable_sum = 0;
     for (int id : component_cells) {
@@ -2052,7 +2125,13 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
         double nearest_distance = std::numeric_limits<double>::infinity();
         for (const auto& point : recovered) {
           const double d = std::hypot(x - point.point.x,y - point.point.y);
-          if (d <= options.ground.support_radius && d < nearest_distance) {
+          bool same_cell = false;
+          if (options.ground.support_radius == 0.0) {
+            int point_row=0,point_col=0;
+            map.worldToCell(point.point.x,point.point.y,point_row,point_col);
+            same_cell = map.inBounds(point_row,point_col) && map.index(point_row,point_col)==id;
+          }
+          if ((same_cell || d <= options.ground.support_radius) && d < nearest_distance) {
             nearest = &point;nearest_distance = d;
           }
         }

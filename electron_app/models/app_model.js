@@ -1,11 +1,12 @@
 (() => {
   const api = globalThis.PcdNavMVC || (globalThis.PcdNavMVC = {});
-  const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'res', 'voxel', 'groundVoxel',
-    'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius',
-    'obstacleGroundRadius', 'maxStep', 'groundBackend', 'gridClusterTolerance',
-    'gridMinClusterPoints', 'csfResolution', 'csfThreshold', 'csfRigidness', 'csfIterations', 'stageSel'];
-  const settingCheckIds = ['reverse', 'smooth', 'showCompletion', 'csfSlopeSmoothing'];
-  const settingDetailIds = ['mapSettings', 'backendSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
+  const pipeline = globalThis.PcdNavPipeline;
+  if (!pipeline) throw new Error('缺少共享建图参数定义');
+  const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel',
+    ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
+  const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
+    ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
+  const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel'];
 
   const createModel = () => {
     const state = {
@@ -62,17 +63,10 @@
       pipelineOptions(useAuto = false, costmapOnly = false) {
         const { values: v, checks: c } = state.form;
         const point = state.waypoints;
+        const configured = pipeline.toOptions(state.form);
         return {
-          pcd: state.pcd, embeddedView: true, roi: v.roi?.trim() || undefined,
-          costmapOnly, autoGoals: useAuto, resolution: v.res, voxel: v.voxel,
-          vehicle: v.veh, groundBackend: v.groundBackend, groundVoxel: v.groundVoxel,
-          groundInlier: v.groundInlier, groundClassify: v.groundClassify,
-          noiseRadius: v.noiseRadius, noiseNeighbors: v.noiseNeighbors,
-          supportRadius: v.supportRadius, obstacleGroundRadius: v.obstacleGroundRadius,
-          maxStep: v.maxStep, gridClusterTolerance: v.gridClusterTolerance,
-          gridMinClusterPoints: v.gridMinClusterPoints, csfResolution: v.csfResolution,
-          csfThreshold: v.csfThreshold, csfRigidness: v.csfRigidness,
-          csfIterations: v.csfIterations, csfSlopeSmoothing: !!c.csfSlopeSmoothing,
+          ...configured, pcd: state.pcd, embeddedView: true, roi: v.roi?.trim() || undefined,
+          costmapOnly, autoGoals: useAuto, vehicle: v.veh,
           radius: v.radius, margin: v.margin, planner: v.planner,
           allowReverse: !!c.reverse, noSmooth: !c.smooth,
           via: point.via.split(/\n/).map(value => value.trim()).filter(Boolean),
@@ -136,6 +130,20 @@
         state.routeCurrent = true;
         state.establishedInspect = inspect || '';
         state.vtkVehicleCurrent = true;
+      },
+      setPlanResult(result, inspect) {
+        if (!state.navView || !result || typeof result !== 'object') return false;
+        const path = Array.isArray(result.points) ? result.points : [];
+        state.navView.result = result;
+        state.navView.path = path;
+        state.navView.meta.path_count = path.length;
+        state.navView.meta.path_length = path.reduce((sum, point, index) =>
+          sum + (index ? Math.hypot(point.x - path[index - 1].x, point.y - path[index - 1].y) : 0), 0);
+        state.mapNeedsRebuild = false;
+        state.routeCurrent = !!result.success && path.length > 0;
+        state.establishedInspect = inspect || '';
+        state.vtkVehicleCurrent = Array.isArray(result.checks) && result.checks.length > 0;
+        return true;
       },
       setNativeResult(meta, stages) {
         state.navView = null;

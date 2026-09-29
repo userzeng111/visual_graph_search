@@ -4,6 +4,7 @@ const assert = require('assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const pipeline = require('./pipeline_config');
 const { readSettings, writeSettings } = require('./settings');
 
 const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'pcdnav-settings-check-'));
@@ -11,19 +12,27 @@ const file = path.join(directory, 'pcd-nav', 'settings.json');
 try {
   assert.deepEqual(readSettings(file), { settings: {}, warning: '' });
   const sample = {
-    values: { veh: '3.2,1.8,1.6,0', radius: '5.5', margin: '0', res: '0.15', voxel: '0',
+    values: { ...Object.fromEntries(pipeline.fields.filter(field => field.type !== 'boolean')
+      .map(field => [field.id, String(field.default)])),
+      veh: '3.2,1.8,1.6,0', radius: '5.5', margin: '0', res: '0.15', voxel: '0',
       groundVoxel: '8', groundInlier: '0.15', groundClassify: '0.08', noiseRadius: '0.45',
       noiseNeighbors: '4', supportRadius: '0', obstacleGroundRadius: '4', maxStep: '0',
       groundBackend: 'csf', gridClusterTolerance: '.2', gridMinClusterPoints: '5',
       csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
       planner: 'grid', stageSel: 'terrain', start: '1,2', roi: '0,0,1,1' },
-    checks: { reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
+    checks: { ...Object.fromEntries(pipeline.fields.filter(field => field.type === 'boolean')
+      .map(field => [field.id, !field.default])),
+      reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
     details: { mapSettings: true, backendSettings: true, vehicleSettings: false, inspectSettings: true, logPanel: false },
     regionMask: 0, overlayMask: 0, panel: 'dbg', pcd: '不应保存.pcd', via: ['3,4'],
   };
   const saved = writeSettings(file, sample);
   const loaded = readSettings(file);
   assert.deepEqual(loaded, saved, '关闭重开后的配置必须一致');
+  for (const field of pipeline.fields) {
+    const section = field.type === 'boolean' ? 'checks' : 'values';
+    assert.equal(loaded.settings[section][field.id], sample[section][field.id], `建图参数未持久化：${field.id}`);
+  }
   assert.equal(loaded.settings.values.voxel, '0');
   assert.equal(loaded.settings.values.groundBackend, 'csf');
   assert.equal(loaded.settings.values.csfIterations, '600');

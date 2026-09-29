@@ -1,0 +1,55 @@
+'use strict';
+const assert = require('assert/strict');
+const config = require('./pipeline_config');
+const { mapSignature } = require('./services/pipeline_data');
+const { PcdNavigationService } = require('./services/pcd_navigation_service');
+
+const defaults = config.normalize();
+assert.equal(defaults.voxel, 0);
+assert.equal(defaults.noiseFilterEnabled, true);
+assert.equal(defaults.groundCompletion, true);
+assert.equal(defaults.inflate, false);
+assert.equal(new Set(config.fields.map(field => field.id)).size, config.fields.length);
+assert.equal(new Set(config.fields.map(field => field.option)).size, config.fields.length);
+const options = config.toOptions({ values: { groundBackend: 'local', supportRadius: '0',
+  minInlierRatio: '.7', ransacIters: '240', minPointsPerCell: '2' },
+  checks: { noiseFilterEnabled: false, groundCompletion: false, localSurfaceGrowthEnabled: false } });
+const args = config.cliArguments(options);
+assert.equal(args[args.indexOf('--support-radius') + 1], '0');
+assert.equal(args[args.indexOf('--ransac-iters') + 1], '240');
+assert.equal(args[args.indexOf('--min-points') + 1], '2');
+for (const flag of ['--no-noise', '--no-local-surface-growth', '--no-ground-completion']) assert(args.includes(flag));
+assert(!args.includes('--csf-resolution'));
+assert(config.cliArguments({ groundBackend: 'csf', csfSlopeSmoothing: false }).includes('--csf-no-slope-smoothing'));
+// 小孔审核也读取法向阈值，切换后端后仍须传入用户配置。
+for (const groundBackend of ['local', 'csf', 'grid_map']) {
+  const sharedArgs = config.cliArguments({ groundBackend, groundMinNormalZ: .9 });
+  assert.equal(sharedArgs[sharedArgs.indexOf('--ground-min-normal-z') + 1], '0.9');
+}
+for (const bad of [{ noiseFilterEnabled: 'false' }, { noiseRadius: 0 }, { csfRigidness: 4 },
+  { minPointsPerCell: 1.5 }, { minCoverageRatio: 2 }, { groundClassify: .2 }, { supportRadius: [] },
+  { csfIterations: 100001 }]) {
+  assert.throws(() => config.normalize(bad));
+}
+const service = new PcdNavigationService();
+for (const field of config.fields) {
+  const original = { ...defaults, groundBackend: field.backends?.[0] || 'local' };
+  const changed = { ...original, [field.option]: field.type === 'boolean' ? !field.default
+    : field.type === 'select' ? 'csf' : field.default + (field.step ?? (field.integer ? 1 : .01)) };
+  assert.notEqual(mapSignature(original), mapSignature(changed), `参数变化未使地图签名失效：${field.id}`);
+  const actualArgs = service.buildArguments(changed, false, 'test-output', false, changed.groundBackend);
+  const expectedArgs = config.cliArguments(changed);
+  for (let index = 0; index < expectedArgs.length;) {
+    const flag = expectedArgs[index++];
+    assert(actualArgs.includes(flag), `服务丢失建图参数：${flag}`);
+    if (index < expectedArgs.length && !expectedArgs[index].startsWith('--')) {
+      assert.equal(actualArgs[actualArgs.indexOf(flag) + 1], expectedArgs[index++], `服务转换参数值错误：${flag}`);
+    }
+  }
+}
+assert.equal(mapSignature({}), mapSignature({ ...defaults, resolution: '.2', start: '1,2', radius: 8, margin: 1 }),
+  '非膨胀模式下纯规划参数不应触发地图重建');
+assert.notEqual(mapSignature({ inflate: true }), mapSignature({ inflate: true, margin: 1 }),
+  '膨胀模式下安全余量必须参与地图签名');
+assert.notEqual(mapSignature({}), mapSignature({ roi: '1,2,3,4' }), '局部范围必须参与地图签名');
+console.log(`共享建图配置通过：${config.fields.length}项参数、CLI与签名、零值/关闭开关及跨字段校验`);

@@ -2,6 +2,7 @@
 
 const fs = require('fs');
 const path = require('path');
+const pipeline = require('./pipeline_config');
 
 const record = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const numeric = value => typeof value === 'string' && value.length <= 128 &&
@@ -18,25 +19,19 @@ const values = {
   radius: ['最小转弯半径', value => positive(value) && Number(value) >= .001 && Number(value) <= 1000],
   margin: ['安全余量', value => nonnegative(value) && Number(value) <= 10],
   planner: ['规划器', value => ['hybrid', 'grid'].includes(value)],
-  res: ['分辨率', positive], voxel: ['降采样体素', nonnegative],
-  groundVoxel: ['局部地面块', positive], groundInlier: ['近地审核/局部拟合容差', positive],
-  groundClassify: ['近地分类容差', positive], noiseRadius: ['去噪半径', positive],
-  noiseNeighbors: ['去噪邻居数', value => positive(value) && Number.isInteger(Number(value)) && Number(value) <= 10000000],
-  supportRadius: ['地面支撑半径', nonnegative], obstacleGroundRadius: ['障碍地面参考半径', positive],
-  maxStep: ['地形落差阈值', nonnegative], stageSel: ['VTK阶段', value => stages.includes(value)],
-  groundBackend: ['地面后端', value => ['local', 'grid_map', 'csf'].includes(value)],
-  gridClusterTolerance: ['grid_map点簇距离', value => positive(value) && Number(value) <= 100],
-  gridMinClusterPoints: ['grid_map最少点簇点数', value => positive(value) && Number.isInteger(Number(value)) && Number(value) <= 10000000],
-  csfResolution: ['CSF布料分辨率', value => positive(value) && Number(value) <= 100],
-  csfThreshold: ['CSF地面阈值', value => positive(value) && Number(value) <= 100],
-  csfRigidness: ['CSF布料刚度', value => positive(value) && Number.isInteger(Number(value)) && Number(value) <= 3],
-  csfIterations: ['CSF迭代次数', value => positive(value) && Number.isInteger(Number(value)) && Number(value) <= 10000000],
+  stageSel: ['VTK阶段', value => stages.includes(value)],
 };
+for (const field of pipeline.fields) {
+  if (field.persistent && field.type !== 'boolean') {
+    values[field.id] = [field.label, value => pipeline.validateField(field, value)];
+  }
+}
 const groups = { values,
   checks: { reverse: ['允许倒车', boolean], smooth: ['路径平滑', boolean], showCompletion: ['补全标记', boolean],
-    csfSlopeSmoothing: ['CSF坡面后处理', boolean] },
-  details: { mapSettings: ['建图参数栏', boolean], vehicleSettings: ['车辆参数栏', boolean],
-    backendSettings: ['后端参数栏', boolean], inspectSettings: ['车高检查栏', boolean], logPanel: ['日志栏', boolean] },
+    ...Object.fromEntries(pipeline.fields.filter(field => field.persistent && field.type === 'boolean')
+      .map(field => [field.id, [field.label, boolean]])) },
+  details: { ...Object.fromEntries(pipeline.groups.map(group => [`pipeline-stage-${group.id}`, [group.title, boolean]])),
+    vehicleSettings: ['车辆参数栏', boolean], inspectSettings: ['车高检查栏', boolean], logPanel: ['日志栏', boolean] },
 };
 
 function sanitizeSettings(input, previous = {}) {

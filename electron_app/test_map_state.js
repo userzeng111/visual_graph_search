@@ -6,8 +6,15 @@ const path = require('path');
 const vm = require('vm');
 
 class Element {
-  constructor(id, canvas = false) {
+  constructor(id, canvas = false, registry = null, tag = '') {
     this.id = id;
+    this.tagName = tag;
+    this.registry = registry;
+    this.children = [];
+    this.parentElement = null;
+    this.hidden = false;
+    this.open = false;
+    this.attributes = new Map();
     this.value = '';
     this.textContent = '';
     this.title = '';
@@ -26,7 +33,11 @@ class Element {
     this.rectangles = [];
     this.paints = [];
     const classes = new Set();
-    this.classList = { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } };
+    this.classList = {
+      add(name) { classes.add(name); }, remove(name) { classes.delete(name); },
+      contains(name) { return classes.has(name); },
+      toggle(name, force = !classes.has(name)) { if (force) classes.add(name); else classes.delete(name); return force; },
+    };
     this.dataset = {};
     this.selectedOptions = [{ text: '原始点云' }];
     this.width = canvas ? 640 : 0;
@@ -51,6 +62,29 @@ class Element {
     const previous = this.listeners.get(name);
     this.listeners.set(name, (...args) => { if (previous) previous(...args); return callback(...args); });
   }
+  append(...children) {
+    for (const child of children) {
+      if (!child || typeof child !== 'object') continue;
+      child.parentElement = this;
+      this.children.push(child);
+      this.registerTree(child);
+    }
+  }
+  replaceChildren(...children) { this.children = []; this.append(...children); }
+  registerTree(node) {
+    if (node.id && this.registry) this.registry.set(node.id, node);
+    for (const child of node.children || []) this.registerTree(child);
+  }
+  setAttribute(name, value) { this.attributes.set(name, String(value)); }
+  set innerHTML(value) {
+    this._innerHTML = String(value);
+    this.children = [];
+    for (const match of this._innerHTML.matchAll(/<(input|select|textarea|span|label)\b[^>]*\bid="([^"]+)"[^>]*>/g)) {
+      const child = new Element(match[2], false, this.registry, match[1]);
+      this.append(child);
+    }
+  }
+  get innerHTML() { return this._innerHTML || ''; }
   getBoundingClientRect() { return this.rect; }
   getContext() { return this.context; }
   removeAttribute(name) { if (name === 'src') this.src = ''; }
@@ -67,8 +101,9 @@ function rendererContext(picked) {
     'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution', 'csfThreshold', 'csfRigidness', 'csfIterations', 'csfSlopeSmoothing',
     'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
     'settingsStatus', 'btnDefaults', 'mapSettings', 'backendSettings', 'backendSettingsSummary', 'backendResult', 'vehicleSettings', 'inspectSettings', 'tab-nav', 'tab-dbg', 'panel-nav', 'panel-dbg',
+    'mapAlgorithm', 'pipelineSettings', 'pipelineRunStatus', 'pipelineProgress', 'pipelineValidation', 'side-waypoints-tab', 'side-pipeline-tab', 'side-waypoints', 'side-pipeline',
   ];
-  const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg')]));
+  const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg', null)]));
   const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   for (const match of html.matchAll(/<input\b[^>]*\bid="([^"]+)"[^>]*\bvalue="([^"]*)"/g)) {
     if (elements.has(match[1])) elements.get(match[1]).value = match[2];
@@ -110,13 +145,6 @@ function rendererContext(picked) {
     input.dataset.overlay = String(value);
     return input;
   });
-  const backendFields = ['local', 'grid_map', 'csf'].map((value) => {
-    const field = new Element(`backend-${value}`);
-    field.dataset.groundBackend = value;
-    field.hidden = value !== 'local';
-    return field;
-  });
-  const vtk = { commands: [], frames: [] };
   const document = {
     getElementById(id) { return elements.get(id); },
     querySelectorAll(selector) {
@@ -127,7 +155,9 @@ function rendererContext(picked) {
       if (selector === '[data-region]') return regions;
       if (selector === '[data-overlay]') return overlays;
       if (selector === '[data-region],[data-overlay]') return [...regions, ...overlays];
-      if (selector === '[data-ground-backend]') return backendFields;
+      if (selector === '[data-side-panel]') return [elements.get('side-waypoints-tab'), elements.get('side-pipeline-tab')];
+      if (selector === '.side-panel') return [elements.get('side-waypoints'), elements.get('side-pipeline')];
+      if (selector === '[data-pipeline-field]') return [...elements.values()].filter(element => element.dataset.pipelineField);
       return [];
     },
     querySelector(selector) {
@@ -135,8 +165,17 @@ function rendererContext(picked) {
       const match = /^\.tab\[data-panel="(nav|dbg)"\]$/.exec(selector);
       return match ? elements.get(`tab-${match[1]}`) : null;
     },
-    createElement(tag) { return new Element(tag, tag === 'canvas'); },
+    createElement(tag) { return new Element('', tag === 'canvas', elements, tag); },
   };
+  for (const [id, element] of elements) { element.registry = elements; if (id === 'panel-pipeline') element.hidden = true; }
+  for (const [id, value] of [['side-waypoints-tab', 'waypoints'], ['side-pipeline-tab', 'pipeline']]) {
+    elements.get(id).dataset.sidePanel = value;
+  }
+  elements.get('side-waypoints-tab').classList.add('active');
+  elements.get('side-waypoints').hidden = false;
+  elements.get('side-pipeline').hidden = true;
+  const vtk = { commands: [], frames: [] };
+  const logSubscribers = [];
   const window = {
     addEventListener() {},
     pcdnav: {
@@ -148,7 +187,7 @@ function rendererContext(picked) {
       },
       onVtkFrame(callback) { vtk.frames.push(callback); },
       async saveMap() { return null; },
-      onLog() {},
+      onLog(callback) { logSubscribers.push(callback); },
     },
   };
   class ResizeObserver { constructor(callback) { this.callback = callback; } observe() {} }
@@ -163,7 +202,7 @@ function rendererContext(picked) {
     const callbacks = [...timers.values()]; timers.clear();
     return Promise.all(callbacks.map(callback => callback()));
   };
-  return { context, elements, backendFields, vtk, flushTimers };
+  return { context, elements, document, vtk, logSubscribers, flushTimers };
 }
 
 function loadRenderer(context) {
@@ -183,6 +222,7 @@ function loadRenderer(context) {
     });
     globalThis.__requestVtk = (...args) => __mvc.controller.requestVtkView(...args);
     globalThis.requestVtkView = (...args) => __mvc.controller.requestVtkView(...args);
+    globalThis.__updatePipelineStage = (record) => __mvc.view.updatePipelineStage(record);
     globalThis.__lowObstacleCellStatus = (index) => __mvc.view.lowObstacleCellStatus(index);
     globalThis.__lowObstaclePlanStatus = (result) => __mvc.view.lowObstaclePlanStatus(result);
     globalThis.__showWaypointChecks = (checks) => __mvc.controller.showWaypointChecks(checks, ['起点'], false);
@@ -274,6 +314,106 @@ async function testRendererEmbeddedVtk() {
   vtk.frames[0]({ image: 'data:image/png;base64,late-new', sequence: 0, generation: 2 });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '同一会话仍须拒绝晚到的旧序号帧');
+}
+
+async function testPipelineProgressAndReusePatch() {
+  const { context, elements, vtk, logSubscribers, flushTimers } = rendererContext({ value: null });
+  const calls = [];
+  context.window.pcdnav.runPipeline = async options => {
+    calls.push(options);
+    logSubscribers.forEach(callback => callback('@@PIPELINE_STAGE {"stage":"plan","elapsed_ms":2,"skipped":false,"input_count":2,"input_kind":"waypoints","output_count":2,"output_kind":"waypoints","success":1}\n'));
+    return {
+      ok: true, reusedMap: true, exportDir: 'C:\\Temp\\reuse',
+      planResult: { success: true, message: '路径规划成功',
+        points: [{ x: 0.2, y: 0.2 }, { x: 0.6, y: 0.6 }], checks: [],
+        waypoints: [], failed_segment: -1 },
+    };
+  };
+  loadRenderer(context);
+  for (const id of ['pipeline-stage-preprocess', 'pipeline-stage-ground', 'pipeline-stage-costmap', 'pipeline-stage-refinement']) {
+    assert.equal(elements.get(id).open, false, `${id}默认应折叠`);
+  }
+  const backendPicker = elements.get('groundBackend');
+  assert.strictEqual(backendPicker.parentElement.parentElement, elements.get('mapAlgorithm'),
+    '建图算法选择器必须独立于隐藏的建图侧栏和折叠参数，放在顶部常驻区');
+  assert.equal(backendPicker.children.length, 3, '必须保留三个已有建图算法');
+  const groundStage = vm.runInContext(`__updatePipelineStage({stage:'ground',elapsed_ms:7,skipped:false,input_count:1000,input_kind:'points',output_count:650,output_kind:'points',ground_points:400,non_ground_points:250})`, context);
+  assert.equal(groundStage, '地面分离', '短阶段ID应转换为中文状态');
+  assert(elements.get('pipeline-progress-ground').textContent.includes('地面 400 点 · 非地面 250 点'),
+    '地面阶段应展示分类数量');
+  assert(elements.get('pipelineRunStatus').textContent.includes('处理中：地面分离'), '阶段状态应即时更新');
+  vm.runInContext(`__updatePipelineStage({stage:'plan',elapsed_ms:3,skipped:false,input_count:2,input_kind:'waypoints',output_count:5,output_kind:'waypoints',success:1})`, context);
+  assert(elements.get('pipeline-progress-plan').textContent.includes('路径点'), '路径阶段数量应显示为路径点');
+
+  const map = {
+    rows: 2, cols: 2, baseRegion: [0, 0, 0, 0], inflated: [0, 0, 0, 0], path: [{ x: 0, y: 0 }],
+    meta: { rows: 2, cols: 2, resolution: .2, origin_x: 0, origin_y: 0, path_count: 1, path_length: 0,
+      vehicle_height: 1.5, headroom: .5, ground_z: [0, 0, 0, 0], cost: [0, 0, 0, 0] },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:['raw'],T:null}); navCamera={centerX:.2,centerY:.2,zoom:2};`, context);
+  const before = vm.runInContext('__mapState().navView', context);
+  const camera = vm.runInContext('navCamera', context);
+  elements.get('pcd').value = 'D:\\maps\\reuse.pcd';
+  elements.get('start').value = '.2,.2';
+  elements.get('goal').value = '.6,.6';
+  await elements.get('btnRun').onclick();
+  await flushTimers();
+  const after = vm.runInContext('__mapState().navView', context);
+  assert.equal(calls.length, 1, '复用路线请求应只提交一次规划');
+  assert.strictEqual(after, before, '轻量规划必须复用同一张地图对象');
+  assert.strictEqual(after.baseRegion, before.baseRegion, '轻量规划必须保留静态图层数组');
+  assert.strictEqual(vm.runInContext('navCamera', context), camera, '轻量规划必须保留地图视角');
+  assert.equal(after.meta.path_count, 2, '轻量规划应只更新路径统计');
+  assert.equal(after.path.length, 2, '轻量规划应写入新路径');
+  assert.equal(vtk.commands.length, 0, '轻量规划不得重复请求全量VTK场景；路线帧由原生输出');
+  assert(elements.get('statusNav').textContent.includes('规划算法 2 ms'),
+    '全量结果缺少耗时时应回退使用 plan 阶段事件耗时');
+  assert(elements.get('statusNav').textContent.includes('二维界面刷新'), '二维刷新耗时应与算法耗时分开显示');
+}
+
+async function testMapDependencyInvalidation() {
+  const { context, elements } = rendererContext({ value: null });
+  loadRenderer(context);
+  const map = {
+    rows: 2, cols: 2, baseRegion: [0, 0, 0, 0], inflated: [0, 0, 0, 0], lethal: [0, 0, 0, 0], path: [],
+    meta: { rows: 2, cols: 2, resolution: .2, origin_x: 0, origin_y: 0, vehicle_height: 1.5,
+      headroom: .5, ground_z: [0, 0, 0, 0], ceiling_z: [null, null, null, null], cost: [0, 0, 0, 0] },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
+  const clearStale = () => vm.runInContext('mapNeedsRebuild=false', context);
+  elements.get('roi').value = '0,0,1,1';
+  elements.get('roi').listeners.get('input')();
+  assert(vm.runInContext('mapNeedsRebuild', context), 'ROI变化必须立即标记已建地图过期');
+  clearStale();
+  elements.get('inflate').checked = true;
+  elements.get('inflate').listeners.get('change')();
+  assert(vm.runInContext('mapNeedsRebuild', context), '启用障碍膨胀必须立即标记已建地图过期');
+  elements.get('margin').value = '.35';
+  elements.get('margin').listeners.get('input')();
+  assert(vm.runInContext('mapNeedsRebuild', context), '膨胀开启时改安全余量必须标记地图过期');
+  elements.get('veh').value = '2.4,1.2,1.5,.5';
+  elements.get('veh').listeners.get('input')();
+  assert(vm.runInContext('mapNeedsRebuild', context), '膨胀开启时改车体长宽必须标记地图过期');
+}
+
+async function testPipelineDependentControlsToggle() {
+  const { context, elements } = rendererContext({ value: null });
+  loadRenderer(context);
+  const enabled = elements.get('noiseFilterEnabled');
+  const radius = elements.get('noiseRadius');
+  const neighbors = elements.get('noiseNeighbors');
+  radius.value = '.7';
+  neighbors.value = '7';
+  enabled.checked = false;
+  enabled.listeners.get('change')();
+  assert(radius.disabled && neighbors.disabled, '关闭去噪后，其依赖参数应立即禁用');
+  assert.equal(radius.value, '.7', '禁用去噪不应清除半径参数');
+  assert.equal(neighbors.value, '7', '禁用去噪不应清除邻居数参数');
+  enabled.checked = true;
+  enabled.listeners.get('change')();
+  assert(!radius.disabled && !neighbors.disabled, '重新启用去噪后，依赖参数应恢复可编辑');
+  assert.equal(radius.value, '.7', '重新启用后应保留半径参数');
+  assert.equal(neighbors.value, '7', '重新启用后应保留邻居数参数');
 }
 
 async function testRendererNativeOutput() {
@@ -735,7 +875,7 @@ async function testGroundCompletionEvidence() {
 }
 
 async function testSettingsPersistence() {
-  const { context, elements, backendFields, flushTimers } = rendererContext({ value: null });
+  const { context, elements, flushTimers } = rendererContext({ value: null });
   const htmlDefaults = { veh: elements.get('veh').value, radius: elements.get('radius').value };
   const clone = value => JSON.parse(JSON.stringify(value));
   const saved = [], flushCallbacks = [];
@@ -743,9 +883,9 @@ async function testSettingsPersistence() {
   const loaded = {
     values: { veh: '3,1.4,1.8,0.6', radius: '5', margin: '0', planner: 'grid', res: '0.4', voxel: '0',
       groundBackend: 'csf', csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
-      stageSel: 'terrain', start: '不应恢复的坐标' },
-    checks: { reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
-    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { mapSettings: true, backendSettings: true, vehicleSettings: true, logPanel: false },
+      noiseRadius: '.7', noiseNeighbors: '7', groundMinNormalZ: '.9', stageSel: 'terrain', start: '不应恢复的坐标' },
+    checks: { reverse: true, smooth: false, showCompletion: false, noiseFilterEnabled: false, csfSlopeSmoothing: false },
+    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, 'pipeline-stage-ground': false, vehicleSettings: true, logPanel: false },
   };
   context.window.pcdnav.getSettings = () => new Promise(resolve => { finishRead = resolve; });
   context.window.pcdnav.saveSettings = async (snapshot, closeAfterSave) => {
@@ -769,8 +909,16 @@ async function testSettingsPersistence() {
   assert.equal(elements.get('groundBackend').value, 'csf', '必须恢复地面后端');
   assert.equal(elements.get('csfIterations').value, '600', '必须恢复当前后端参数');
   assert.equal(elements.get('csfSlopeSmoothing').checked, false, '必须恢复 CSF 坡面后处理开关');
-  assert(backendFields.find(field => field.dataset.groundBackend === 'csf').hidden === false &&
-    backendFields.find(field => field.dataset.groundBackend === 'local').hidden,
+  assert.equal(elements.get('csfResolution').disabled, false, '恢复CSF后，当前后端参数必须可编辑');
+  assert.equal(elements.get('noiseRadius').disabled, true, '恢复关闭去噪状态后，其依赖参数必须禁用');
+  assert.equal(elements.get('noiseNeighbors').disabled, true, '恢复关闭去噪状态后，邻居数必须禁用');
+  assert.equal(elements.get('noiseRadius').value, '.7', '禁用状态仍须保留去噪半径配置');
+  assert.equal(elements.get('noiseNeighbors').value, '7', '禁用状态仍须保留去噪邻居数配置');
+  assert.equal(elements.get('groundMinNormalZ').value, '.9', '共用地面法向参数必须恢复');
+  assert.equal(elements.get('groundMinNormalZ').disabled, false, '共用地面法向参数在CSF后端应可编辑');
+  assert.equal(elements.get('groundMinNormalZ').parentElement.hidden, false, '共用地面法向参数在CSF后端应可见');
+  assert(elements.get('csfResolution').parentElement.hidden === false &&
+    elements.get('groundVoxel').parentElement.hidden,
     '恢复后只显示当前后端参数');
   vm.runInContext("updateBackendResult({backend_id:'grid_map',backend_label:'grid_map 高程',backend_revision:'cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4',backend_parameters:{cluster_tolerance:.15,min_cluster_points:2}})", context);
   assert(elements.get('backendResult').textContent.includes('grid_map 高程') &&
@@ -780,7 +928,8 @@ async function testSettingsPersistence() {
     elements.get('backendResult').title.includes('cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4'),
   '结果后端与参数必须读取导出元数据，不能使用当前下拉框或挤入完整版本号');
   assert.equal(vm.runInContext('regionMask()', context), 0, '全部图层关闭的零掩码必须恢复');
-  assert(elements.get('tab-dbg').classList.contains('active') && elements.get('vehicleSettings').open,
+  assert(elements.get('tab-dbg').classList.contains('active') && elements.get('vehicleSettings').open &&
+    elements.get('pipeline-stage-preprocess').open,
     '必须恢复当前页面与参数折叠状态');
   for (const id of ['pcd', 'roi', 'start', 'goal', 'via', 'inspect']) assert.equal(elements.get(id).value, '', `${id}不属于通用配置`);
   assert.equal(vm.runInContext('navView', context), null, '恢复配置不得恢复地图或启动原生计算');
@@ -879,8 +1028,11 @@ async function testSettingsReadFailure() {
       '关闭未确定空间不得隐藏已占据实体，待定高度优先高空');
     assert.strictEqual(vm.runInContext('visibleRegion((1<<7)|(1<<3),255&~(1<<7))', context), 3,
       '关闭待定高度占据后应显示同格高空');
-    await testRendererMapSwitch();
+  await testRendererMapSwitch();
   await testRendererEmbeddedVtk();
+  await testPipelineProgressAndReusePatch();
+  await testMapDependencyInvalidation();
+  await testPipelineDependentControlsToggle();
   await testRendererNativeOutput();
   await testVtkLateCommandAcrossReset();
   await testManualMapPicking();

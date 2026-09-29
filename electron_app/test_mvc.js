@@ -6,8 +6,9 @@ const path = require('path');
 const vm = require('vm');
 
 const root = __dirname;
+const pipeline = require('./pipeline_config');
 const modelSource = fs.readFileSync(path.join(root, 'models', 'app_model.js'), 'utf8');
-const modelContext = vm.createContext({});
+const modelContext = vm.createContext({ PcdNavPipeline: pipeline });
 vm.runInContext(modelSource, modelContext, { filename: 'models/app_model.js' });
 assert.equal(typeof modelContext.PcdNavMVC.createModel, 'function', 'Model 应能在没有 DOM、Electron 和 bridge 的 Node 环境加载');
 
@@ -15,9 +16,9 @@ const first = modelContext.PcdNavMVC.createModel();
 const second = modelContext.PcdNavMVC.createModel();
 first.state.pcd = 'D:/maps/first.pcd';
 first.setFormSnapshot({
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', radius: '4', margin: '0.2', planner: 'hybrid' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
-  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { mapSettings: true },
+  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
 });
 first.setWaypoints({ start: '1,2', goal: '3,4', via: '2,3\n', inspect: '5,6' });
 
@@ -33,17 +34,20 @@ assert.equal(request.inspect, '5,6');
 assert.equal(request.allowReverse, true);
 assert.equal(request.noSmooth, true);
 assert.equal(request.csfSlopeSmoothing, false);
-assert.equal(request.roi, undefined);
+assert.equal(request.voxel, 0, '数值零必须保留并转换为数字');
+assert.equal(request.supportRadius, 0, '合法的零支撑半径必须保留');
+assert.equal(request.roi, '0,0,1,1', 'ROI 应参与本次地图构建请求');
 
 const automatic = first.pipelineOptions(true, false);
 assert.equal(automatic.autoGoals, true);
 assert.equal(automatic.start, undefined);
 assert.equal(automatic.goal, undefined);
 assert.deepEqual(JSON.parse(JSON.stringify(first.settingsSnapshot())), {
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', radius: '4', margin: '0.2', planner: 'hybrid' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
-  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { mapSettings: true },
+  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
 });
+assert.equal(first.settingsSnapshot().values.roi, undefined, 'ROI 不应进入持久化设置');
 
 first.resetForPcd('D:/maps/second.pcd');
 assert.equal(first.state.navView, null, '切换 PCD 必须清空已建模型状态');

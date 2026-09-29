@@ -1631,13 +1631,18 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
           if (!exportPlanForUi(result, std::filesystem::u8path(frame_path).parent_path().u8string(), error)) {
             fail(error);continue;
           }
+          // 先返回规划结果，Electron 可以立即更新路线；后续 VTK 刷帧属于视图更新，不再改变规划成败。
+          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"elapsed_ms\":" << elapsed << ','
+                    << planResultJson(result).substr(1) << '\n' << std::flush;
           path = result.path;
           vehicle = requested_vehicle;
           state.route_status = lowObstacleRouteStatus(result);
-          bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
-          if (!render_frame()) { fail("路径计算已完成，但刷新内嵌视图失败");continue; }
-          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"elapsed_ms\":" << elapsed << ','
-                    << planResultJson(result).substr(1) << '\n' << std::flush;
+          try {
+            bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
+            render_frame();
+          } catch (const std::exception& view_error) {
+            embeddedError(std::string("规划结果已返回，但刷新内嵌视图失败：") + view_error.what());
+          }
         }
       } catch (const std::exception& error) { fail(std::string("导航请求失败：") + error.what()); }
       continue;

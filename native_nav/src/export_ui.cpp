@@ -242,6 +242,41 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
        <<",\"support_radius\":"<<options.ground.support_radius;
     }
     f<<'}'
+      <<",\"pipeline_parameters\":{"
+      <<"\"groundBackend\":"<<quoted(backend_id)
+      <<",\"voxel\":"<<options.voxel_size
+      <<",\"noiseFilterEnabled\":"<<(options.enable_noise_filter?"true":"false")
+      <<",\"noiseRadius\":"<<options.noise_radius
+      <<",\"noiseNeighbors\":"<<options.noise_min_neighbors
+      <<",\"groundVoxel\":"<<options.ground.voxel_xy
+      <<",\"groundLowPercentile\":"<<options.ground.low_percentile
+      <<",\"groundInlier\":"<<options.ground.inlier_threshold
+      <<",\"groundMinNormalZ\":"<<options.ground.min_normal_z
+      <<",\"groundMaxRms\":"<<options.ground.max_rms
+      <<",\"ransacIters\":"<<options.ground.iterations
+      <<",\"minInliers\":"<<options.ground.min_inliers
+      <<",\"minInlierRatio\":"<<options.ground.min_inlier_ratio
+      <<",\"minCoverageRatio\":"<<options.ground.min_coverage_ratio
+      <<",\"groundClusterTolerance\":"<<options.ground.cluster_tolerance
+      <<",\"localSurfaceGrowthEnabled\":"<<(options.ground.enable_surface_growth?"true":"false")
+      <<",\"gridClusterTolerance\":"<<options.grid_cluster_tolerance
+      <<",\"gridMinClusterPoints\":"<<options.grid_min_cluster_points
+      <<",\"csfResolution\":"<<options.csf_resolution
+      <<",\"csfThreshold\":"<<options.csf_threshold
+      <<",\"csfRigidness\":"<<options.csf_rigidness
+      <<",\"csfIterations\":"<<options.csf_iterations
+      <<",\"csfSlopeSmoothing\":"<<(options.csf_slope_smoothing?"true":"false")
+      <<",\"resolution\":"<<options.resolution
+      <<",\"groundClassify\":"<<options.ground.classification_threshold
+      <<",\"supportRadius\":"<<options.ground.support_radius
+      <<",\"obstacleGroundRadius\":"<<options.obstacle_ground_radius
+      <<",\"minPointsPerCell\":"<<options.min_points_per_cell
+      <<",\"terrainLimits\":"<<(options.enable_terrain_limits?"true":"false")
+      <<",\"maxStep\":"<<options.ground.max_step
+      <<",\"inflate\":"<<(options.enable_inflation?"true":"false")
+      <<",\"groundNormalizationEnabled\":"<<(options.enable_ground_normalization?"true":"false")
+      <<",\"groundGhostRemovalEnabled\":"<<(options.enable_ground_ghost_removal?"true":"false")
+      <<",\"groundCompletion\":"<<(options.enable_ground_completion?"true":"false")<<'}'
       <<",\"low_layer_points\":"<<cloudSize(cm.low_points)<<",\"body_layer_points\":"<<cloudSize(cm.body_points)
      <<",\"high_layer_points\":"<<cloudSize(cm.high_points)<<",\"unclassified_layer_points\":"<<cloudSize(cm.unclassified_points)
      <<",\"normalized_ground_points\":"<<cloudSize(cm.normalized_ground_points)

@@ -2,6 +2,7 @@ const { spawn } = require('child_process');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const pipeline = require('../pipeline_config');
 const {
   mapSignature,
   navigationArguments,
@@ -242,42 +243,15 @@ class PcdNavigationService {
         '--save-png', path.join(exportDir, 'costmap.png')];
     if (!nativeOutput) {
       if (embeddedView) argv.push('--embedded-view');
-      argv.push('--ground-backend', groundBackend);
-      if (options.resolution) argv.push('--resolution', String(options.resolution));
-      if (options.voxel) argv.push('--voxel', String(options.voxel));
-      if (options.terrainLimits) argv.push('--terrain-limits');
-      if (options.groundCompletion === false) argv.push('--no-ground-completion');
-      if (options.obstacleGroundRadius) argv.push('--obstacle-ground-radius', String(options.obstacleGroundRadius));
-      if (options.noiseRadius) argv.push('--noise-radius', String(options.noiseRadius));
-      if (options.noiseNeighbors) argv.push('--noise-min-neighbors', String(options.noiseNeighbors));
-      if (options.groundClassify) argv.push('--ground-classify', String(options.groundClassify));
-      if (options.minInlierRatio) argv.push('--min-inlier-ratio', String(options.minInlierRatio));
-      if (options.minCoverageRatio) argv.push('--min-coverage-ratio', String(options.minCoverageRatio));
-      if (options.groundClusterTolerance) argv.push('--ground-cluster-tolerance', String(options.groundClusterTolerance));
-      if (groundBackend === 'grid_map') {
-        if (options.gridClusterTolerance) argv.push('--grid-cluster-tolerance', String(options.gridClusterTolerance));
-        if (options.gridMinClusterPoints) argv.push('--grid-min-cluster-points', String(options.gridMinClusterPoints));
-      }
-      if (groundBackend === 'csf') {
-        if (options.csfResolution) argv.push('--csf-resolution', String(options.csfResolution));
-        if (options.csfThreshold) argv.push('--csf-threshold', String(options.csfThreshold));
-        if (options.csfRigidness) argv.push('--csf-rigidness', String(options.csfRigidness));
-        if (options.csfIterations) argv.push('--csf-iterations', String(options.csfIterations));
-        if (options.csfSlopeSmoothing === false) argv.push('--csf-no-slope-smoothing');
-      }
+      argv.push(...pipeline.cliArguments(options));
       if (options.start) argv.push('--start', options.start);
       if (options.goal) argv.push('--goal', options.goal);
       if (options.vehicle) argv.push('--vehicle', options.vehicle);
-      if (options.groundVoxel) argv.push('--ground-voxel', String(options.groundVoxel));
-      if (options.groundInlier) argv.push('--ground-inlier', String(options.groundInlier));
-      if (options.supportRadius) argv.push('--support-radius', String(options.supportRadius));
-      if (options.maxStep) argv.push('--max-step', String(options.maxStep));
       if (options.radius) argv.push('--min-turn-radius', String(options.radius));
       if (options.margin !== undefined && options.margin !== '') argv.push('--safety-margin', String(options.margin));
       if (options.planner) argv.push('--planner', options.planner);
       if (options.allowReverse) argv.push('--allow-reverse');
       if (options.noSmooth) argv.push('--no-smooth');
-      if (options.inflate) argv.push('--inflate');
       if (options.autoGoals) argv.push('--auto-goals');
       if (options.costmapOnly) argv.push('--costmap-only');
       for (const via of options.via || []) argv.push('--via', String(via));
@@ -330,15 +304,8 @@ class PcdNavigationService {
         this.emitLog({ onLog }, '复用已构建代价地图，正在检查车辆位姿并规划路径…\n');
         const result = await this.queueNavigation(current, 'plan', args);
         if (!result.ok) throw new Error(result.message || '原生规划请求失败');
-        const payload = current.exported.payload;
-        payload.result = result;
-        payload.path = result.points || [];
-        payload.meta.path_count = payload.path.length;
-        payload.meta.path_length = payload.path.reduce((sum, p, i, all) =>
-          sum + (i ? Math.hypot(p.x - all[i - 1].x, p.y - all[i - 1].y) : 0), 0);
         this.emitLog({ onLog }, `${result.message}；规划耗时 ${result.elapsed_ms ?? '未知'} ms（未重建地图）\n`);
-        return { ok: !!result.success, payload, stages: current.exported.stages,
-          exportDir: current.exportDir, reusedMap: true };
+        return { ok: !!result.success, reusedMap: true, planResult: result, exportDir: current.exportDir };
       } catch (error) {
         this.emitLog({ onLog }, `规划失败：${error.message}\n`);
         return { ok: false, log: error.message, reusedMap: true };
@@ -409,7 +376,7 @@ class PcdNavigationService {
           if (!this.isActiveViewer(viewer) || viewer.ready) return;
           viewer.ready = true;
           try {
-            const exported = readExport(exportDir);
+            const exported = readExport(exportDir, { includeStageClouds: false, compactLayers: true });
             viewer.exported = exported;
             viewer.payloadReady = true;
             if (fs.existsSync(path.join(exportDir, 'costmap.png'))) this.lastExport = exportDir;

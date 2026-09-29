@@ -2,18 +2,100 @@
   const api = globalThis.PcdNavMVC || (globalThis.PcdNavMVC = {});
   api.createView = ({ model, document = globalThis.document, window = globalThis.window } = {}) => {
     if (!model || !document) throw new Error('View需要Model和document');
+    const pipeline = globalThis.PcdNavPipeline;
+    if (!pipeline) throw new Error('缺少共享建图参数定义');
     const state = model.state;
     const $ = (id) => document.getElementById(id);
     const cvNav = $('cvNav'), ctxNav = cvNav.getContext('2d');
     const cvDbg = $('cvDbg');
     const handlers = {};
     const groundBackends = { local: '自实现局部平面', grid_map: 'grid_map 高程', csf: 'CSF 地面分离' };
-    const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'res', 'voxel', 'groundVoxel', 'groundInlier',
-      'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
-      'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution', 'csfThreshold',
-      'csfRigidness', 'csfIterations', 'stageSel'];
-    const settingCheckIds = ['reverse', 'smooth', 'showCompletion', 'csfSlopeSmoothing'];
-    const settingDetailIds = ['mapSettings', 'backendSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
+    const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'roi',
+      ...pipeline.fields.filter(field => field.type !== 'boolean').map(field => field.id)];
+    const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
+      ...pipeline.fields.filter(field => field.type === 'boolean').map(field => field.id)];
+    const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel'];
+    let cachedRaster = null;
+
+    function makePipelineControls() {
+      const root = $('pipelineSettings');
+      if (!root) return;
+      const fieldNodes = new Map();
+      for (const group of pipeline.groups) {
+        const details = document.createElement('details');
+        details.id = `pipeline-stage-${group.id}`;
+        details.className = 'pipeline-stage';
+        const summary = document.createElement('summary');
+        summary.textContent = group.title;
+        details.append(summary);
+        const body = document.createElement('div');
+        body.className = 'settings';
+        const description = document.createElement('div');
+        description.className = 'hint stage-description';
+        description.textContent = group.description;
+        body.append(description);
+        if (group.id === 'preprocess') {
+          const roiField = document.createElement('div');
+          roiField.className = 'pipeline-field';
+          roiField.innerHTML = '<label for="roi">局部范围（可选 xmin,ymin,xmax,ymax）</label><input id="roi" placeholder="留空处理整张离线地图" /><span class="field-hint">改变范围后需要重新构建地图。</span>';
+          body.append(roiField);
+        }
+        for (const field of pipeline.fields.filter(item => item.group === group.id)) {
+          const wrapper = document.createElement('div');
+          wrapper.className = field.type === 'boolean' ? 'pipeline-field pipeline-check' : 'pipeline-field';
+          wrapper.dataset.pipelineField = field.id;
+          if (field.backends) wrapper.dataset.backends = field.backends.join(',');
+          if (field.enabledBy) wrapper.dataset.enabledBy = field.enabledBy;
+          const input = document.createElement(field.type === 'select' ? 'select' : 'input');
+          input.id = field.id;
+          input.dataset.pipelineInput = field.id;
+          if (field.type === 'boolean') {
+            input.type = 'checkbox';
+            input.checked = !!field.default;
+          } else if (field.type === 'select') {
+            for (const [value, label] of field.choices) {
+              const option = document.createElement('option');
+              option.value = value;
+              option.textContent = label;
+              input.append(option);
+            }
+            input.value = field.default;
+          } else {
+            input.type = 'number';
+            input.value = String(field.default);
+            input.min = String(field.min ?? 0);
+            if (field.max !== undefined) input.max = String(field.max);
+            input.step = String(field.step ?? (field.integer ? 1 : 'any'));
+            input.inputMode = 'decimal';
+          }
+          const label = document.createElement('label');
+          label.htmlFor = field.id;
+          label.textContent = field.type === 'boolean' ? field.label : `${field.label}${field.unit ? `（${field.unit}）` : ''}`;
+          if (field.type === 'boolean') {
+            wrapper.append(input, label);
+          } else {
+            wrapper.append(label, input);
+          }
+          if (field.hint) {
+            const hint = document.createElement('span');
+            hint.className = 'field-hint';
+            hint.textContent = field.hint;
+            wrapper.append(hint);
+          }
+          const error = document.createElement('span');
+          error.className = 'field-error';
+          error.dataset.validationFor = field.id;
+          error.hidden = true;
+          wrapper.append(error);
+          (field.id === 'groundBackend' ? $('mapAlgorithm') : body).append(wrapper);
+          fieldNodes.set(field.id, { field, input, wrapper, error });
+        }
+        details.append(body);
+        root.append(details);
+      }
+      return fieldNodes;
+    }
+    const pipelineFieldNodes = makePipelineControls() || new Map();
 function fitCanvas(cv) {
   const rect = cv.getBoundingClientRect();
   cv.width = Math.max(1, Math.floor(rect.width * (window.devicePixelRatio || 1)));
@@ -228,12 +310,43 @@ function drawGroundCompletions(visible) {
   ctxNav.restore();
 }
 
+function mapRaster(visible) {
+  if (cachedRaster?.map === state.navView && cachedRaster.visible === visible) return cachedRaster.canvas;
+  const { rows, cols } = state.navView;
+  const imageCanvas = document.createElement('canvas');
+  imageCanvas.width = cols;
+  imageCanvas.height = rows;
+  const imageContext = imageCanvas.getContext('2d');
+  const image = imageContext.createImageData(cols, rows);
+  const baseRegion = state.navView.baseRegion || state.navView.region;
+  const inflated = state.navView.inflated || [];
+  for (let row = 0; row < rows; row++) {
+    for (let col = 0; col < cols; col++) {
+      const cell = row * cols + col;
+      const base = baseRegion[cell] ?? 5;
+      const layers = state.navView.layerMask?.[cell] ?? ((1 << base) | (inflated[cell] ? 1 << 4 : 0));
+      const region = visibleRegion(layers, visible);
+      const [red, green, blue] = region >= 0 ? regionColor(region) : [13, 16, 20];
+      const offset = ((rows - 1 - row) * cols + col) * 4;
+      image.data[offset] = red;
+      image.data[offset + 1] = green;
+      image.data[offset + 2] = blue;
+      image.data[offset + 3] = 255;
+    }
+  }
+  imageContext.putImageData(image, 0, 0);
+  cachedRaster = { map: state.navView, visible, canvas: imageCanvas };
+  return imageCanvas;
+}
+
 function drawNav() {
   updatePlanHint();
+  updateMapFreshness();
   ctxNav.setTransform(1, 0, 0, 1, 0, 0);
   ctxNav.fillStyle = '#0d1014';
   ctxNav.fillRect(0, 0, cvNav.width, cvNav.height);
   if (!state.navView) {
+    cachedRaster = null;
     ctxNav.save();
     ctxNav.fillStyle = '#9aafc4';
     ctxNav.font = `${14 * (window.devicePixelRatio || 1)}px "Microsoft YaHei", sans-serif`;
@@ -246,30 +359,11 @@ function drawNav() {
   }
   state.T = computeTransform();
   const { rows, cols, path } = state.navView;
-  const baseRegion = state.navView.baseRegion || state.navView.region;
-  const inflated = state.navView.inflated || [];
   const visible = regionMask();
-  const img = ctxNav.createImageData(cols, rows);
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      const cell = r * cols + c;
-      const base = baseRegion[cell] ?? 5;
-      const layers = state.navView.layerMask?.[cell] ?? ((1 << base) | (inflated[cell] ? 1 << 4 : 0));
-      const region = visibleRegion(layers, visible);
-      const [R, G, B] = region >= 0 ? regionColor(region) : [13, 16, 20];
-      const ir = rows - 1 - r;
-      const i = (ir * cols + c) * 4;
-      img.data[i] = R; img.data[i + 1] = G; img.data[i + 2] = B; img.data[i + 3] = 255;
-    }
-  }
-  const off = document.createElement('canvas');
-  off.width = cols;
-  off.height = rows;
-  off.getContext('2d').putImageData(img, 0, 0);
   const dw = cols * state.navView.meta.resolution * state.T.scale;
   const dh = rows * state.navView.meta.resolution * state.T.scale;
   ctxNav.imageSmoothingEnabled = false;
-  ctxNav.drawImage(off, state.T.ox, state.T.oy, dw, dh);
+  ctxNav.drawImage(mapRaster(visible), state.T.ox, state.T.oy, dw, dh);
   drawGroundCompletions(visible);
   if (path && path.length) {
     ctxNav.beginPath();
@@ -301,11 +395,105 @@ function settingsStatus(message, state = '') {
 function updateGroundBackendControls() {
   const backend = groundBackends[$('groundBackend').value] ? $('groundBackend').value : 'local';
   if ($('groundBackend').value !== backend) $('groundBackend').value = backend;
-  document.querySelectorAll('[data-ground-backend]').forEach((element) => {
-    element.hidden = element.dataset.groundBackend !== backend;
-  });
-  $('backendSettingsSummary').textContent = `当前后端参数 · ${groundBackends[backend]}`;
+  for (const { field, input, wrapper } of pipelineFieldNodes.values()) {
+    const backendVisible = !field.backends || field.backends.includes(backend);
+    const enabledBy = field.enabledBy ? pipelineFieldNodes.get(field.enabledBy)?.input.checked : true;
+    wrapper.hidden = !backendVisible;
+    input.disabled = !backendVisible || !enabledBy;
+  }
   updateNativeOutputAvailability();
+}
+
+function updateMapFreshness() {
+  const target = $('mapFreshness');
+  if (!target) return;
+  target.dataset.state = state.mapNeedsRebuild ? 'stale' : state.navView ? 'current' : 'empty';
+  target.textContent = state.nativeView ? '当前显示原生算法输出；不含车辆代价地图'
+    : state.mapNeedsRebuild ? '地图参数已变化 · 需要重新构建'
+      : state.navView ? '已建地图参数与当前设置一致' : '尚未构建代价地图';
+}
+
+function validatePipelineForm() {
+  let firstError = '';
+  for (const { field, input, error, wrapper } of pipelineFieldNodes.values()) {
+    if (wrapper.hidden) continue;
+    const value = field.type === 'boolean' ? input.checked : input.value;
+    const valid = pipeline.validateField(field, value);
+    input.setAttribute('aria-invalid', valid ? 'false' : 'true');
+    error.hidden = valid;
+    error.textContent = valid ? '' : `${field.label}格式或范围无效`;
+    wrapper.classList.toggle('invalid', !valid);
+    if (!valid && !firstError) firstError = error.textContent;
+  }
+  const classify = pipelineFieldNodes.get('groundClassify');
+  const inlier = pipelineFieldNodes.get('groundInlier');
+  if (!firstError && classify && inlier && Number(classify.input.value) > Number(inlier.input.value)) {
+    firstError = '近地分类容差不得大于近地审核 / 拟合容差';
+    classify.input.setAttribute('aria-invalid', 'true');
+    classify.error.hidden = false;
+    classify.error.textContent = firstError;
+    classify.wrapper.classList.add('invalid');
+  }
+  const status = $('pipelineValidation');
+  if (status) {
+    status.dataset.state = firstError ? 'error' : 'ready';
+    status.textContent = firstError || '参数格式有效；改动建图参数后需重新构建';
+  }
+  return firstError;
+}
+
+const stageLabels = {
+  load: '读取点云', roi: '范围裁切', voxel: '体素处理',
+  noise: '孤立点去噪', ground: '地面分离',
+  costmap: '代价网格', plan: '车辆规划',
+};
+function initializePipelineProgress() {
+  const list = $('pipelineProgress');
+  if (!list) return;
+  list.replaceChildren();
+  for (const [stage, label] of Object.entries(stageLabels)) {
+    const item = document.createElement('li');
+    item.id = `pipeline-progress-${stage}`;
+    item.dataset.stage = stage;
+    item.textContent = `${label} · 等待`;
+    list.append(item);
+  }
+}
+
+function clearPipelineProgress(message = '等待任务') {
+  const status = $('pipelineRunStatus');
+  if (status) status.textContent = message;
+  initializePipelineProgress();
+}
+
+function updatePipelineStage(record) {
+  const stage = record?.stage;
+  if (!record || !Object.hasOwn(stageLabels, stage)) return;
+  const item = $(`pipeline-progress-${stage}`);
+  if (!item) return;
+  const count = (value, kind) => Number.isFinite(value)
+    ? `${Number(value).toLocaleString()} ${kind === 'cells' ? '格' : ['waypoints', 'path_points'].includes(kind) ? '路径点' : '点'}` : '';
+  const counts = [count(record.input_count, record.input_kind), count(record.output_count, record.output_kind)]
+    .filter(Boolean).join(' → ');
+  const detail = stage === 'ground' && Number.isFinite(record.ground_points)
+    ? `地面 ${Number(record.ground_points).toLocaleString()} 点 · 非地面 ${Number(record.non_ground_points || 0).toLocaleString()} 点`
+    : stage === 'costmap' && Number.isFinite(record.free_cells)
+      ? `可行 ${Number(record.free_cells).toLocaleString()} · 未知 ${Number(record.unknown_cells || 0).toLocaleString()} · 占据 ${Number(record.occupied_cells || 0).toLocaleString()} 格`
+      : stage === 'plan' && typeof record.success === 'number' ? record.success ? '成功' : '失败' : '';
+  const timing = Number.isFinite(record.elapsed_ms) ? `${record.elapsed_ms.toFixed(0)} ms` : '耗时未知';
+  item.textContent = `${stageLabels[stage]} · ${record.skipped ? '跳过' : timing}${counts ? ` · ${counts}` : ''}${detail ? ` · ${detail}` : ''}`;
+  item.dataset.state = record.skipped ? 'skipped' : 'done';
+  const status = $('pipelineRunStatus');
+  if (status) status.textContent = `处理中：${stageLabels[stage]}（${timing}）`;
+  return stageLabels[stage];
+}
+
+function setPipelineStatus(message, stateName = '') {
+  const status = $('pipelineRunStatus');
+  if (status) {
+    status.textContent = message;
+    status.dataset.state = stateName;
+  }
 }
 
 function updateNativeOutputAvailability() {
@@ -424,6 +612,18 @@ function activatePanel(name) {
   if (name === 'dbg' && handlers.requestVtkView) handlers.requestVtkView();
   if (handlers.scheduleSettingsSave) handlers.scheduleSettingsSave();
 }
+function activateSidePanel(name) {
+  const panelName = name === 'pipeline' ? 'pipeline' : 'waypoints';
+  document.querySelectorAll('[data-side-panel]').forEach(button => {
+    const active = button.dataset.sidePanel === panelName;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', active ? 'true' : 'false');
+  });
+  document.querySelectorAll('.side-panel').forEach(panel => {
+    panel.hidden = panel.id !== `side-${panelName}`;
+  });
+  if (panelName === 'pipeline') validatePipelineForm();
+}
 function log(message) {
   $('log').textContent += message + '\\n';
   $('log').scrollTop = $('log').scrollHeight;
@@ -441,6 +641,8 @@ function applySettings(settings) {
   }
   if (settings.panel === 'nav' || settings.panel === 'dbg') activatePanel(settings.panel);
   updateGroundBackendControls();
+  validatePipelineForm();
+  updateMapFreshness();
 }
 
 function renderWaypointChecks(checks, roles) {
@@ -500,19 +702,13 @@ function showVtkFrame(frame) {
 
 
     function readForm() {
-      const valueIds = ['veh','radius','margin','planner','res','voxel','groundVoxel','groundInlier',
-        'groundClassify','noiseRadius','noiseNeighbors','supportRadius','obstacleGroundRadius','maxStep',
-        'groundBackend','gridClusterTolerance','gridMinClusterPoints','csfResolution','csfThreshold',
-        'csfRigidness','csfIterations','stageSel','roi'];
-      const checkIds = ['reverse','smooth','showCompletion','csfSlopeSmoothing'];
-      const values = Object.fromEntries(valueIds.map(id => [id, $(id).value]));
-      const checks = Object.fromEntries(checkIds.map(id => [id, $(id).checked]));
+      const values = Object.fromEntries(settingValueIds.map(id => [id, $(id)?.value ?? '']));
+      const checks = Object.fromEntries(settingCheckIds.map(id => [id, !!$(id)?.checked]));
       let regions = 0, overlays = 0, hasRegions = false, hasOverlays = false;
       document.querySelectorAll('[data-region]').forEach(input => { hasRegions = true; if (input.checked) regions |= 1 << Number(input.dataset.region); });
       document.querySelectorAll('[data-overlay]').forEach(input => { hasOverlays = true; if (input.checked) overlays |= Number(input.dataset.overlay); });
       const panel = document.querySelector('.tab.active')?.dataset.panel || 'nav';
-      const details = Object.fromEntries(['mapSettings','backendSettings','vehicleSettings','inspectSettings','logPanel']
-        .map(id => [id, !!$(id).open]));
+      const details = Object.fromEntries(settingDetailIds.map(id => [id, !!$(id)?.open]));
       return { values, checks, regionMask: hasRegions ? regions : 255, overlayMask: hasOverlays ? overlays : 27, panel, details };
     }
     function on(target, event, handler, options) {
@@ -522,6 +718,14 @@ function showVtkFrame(frame) {
     function start() {
       fitCanvas(cvNav);
       document.querySelectorAll('.tab').forEach(tab => { tab.onclick = () => activatePanel(tab.dataset.panel); });
+      document.querySelectorAll('[data-side-panel]').forEach(button => {
+        button.onclick = () => activateSidePanel(button.dataset.sidePanel);
+      });
+      activateSidePanel('waypoints');
+      initializePipelineProgress();
+      updateGroundBackendControls();
+      validatePipelineForm();
+      updateMapFreshness();
       window.addEventListener('resize', resizeAll);
       if (typeof ResizeObserver === 'function') {
         new ResizeObserver(resizeAll).observe(cvNav);
@@ -538,6 +742,8 @@ function showVtkFrame(frame) {
       updateGroundBackendControls, updateNativeOutputAvailability, updateNativeLayerControls,
       backendParameterSummary, updateBackendResult, updateNativeResult, settingsStatus, activatePanel,
       updateNativeStageControls, stageName, showVtkFrame,
+      updatePipelineStage, clearPipelineProgress, setPipelineStatus, updateMapFreshness,
+      validatePipelineForm, activateSidePanel,
       setHandlers: (next) => Object.assign(handlers, next),
     };
   };

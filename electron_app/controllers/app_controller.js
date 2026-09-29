@@ -6,21 +6,23 @@
     const state = model.state;
     const $ = view.get;
     const cvNav = view.cvNav, ctxNav = cvNav.getContext('2d'), cvDbg = view.cvDbg;
+    const pipeline = globalThis.PcdNavPipeline;
+    if (!pipeline) throw new Error('缺少共享建图参数定义');
     let checkTimer = null, settingsTimer = null, settingsLastSnapshot = '', settingsSaveTail = Promise.resolve();
     let settingsInitialized = null;
+    let pipelineLogBuffer = '', runSequence = 0, activePlanningElapsedMs = null;
 const groundBackends = {
   local: '自实现局部平面',
   grid_map: 'grid_map 高程',
   csf: 'CSF 地面分离',
 };
-const mapParameterIds = ['res', 'voxel', 'groundVoxel', 'groundInlier', 'groundClassify',
-  'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
-  'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution',
-  'csfThreshold', 'csfRigidness', 'csfIterations'];
-const mapCheckIds = ['csfSlopeSmoothing'];
-const settingValueIds = ['veh', 'radius', 'margin', 'planner', ...mapParameterIds, 'stageSel'];
-const settingCheckIds = ['reverse', 'smooth', 'showCompletion', 'csfSlopeSmoothing'];
-const settingDetailIds = ['mapSettings', 'backendSettings', 'vehicleSettings', 'inspectSettings', 'logPanel'];
+const mapParameterIds = pipeline.fields.filter(field => field.affectsMap && field.type !== 'boolean').map(field => field.id);
+const mapCheckIds = pipeline.fields.filter(field => field.affectsMap && field.type === 'boolean').map(field => field.id);
+const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel',
+  ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
+const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
+  ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
+const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel'];
 
 function collectSettings() {
   model.setFormSnapshot(view.readForm());
@@ -92,6 +94,7 @@ async function initializeSettings() {
     settingsStatus(`配置读取失败：${error.message || error}；当前可使用默认参数，未覆盖原配置`, 'error');
   } finally {
     controls.forEach(([element, disabled]) => { element.disabled = disabled; });
+    updateGroundBackendControls();
     $('btnDefaults').disabled = !state.settingsReady;
     resizeAll();
   }
@@ -185,6 +188,43 @@ function overlayMask() { return view.overlayMask(); }
 function updatePlanHint() { return view.updatePlanHint(); }
 function drawNav() { return view.drawNav(); }
 function drawDebug() { return view.drawDebug(); }
+
+function showPipelineLog(text) {
+  const logNode = $('log');
+  logNode.textContent += text;
+  logNode.scrollTop = logNode.scrollHeight;
+}
+
+function handlePipelineLogLine(line) {
+  const prefix = '@@PIPELINE_STAGE ';
+  if (!line.startsWith(prefix)) return false;
+  try {
+    const record = JSON.parse(line.slice(prefix.length));
+    if (record.stage === 'plan' && Number.isFinite(record.elapsed_ms)) activePlanningElapsedMs = record.elapsed_ms;
+    const label = view.updatePipelineStage(record);
+    if (label && state.running) $('statusNav').textContent = `处理中：${label} · 详细进度见“建图流程”`;
+  } catch (_) {
+    showPipelineLog('阶段进度记录无效，已跳过显示。\n');
+  }
+  return true;
+}
+
+function handlePipelineLog(text) {
+  const lines = (pipelineLogBuffer + String(text)).split(/\r?\n/);
+  pipelineLogBuffer = lines.pop();
+  const visible = [];
+  for (const line of lines) {
+    if (!handlePipelineLogLine(line)) visible.push(`${line}\n`);
+  }
+  if (visible.length) showPipelineLog(visible.join(''));
+}
+
+function flushPipelineLog() {
+  if (!pipelineLogBuffer) return;
+  const line = pipelineLogBuffer;
+  pipelineLogBuffer = '';
+  if (!handlePipelineLogLine(line)) showPipelineLog(line);
+}
 
 cvNav.addEventListener('click', (ev) => {
   if (state.navSuppressClick) { state.navSuppressClick = false; return; }
@@ -310,21 +350,31 @@ function mapParametersChanged() {
   model.markMapParametersChanged(!!state.navView);
   pathPointsChanged();
 }
-for (const id of ['roi', ...mapParameterIds]) {
-  $(id).addEventListener(id === 'groundBackend' ? 'change' : 'input', () => {
-    if (id === 'groundBackend') updateGroundBackendControls();
+for (const field of pipeline.fields) {
+  const id = field.id;
+  const event = field.type === 'boolean' || field.type === 'select' ? 'change' : 'input';
+  $(id).addEventListener(event, () => {
+    view.validatePipelineForm();
+    updateGroundBackendControls();
     mapParametersChanged();
   });
 }
-for (const id of mapCheckIds) $(id).addEventListener('change', mapParametersChanged);
-for (const id of ['margin', 'radius', 'planner', 'reverse', 'smooth']) {
+mapParameterIds.push('roi');
+$('roi').addEventListener('input', mapParametersChanged);
+for (const id of ['radius', 'planner', 'reverse', 'smooth']) {
   $(id).addEventListener(id === 'planner' || id === 'reverse' || id === 'smooth' ? 'change' : 'input', pathPointsChanged);
 }
+function marginChanged() {
+  if ($('inflate').checked) mapParametersChanged();
+  else pathPointsChanged();
+}
+$('margin').addEventListener('input', marginChanged);
 function vehicleParametersChanged() {
   const [, , height, headroom] = $('veh').value.split(',').map(Number);
   model.setWaypoints({ start: $('start').value, goal: $('goal').value,
     via: $('via').value, inspect: $('inspect').value });
-  model.markVehicleParametersChanged(height, headroom);
+  if ($('inflate').checked) model.markMapParametersChanged(!!state.navView);
+  else model.markVehicleParametersChanged(height, headroom);
   pathPointsChanged();
 }
 $('veh').addEventListener('input', vehicleParametersChanged);
@@ -404,7 +454,11 @@ function flushVtk() {
   Promise.resolve(bridge.vtkCommand(command))
     .then((frame) => { if (requestEpoch === state.vtkRequestEpoch) showVtkFrame(frame); })
     .catch((error) => {
-      if (requestEpoch === state.vtkRequestEpoch) $('stageInfo').textContent = `VTK 视图失败：${error.message || error}`;
+      if (requestEpoch === state.vtkRequestEpoch) {
+        const message = error.message || String(error);
+        $('stageInfo').textContent = `VTK 视图失败：${message}`;
+        log(`内嵌 VTK 视图失败：${message}。如果原生会话已关闭或请求超时，请重新构建代价地图后重试。`);
+      }
     })
     .finally(() => {
       state.vtkBusy = false;
@@ -444,8 +498,6 @@ function queueVtkWheel(delta) {
   state.vtkWheel = Math.max(-1000, Math.min(1000, state.vtkWheel + delta));
   scheduleVtk();
 }
-
-function drawDebug() { view.drawDebug(); }
 
 if (bridge && typeof bridge.onVtkFrame === 'function') {
   bridge.onVtkFrame(showVtkFrame);
@@ -515,11 +567,17 @@ async function run(useAuto = false, costmapOnly = false) {
   }
   const controls = [...document.querySelectorAll('button,input,select,textarea')]
     .map((element) => [element, element.disabled]);
+    const runId = ++runSequence;
+    activePlanningElapsedMs = null;
+  const clock = () => typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
+  const clickedAt = clock();
+  const mayReuseMap = !costmapOnly && !!state.navView && !state.mapNeedsRebuild;
+  view.clearPipelineProgress(costmapOnly ? '正在构建代价地图' : '正在运行规划');
   clearTimeout(checkTimer);
   model.setWaypoints({ start: $('start').value, goal: $('goal').value,
     via: $('via').value, inspect: $('inspect').value });
   model.beginTask();
-  requestVtkView();
+  if (!mayReuseMap) requestVtkView();
   drawNav();
   controls.forEach(([element]) => { element.disabled = true; });
   const actionButton = $(costmapOnly ? 'btnBuild' : useAuto ? 'btnAuto' : 'btnRun');
@@ -532,21 +590,26 @@ async function run(useAuto = false, costmapOnly = false) {
   try {
     const options = collectPipelineOptions(useAuto, costmapOnly);
     const r = await bridge.runPipeline(options);
-    if (!r.payload) log(r.log || '未生成结果');
+    if (!r.payload && !r.planResult) log(r.log || '未生成结果');
     if (!r.ok) $('logPanel').open = true;
-    if (r.payload) {
+    const isLightPlan = r.reusedMap === true && r.planResult && state.navView;
+    if (isLightPlan) {
+      model.setPlanResult(r.planResult, options.inspect);
+    } else if (r.payload) {
       model.setCostmapResult(r.payload, r.stages, options.inspect);
       updateNativeStageControls();
       updateNativeLayerControls();
       updateBackendResult(state.navView.meta);
-      // 原生 CLI 在导出前验证 inspect；即使规划失败，有结果也说明独立检查车体已建立。
+      state.T = computeTransform();
+    }
+    if (isLightPlan || r.payload) {
+      // 原生 CLI 在导出前验证路径点；复用规划只更新预检和路线，不替换整张地图。
       if (state.navView.result?.checks?.length) {
         const roles = useAuto ? ['自动起点', ...options.via.map((_, i) => `中间点 ${i + 1}`), '自动终点'] : waypointRoles(options);
         showWaypointChecks(state.navView.result.checks, roles);
-      }
-      state.T = computeTransform();
-      drawNav();
-      drawDebug();
+      } else drawNav();
+      // 复用规划只更新二维路径；原生侧会自行推送对应 VTK 路线帧，避免重建整幅三维场景。
+      if (!isLightPlan) drawDebug();
       const m = state.navView.meta;
       if (!useAuto && !costmapOnly) {
         const requested = [
@@ -583,20 +646,38 @@ async function run(useAuto = false, costmapOnly = false) {
         state.precheckMessage = preferenceStatus || '路径规划成功；修改点位后会清除旧路线并重新检查。';
       }
       log(`结果保存在 ${r.exportDir}`);
+      view.setPipelineStatus(costmapOnly ? '代价地图构建完成' : `规划完成：${state.navView.result.message}`, r.ok ? 'done' : 'error');
     } else {
       $('statusNav').textContent = `失败：${r.message || r.log || '未生成结果'}${state.navView ? '；保留地图，可调整路径点后重试' : ''}`;
+      view.setPipelineStatus(`任务失败：${r.message || r.log || '未生成结果'}`, 'error');
     }
   } catch (error) {
     log(`运行失败：${error.message}`);
     $('statusNav').textContent = `失败：${error.message}${state.navView ? '；保留地图，可调整路径点后重试' : ''}`;
     $('logPanel').open = true;
+    view.setPipelineStatus(`任务失败：${error.message}`, 'error');
   } finally {
+    flushPipelineLog();
     model.endTask();
     actionButton.textContent = actionLabel;
     controls.forEach(([element, disabled]) => { element.disabled = disabled; });
     updateNativeOutputAvailability();
     if (costmapOnly && state.navView && !state.mapNeedsRebuild) scheduleWaypointCheck();
     updatePlanHint();
+    view.updateMapFreshness();
+    const planningMs = costmapOnly ? null
+      : Number.isFinite(state.navView?.result?.elapsed_ms) ? state.navView.result.elapsed_ms
+        : Number.isFinite(activePlanningElapsedMs) ? activePlanningElapsedMs : null;
+    const statusBeforeTiming = $('statusNav').textContent;
+    const showRefreshTiming = () => {
+      if (runId !== runSequence) return;
+      const refreshMs = Math.max(0, clock() - clickedAt);
+      const timing = [`二维界面刷新 ${refreshMs.toFixed(0)} ms`];
+      if (planningMs !== null) timing.unshift(`规划算法 ${planningMs.toFixed(0)} ms`);
+      $('statusNav').textContent = `${statusBeforeTiming} | ${timing.join(' · ')}`;
+    };
+    if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(showRefreshTiming);
+    else setTimeout(showRefreshTiming, 0);
   }
 }
 
@@ -697,14 +778,13 @@ $('btnSave').onclick = async () => {
   } catch (error) { log(`保存失败：${error.message}`); }
 };
 bridge.onLog((text) => {
-  $('log').textContent += text;
-  $('log').scrollTop = $('log').scrollHeight;
+  handlePipelineLog(text);
 });
 $('logPanel').addEventListener('toggle', () => {
   if ($('logPanel').open) $('log').scrollTop = $('log').scrollHeight;
 });
 
-// 默认值直接取 HTML 初始控件，地图坐标、运行状态和相机不进入通用配置。
+// 默认值来自共享配置及常规导航控件；路径点、地图路径和ROI不持久化。
 updateGroundBackendControls();
 const settingsDefaults = collectSettings();
 for (const id of settingValueIds) $(id).addEventListener(
@@ -718,8 +798,10 @@ $('btnDefaults').onclick = () => {
     state.settingsReady = false;
   applySettings(settingsDefaults);
   state.settingsReady = true;
+  const inflationGeometryChanged = (previous.checks.inflate || settingsDefaults.checks.inflate) &&
+    previous.values.margin !== settingsDefaults.values.margin;
   if (mapParameterIds.some(id => previous.values[id] !== settingsDefaults.values[id]) ||
-      mapCheckIds.some(id => previous.checks[id] !== settingsDefaults.checks[id])) mapParametersChanged();
+      mapCheckIds.some(id => previous.checks[id] !== settingsDefaults.checks[id]) || inflationGeometryChanged) mapParametersChanged();
   else if (previous.values.veh !== settingsDefaults.values.veh) vehicleParametersChanged();
   else if (['radius', 'margin', 'planner'].some(id => previous.values[id] !== settingsDefaults.values[id]) ||
            ['reverse', 'smooth'].some(id => previous.checks[id] !== settingsDefaults.checks[id])) pathPointsChanged();

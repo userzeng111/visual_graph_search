@@ -1,5 +1,16 @@
 const fs = require('fs');
 const path = require('path');
+const pipeline = require('../pipeline_config');
+
+const stageFiles = Object.freeze({
+  raw: 'stage_raw.xyz', voxel: 'stage_voxel.xyz', filtered: 'stage_filtered.xyz',
+  rejected: 'stage_rejected.xyz', terrain: 'stage_terrain.xyz', ground: 'stage_ground.xyz',
+  candidates: 'stage_candidates.xyz', obstacles: 'stage_obstacles.xyz', relative: 'stage_relative.xyz',
+});
+
+function byteView(buffer) {
+  return new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+}
 
 function parseXyz(file, maxPoints = 120000) {
   if (!fs.existsSync(file)) return null;
@@ -14,7 +25,7 @@ function parseXyz(file, maxPoints = 120000) {
   return { xs, ys, zs };
 }
 
-function readExport(exportDir) {
+function readExport(exportDir, { includeStageClouds = true, compactLayers = false } = {}) {
   const meta = JSON.parse(fs.readFileSync(path.join(exportDir, 'meta.json'), 'utf8'));
   // 旧导出没有后端字段时保持兼容；自实现后端没有上游提交号，允许空版本号。
   if (meta.backend_id !== undefined) {
@@ -39,23 +50,24 @@ function readExport(exportDir) {
   meta.path_count = points.length;
   meta.path_length = points.reduce((sum, p, i) =>
     sum + (i ? Math.hypot(p.x - points[i - 1].x, p.y - points[i - 1].y) : 0), 0);
-  const region = fs.readFileSync(path.join(exportDir, 'region.raw'));
-  const baseRegion = fs.readFileSync(path.join(exportDir, 'base_region.raw'));
-  const lethal = fs.readFileSync(path.join(exportDir, 'lethal.raw'));
-  const inflated = fs.readFileSync(path.join(exportDir, 'inflated.raw'));
+  const bytes = compactLayers ? byteView : (buffer) => Array.from(buffer);
+  const region = bytes(fs.readFileSync(path.join(exportDir, 'region.raw')));
+  const baseRegion = bytes(fs.readFileSync(path.join(exportDir, 'base_region.raw')));
+  const lethal = bytes(fs.readFileSync(path.join(exportDir, 'lethal.raw')));
+  const inflated = bytes(fs.readFileSync(path.join(exportDir, 'inflated.raw')));
   const layerMaskPath = path.join(exportDir, 'layer_mask.raw');
-  const exportedLayerMask = fs.existsSync(layerMaskPath) ? fs.readFileSync(layerMaskPath) : null;
+  const exportedLayerMask = fs.existsSync(layerMaskPath) ? bytes(fs.readFileSync(layerMaskPath)) : null;
   const unclassifiedPath = path.join(exportDir, 'unclassified.raw');
-  const exportedUnclassified = fs.existsSync(unclassifiedPath) ? fs.readFileSync(unclassifiedPath) : null;
+  const exportedUnclassified = fs.existsSync(unclassifiedPath) ? bytes(fs.readFileSync(unclassifiedPath)) : null;
   const occupiedPath = path.join(exportDir, 'occupied.raw');
-  const exportedOccupied = fs.existsSync(occupiedPath) ? fs.readFileSync(occupiedPath) : null;
+  const exportedOccupied = fs.existsSync(occupiedPath) ? bytes(fs.readFileSync(occupiedPath)) : null;
   const ceilingKnownPath = path.join(exportDir, 'ceiling_known.raw');
-  const ceilingKnown = fs.existsSync(ceilingKnownPath) ? fs.readFileSync(ceilingKnownPath) : null;
+  const ceilingKnown = fs.existsSync(ceilingKnownPath) ? bytes(fs.readFileSync(ceilingKnownPath)) : null;
   const nonLowCeilingKnownPath = path.join(exportDir, 'non_low_ceiling_known.raw');
   const nonLowCeilingKnown = fs.existsSync(nonLowCeilingKnownPath)
-    ? fs.readFileSync(nonLowCeilingKnownPath) : null;
+    ? bytes(fs.readFileSync(nonLowCeilingKnownPath)) : null;
   const completionKindPath = path.join(exportDir, 'completion_kind.raw');
-  const completionKind = fs.existsSync(completionKindPath) ? fs.readFileSync(completionKindPath) : null;
+  const completionKind = fs.existsSync(completionKindPath) ? bytes(fs.readFileSync(completionKindPath)) : null;
   const completionPath = path.join(exportDir, 'ground_completion.json');
   const groundCompletions = fs.existsSync(completionPath)
     ? JSON.parse(fs.readFileSync(completionPath, 'utf8')) : [];
@@ -107,11 +119,13 @@ function readExport(exportDir) {
       }
     }
   }
-  const layerMask = exportedLayerMask || region.map((value) =>
-    value >= 0 && value <= 7 ? (1 << value) : (1 << 5));
-  const unclassified = exportedUnclassified || region.map(() => 0);
-  const occupied = exportedOccupied || region.map((_value, index) =>
-    unclassified[index] || (layerMask[index] & 0x8e) !== 0 ? 1 : 0);
+  const layerMask = exportedLayerMask || (compactLayers
+    ? Uint8Array.from(region, (value) => value >= 0 && value <= 7 ? (1 << value) : (1 << 5))
+    : region.map((value) => value >= 0 && value <= 7 ? (1 << value) : (1 << 5)));
+  const unclassified = exportedUnclassified || (compactLayers ? new Uint8Array(size) : region.map(() => 0));
+  const occupied = exportedOccupied || (compactLayers
+    ? Uint8Array.from(region, (_value, index) => unclassified[index] || (layerMask[index] & 0x8e) !== 0 ? 1 : 0)
+    : region.map((_value, index) => unclassified[index] || (layerMask[index] & 0x8e) !== 0 ? 1 : 0));
   for (let index = 0; index < size; ++index) {
     if (unclassified[index]) layerMask[index] = (layerMask[index] | 0x80) & ~0x20;
     else if (occupied[index]) layerMask[index] &= ~0x20;
@@ -122,30 +136,22 @@ function readExport(exportDir) {
       path: points,
       rows: meta.rows,
       cols: meta.cols,
-      region: Array.from(region),
-      baseRegion: Array.from(baseRegion),
-      lethal: Array.from(lethal),
-      inflated: Array.from(inflated),
-      layerMask: Array.from(layerMask),
-      unclassified: Array.from(unclassified),
-      occupied: Array.from(occupied),
-      ceilingKnown: ceilingKnown ? Array.from(ceilingKnown) : null,
-      nonLowCeilingKnown: nonLowCeilingKnown ? Array.from(nonLowCeilingKnown) : null,
-      completionKind: completionKind ? Array.from(completionKind) : null,
+      region,
+      baseRegion,
+      lethal,
+      inflated,
+      layerMask,
+      unclassified,
+      occupied,
+      ceilingKnown,
+      nonLowCeilingKnown,
+      completionKind,
       groundCompletions,
       result,
     },
-    stages: {
-      raw: parseXyz(path.join(exportDir, 'stage_raw.xyz')),
-      voxel: parseXyz(path.join(exportDir, 'stage_voxel.xyz')),
-      filtered: parseXyz(path.join(exportDir, 'stage_filtered.xyz')),
-      rejected: parseXyz(path.join(exportDir, 'stage_rejected.xyz')),
-      terrain: parseXyz(path.join(exportDir, 'stage_terrain.xyz')),
-      ground: parseXyz(path.join(exportDir, 'stage_ground.xyz')),
-      candidates: parseXyz(path.join(exportDir, 'stage_candidates.xyz')),
-      obstacles: parseXyz(path.join(exportDir, 'stage_obstacles.xyz')),
-      relative: parseXyz(path.join(exportDir, 'stage_relative.xyz')),
-    },
+    stages: includeStageClouds
+      ? Object.fromEntries(Object.entries(stageFiles).map(([name, file]) => [name, parseXyz(path.join(exportDir, file))]))
+      : Object.entries(stageFiles).filter(([, file]) => fs.existsSync(path.join(exportDir, file))).map(([name]) => name),
   };
 }
 
@@ -197,33 +203,10 @@ function mapSignature(options, { fsModule = fs, pathModule = path } = {}) {
   const pcd = pathModule.resolve(String(options.pcd || ''));
   let source = null;
   try { const stat = fsModule.statSync(pcd); source = [stat.size, stat.mtimeMs]; } catch (_) { /* CLI 将报告文件读取失败。 */ }
-  const backend = options.groundBackend === undefined ? 'local' : options.groundBackend;
-  if (!['local', 'grid_map', 'csf'].includes(backend)) throw new Error('未知地面后端');
-  const number = (key, fallback, minimum = 0, integer = false) => {
-    const raw = options[key];
-    const value = raw === undefined || raw === '' ? fallback : Number(raw);
-    if (!Number.isFinite(value) || value < minimum || (integer && !Number.isInteger(value))) {
-      throw new Error(`建图参数 ${key} 无效`);
-    }
-    return value;
-  };
-  const values = [
-    number('resolution', .2, .001), number('voxel', 0), number('groundVoxel', 6, .001),
-    number('groundInlier', .12, .001), number('groundClassify', .06, .001),
-    number('noiseRadius', .35, .001), number('noiseNeighbors', 3, 1, true),
-    number('supportRadius', .35), number('obstacleGroundRadius', 3, .001), number('maxStep', .2),
-    number('minInlierRatio', .5), number('minCoverageRatio', .2), number('groundClusterTolerance', .4, .001),
-    number('gridClusterTolerance', .15, .001), number('gridMinClusterPoints', 2, 1, true),
-    number('csfResolution', .5, .001), number('csfThreshold', .12, .001),
-    number('csfRigidness', 2, 1, true), number('csfIterations', 500, 1, true),
-  ];
-  if (options.csfSlopeSmoothing !== undefined && typeof options.csfSlopeSmoothing !== 'boolean') {
-    throw new Error('CSF 坡面后处理必须为布尔值');
-  }
-  return JSON.stringify([pcd.toLowerCase(), source, backend, values,
-    options.csfSlopeSmoothing !== false, String(options.roi || '').replace(/\s/g, ''),
-    height, headroom, !!options.terrainLimits, !!options.inflate, options.groundCompletion !== false,
-    options.inflate ? [length, width, Number(options.margin ?? .2)] : null]);
+  const values = pipeline.normalize(options);
+  return JSON.stringify([pcd.toLowerCase(), source, values,
+    String(options.roi || '').replace(/\s/g, ''), height, headroom,
+    values.inflate ? [length, width, Number(options.margin ?? .2)] : null]);
 }
 
 function navigationArguments(options, mode) {

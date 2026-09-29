@@ -28,7 +28,9 @@ cmake --build native_nav/build --config Release -j 8
 node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_nav/validation/session_check
 ```
 
-主窗口普通手动点位通过嵌入式 C++ 会话预检和规划，修改车高/顶部余量或建图参数才重建。未指定朝向允许离散方向检查，显式朝向不变；候选位姿可放置不代表整段可达。`path.json` 保存路径和逐点检查，`ceiling_known.raw` 区分未知、开放和有限顶部；原始地图导出在同会话规划中不重写。
+主窗口普通手动点位通过嵌入式 C++ 会话预检和规划，修改车高/顶部余量或建图参数才重建；开启膨胀时车长、车宽和安全余量变化也需重建。复用规划只返回路径与预检结果，界面保留地图和二维底图。未指定朝向允许离散方向检查，显式朝向不变；候选位姿可放置不代表整段可达。`path.json` 保存路径和逐点检查，`ceiling_known.raw` 区分未知、开放和有限顶部；原始地图导出在同会话规划中不重写。
+
+各定制后端经`preparePointCloud`共用ROI、体素和去噪实现，后续使用共同`CostmapAdapter`；没有跨构建中间点云缓存。主窗口四阶段参数支持独立处理开关，`meta.json.pipeline_parameters`保存实际值，`@@PIPELINE_STAGE`输出阶段计时与数量。原生算法输出仍绕过项目定制流程。详见[流程配置与性能验证](docs/20260929-规划显示性能与建图流程配置.md)。
 
 低障默认先避让，必要时才检查条件通行；新增 `non_low_ceiling_z` 与 `non_low_ceiling_known.raw` 保留独立净空证据，原分类和 `lethal` 不改。`path.json` 增加端点条件与路线实际低障通行标记，主窗口和内嵌VTK同步显示。C++及真实地图回归通过，用户已认可，已与MVC重构共同归档；策略、类职责及复现命令见[低障优先避让与条件通行](docs/20260928-低障优先避让与条件通行.md)。
 

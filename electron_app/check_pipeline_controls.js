@@ -19,6 +19,10 @@ const common = {
   minCoverageRatio: .15, groundClusterTolerance: .45, localSurfaceGrowthEnabled: false,
   minPointsPerCell: 2, maxStep: .15, terrainLimits: false, inflate: false,
   groundNormalizationEnabled: false, groundGhostRemovalEnabled: false, groundCompletion: false,
+  processingThreads: 2, postNoiseEnabled: false, postNoiseRadius: .3, postNoiseNeighbors: 4,
+  normalizeMaxCells: 3, normalizeMaxPoints: 10, normalizeMaxDepth: .1, normalizeMinNeighbors: 6,
+  ghostMaxCells: 3, ghostMaxPoints: 10, ghostMaxDepth: .15, ghostMinNeighbors: 5, ghostMeanNeighbors: 6,
+  completionMaxCells: 4, completionMaxSpan: .8,
   csfResolution: .4, csfThreshold: .2, csfRigidness: 3, csfIterations: 100, csfSlopeSmoothing: false,
 };
 const hash = file => crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex');
@@ -43,7 +47,8 @@ async function main() {
         }
         const stages = logs.join('').split(/\r?\n/).filter(line => line.startsWith('@@PIPELINE_STAGE '))
           .map(line => JSON.parse(line.slice('@@PIPELINE_STAGE '.length)));
-        for (const stage of ['load', 'roi', 'voxel', 'noise', 'ground', 'costmap', 'plan']) {
+        for (const stage of ['load', 'roi', 'voxel', 'noise', 'ground', 'post_noise',
+          'classification', 'normalization', 'ghost_removal', 'completion', 'costmap', 'plan']) {
           assert(stages.some(item => item.stage === stage && item.elapsed_ms >= 0), `缺少有效阶段计时：${stage}`);
         }
         const voxel = stages.find(stage => stage.stage === 'voxel');
@@ -52,6 +57,11 @@ async function main() {
         assert(voxel.output_count > 0 && voxel.output_count <= voxel.input_count);
         assert.equal(noise.skipped, true);
         assert.equal(noise.input_count, noise.output_count);
+        for (const name of ['post_noise', 'normalization', 'ghost_removal', 'completion']) {
+          assert.equal(stages.find(stage => stage.stage === name).skipped, true, `${name}关闭后仍执行`);
+        }
+        assert.equal(meta.post_noise_rejected_points, 0);
+        assert.equal(meta.non_ground_before_noise_points, meta.obstacle_points);
         const costmap = stages.find(stage => stage.stage === 'costmap');
         assert.equal(costmap.input_kind, 'points');
         assert.equal(costmap.output_kind, 'cells');

@@ -19,6 +19,10 @@ try {
       noiseNeighbors: '4', supportRadius: '0', obstacleGroundRadius: '4', maxStep: '0',
       groundBackend: 'csf', gridClusterTolerance: '.2', gridMinClusterPoints: '5',
       csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
+      processingThreads: '4', postNoiseRadius: '.4', postNoiseNeighbors: '5',
+      normalizeMaxCells: '3', normalizeMaxPoints: '10', normalizeMaxDepth: '.1', normalizeMinNeighbors: '6',
+      ghostMaxCells: '3', ghostMaxPoints: '10', ghostMaxDepth: '.15', ghostMinNeighbors: '5', ghostMeanNeighbors: '6',
+      completionMaxCells: '4', completionMaxSpan: '.8',
       planner: 'grid', stageSel: 'terrain', start: '1,2', roi: '0,0,1,1' },
     checks: { ...Object.fromEntries(pipeline.fields.filter(field => field.type === 'boolean')
       .map(field => [field.id, !field.default])),

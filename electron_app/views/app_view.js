@@ -34,6 +34,23 @@
         description.className = 'hint stage-description';
         description.textContent = group.description;
         body.append(description);
+        const refinementSections = new Map();
+        if (group.id === 'refinement') {
+          for (const [id, title] of [['normalization', '4.1 · 近地点归一'], ['ghost_removal', '4.2 · 疑似残影剔除'], ['completion', '4.3 · 封闭小孔补全']]) {
+            const section = document.createElement('fieldset');
+            section.className = 'refinement-section';
+            section.id = `refinement-${id}`;
+            const legend = document.createElement('legend');
+            legend.textContent = title;
+            section.append(legend);
+            const effective = document.createElement('div');
+            effective.id = `refinement-effective-${id}`;
+            effective.className = 'hint';
+            section.append(effective);
+            body.append(section);
+            refinementSections.set(id, section);
+          }
+        }
         if (group.id === 'preprocess') {
           const roiField = document.createElement('div');
           roiField.className = 'pipeline-field';
@@ -87,7 +104,7 @@
           error.dataset.validationFor = field.id;
           error.hidden = true;
           wrapper.append(error);
-          (field.id === 'groundBackend' ? $('mapAlgorithm') : body).append(wrapper);
+          (field.id === 'groundBackend' ? $('mapAlgorithm') : refinementSections.get(field.section) || body).append(wrapper);
           fieldNodes.set(field.id, { field, input, wrapper, error });
         }
         details.append(body);
@@ -402,6 +419,22 @@ function updateGroundBackendControls() {
     input.disabled = !backendVisible || !enabledBy;
   }
   updateNativeOutputAvailability();
+  updateRefinementEffective();
+}
+
+function updateRefinementEffective() {
+  const number = id => Number(pipelineFieldNodes.get(id)?.input.value);
+  const enabled = id => pipelineFieldNodes.get(id)?.input.checked;
+  const set = (stage, text) => { const target = $(`refinement-effective-${stage}`); if (target) target.textContent = text; };
+  const inlier = number('groundInlier'), classify = number('groundClassify');
+  const normalize = Math.min(inlier, number('normalizeMaxDepth'));
+  set('normalization', !enabled('groundNormalizationEnabled') ? '已关闭：保留原待定观测。'
+    : normalize <= classify ? `有效区间为空：最大向下残差 ${normalize} m ≤ 近地分类容差 ${classify} m，本步不会归一任何点。`
+      : `有效负残差区间：[-${normalize.toFixed(3)}, -${classify.toFixed(3)}) m。上限取拟合容差与本步深度的较小值；必须已有同一道路支撑且无低障/车体实体。`);
+  set('ghost_removal', !enabled('groundGhostRemovalEnabled') ? '已关闭：保留未归一的待定观测。'
+    : `有效向下深度 ≤ ${Math.min(number('maxStep'), inlier + classify, number('ghostMaxDepth')).toFixed(3)} m，取落差阈值、拟合+分类容差和本步上限的最小值；仅处理归一未通过的分量。`);
+  set('completion', !enabled('groundCompletion') ? '已关闭：不回收真实近地点，也不推断孔洞。'
+    : `共享约束：平面预测/真实残差 ≤ ${classify} m，法向点积 ≥ ${number('groundMinNormalZ')}，实测点回收半径 ${number('supportRadius')} m，实点参考地面搜索半径 ${number('obstacleGroundRadius')} m。须同一道路连通区域的同层地面完整包围、不触边、不含实体，并通过车辆净空；新增格不作后续支撑。`);
 }
 
 function updateMapFreshness() {
@@ -439,13 +472,16 @@ function validatePipelineForm() {
     status.dataset.state = firstError ? 'error' : 'ready';
     status.textContent = firstError || '参数格式有效；改动建图参数后需重新构建';
   }
+  updateRefinementEffective();
   return firstError;
 }
 
 const stageLabels = {
   load: '读取点云', roi: '范围裁切', voxel: '体素处理',
-  noise: '孤立点去噪', ground: '地面分离',
-  costmap: '代价网格', plan: '车辆规划',
+  noise: '分离前孤立点去噪', ground: '地面分离', post_noise: '非地面二次去噪',
+  classification: '网格初始分类', normalization: '4.1 近地点归一',
+  ghost_removal: '4.2 疑似残影剔除', completion: '4.3 封闭小孔补全',
+  costmap: '代价网格合计（含审核）', plan: '车辆规划',
 };
 function initializePipelineProgress() {
   const list = $('pipelineProgress');
@@ -475,11 +511,22 @@ function updatePipelineStage(record) {
     ? `${Number(value).toLocaleString()} ${kind === 'cells' ? '格' : ['waypoints', 'path_points'].includes(kind) ? '路径点' : '点'}` : '';
   const counts = [count(record.input_count, record.input_kind), count(record.output_count, record.output_kind)]
     .filter(Boolean).join(' → ');
-  const detail = stage === 'ground' && Number.isFinite(record.ground_points)
+  let detail = stage === 'ground' && Number.isFinite(record.ground_points)
     ? `地面 ${Number(record.ground_points).toLocaleString()} 点 · 非地面 ${Number(record.non_ground_points || 0).toLocaleString()} 点`
     : stage === 'costmap' && Number.isFinite(record.free_cells)
       ? `可行 ${Number(record.free_cells).toLocaleString()} · 未知 ${Number(record.unknown_cells || 0).toLocaleString()} · 占据 ${Number(record.occupied_cells || 0).toLocaleString()} 格`
       : stage === 'plan' && typeof record.success === 'number' ? record.success ? '成功' : '失败' : '';
+  if (stage === 'post_noise') detail = `剔除 ${Number(record.rejected_points || 0).toLocaleString()} 点；地面保持不变`;
+  if (['normalization', 'ghost_removal', 'completion'].includes(stage)) {
+    const reasons = { rejected_size: '规模超限', rejected_support: '无可靠同层支撑', rejected_height: '高度不符',
+      rejected_neighbours: '可靠邻居不足', rejected_neighbors: '可靠邻居不足', rejected_boundary: '边界/道路不符',
+      rejected_normal: '法向冲突', rejected_clearance: '净空不足', rejected_edge: '连接外边缘',
+      rejected_prediction: '预测不一致', rejected_reference: '回收来源不符', rejected_obstacle: '存在实体' };
+    const rejected = Object.entries(record).filter(([key, value]) => key.startsWith('rejected_') && Number(value) > 0)
+      .map(([key, value]) => `${reasons[key] || '其他约束未通过'} ${value}`).join('，');
+    const points = stage === 'completion' ? `核验真实观测 ${record.accepted_points || 0} 点` : `${record.accepted_points || 0} 点`;
+    detail = `候选 ${record.candidate_components || 0} 组 · 接受 ${record.accepted_components || 0} 组 / ${record.accepted_cells || 0} 格 / ${points}${rejected ? `；${rejected}` : ''}`;
+  }
   const timing = Number.isFinite(record.elapsed_ms) ? `${record.elapsed_ms.toFixed(0)} ms` : '耗时未知';
   item.textContent = `${stageLabels[stage]} · ${record.skipped ? '跳过' : timing}${counts ? ` · ${counts}` : ''}${detail ? ` · ${detail}` : ''}`;
   item.dataset.state = record.skipped ? 'skipped' : 'done';

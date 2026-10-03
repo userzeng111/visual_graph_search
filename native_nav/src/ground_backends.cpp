@@ -1,9 +1,11 @@
 #include "pcdnav/core.hpp"
+#include "pcdnav/parallel.hpp"
 
 #include <CSF.h>
 #include <grid_map_pcl/GridMapPclLoader.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -81,9 +83,16 @@ void terrainCellCenter(const TerrainRaster& terrain, int row, int col, double& x
 
 // 仅审核外部模型的局部连续支撑与方向；不调用或模拟本项目的 RANSAC 局部面。
 std::vector<uint8_t> supportedModelCells(const TerrainRaster& terrain,
-                                         const GroundOptions& options) {
+                                         const GroundOptions& options,
+                                         int requested_threads) {
   const std::size_t count = terrain.height.size();
   std::vector<uint8_t> accepted(count, 0);
+#ifdef _OPENMP
+  const int thread_count = processingThreadCount(requested_threads);
+#pragma omp parallel for schedule(static) num_threads(thread_count) if(thread_count > 1)
+#else
+  (void)requested_threads;
+#endif
   for (int row = 0; row < terrain.rows; ++row) {
     for (int col = 0; col < terrain.cols; ++col) {
       const int id = row * terrain.cols + col;
@@ -221,7 +230,8 @@ GroundResult extractGridMapGround(const CloudPtr& cloud, const PipelineOptions& 
     result.model_points->push_back(model);
     result.candidates->push_back(model);
   }
-  const std::vector<uint8_t> supported = supportedModelCells(terrain, options.ground);
+  const std::vector<uint8_t> supported = supportedModelCells(
+      terrain, options.ground, options.processing_threads);
   std::vector<uint8_t> lowest_cluster(cloud->size(), 0);
   for (std::size_t index = 0; index < cloud->size(); ++index) {
     const PointT& point = cloud->points[index];
@@ -348,6 +358,10 @@ GroundResult extractCsfGround(const CloudPtr& cloud, const PipelineOptions& opti
     result.model_points->push_back(PointT(static_cast<float>(x), static_cast<float>(y), static_cast<float>(z)));
   }
   auto& terrain = *result.terrain;
+#ifdef _OPENMP
+  const int thread_count = processingThreadCount(options.processing_threads);
+#pragma omp parallel for schedule(static) num_threads(thread_count) if(thread_count > 1)
+#endif
   for (int row = 0; row < terrain.rows; ++row) for (int col = 0; col < terrain.cols; ++col) {
     double x = 0.0, y = 0.0;
     terrainCellCenter(terrain, row, col, x, y);
@@ -357,7 +371,8 @@ GroundResult extractCsfGround(const CloudPtr& cloud, const PipelineOptions& opti
     terrain.height[static_cast<std::size_t>(row * terrain.cols + col)] = height;
   }
   result.candidates = result.model_points;
-  const std::vector<uint8_t> supported = supportedModelCells(terrain, options.ground);
+  const std::vector<uint8_t> supported = supportedModelCells(
+      terrain, options.ground, options.processing_threads);
   classifyFromNativeModel(cloud, result, csf_ground, supported, false, options.csf_threshold);
   return result;
 }
@@ -365,15 +380,28 @@ GroundResult extractCsfGround(const CloudPtr& cloud, const PipelineOptions& opti
 }  // namespace
 
 GroundResult extractGround(const CloudPtr& cloud, const PipelineOptions& options) {
+  using Clock = std::chrono::steady_clock;
+  (void)processingThreadCount(options.processing_threads);
+  const auto separation_started = Clock::now();
+  GroundResult result;
   if (options.ground_backend == "local") {
-    GroundResult result = fitLocalGround(cloud, options.ground);
+    result = fitLocalGround(cloud, options.ground, options.processing_threads);
     result.backend_id = "local";
     result.backend_label = "自实现局部平面";
-    return result;
+  } else if (options.ground_backend == "grid_map") {
+    result = extractGridMapGround(cloud, options);
+  } else if (options.ground_backend == "csf") {
+    result = extractCsfGround(cloud, options);
+  } else {
+    throw std::invalid_argument("未知地面后端：" + options.ground_backend);
   }
-  if (options.ground_backend == "grid_map") return extractGridMapGround(cloud, options);
-  if (options.ground_backend == "csf") return extractCsfGround(cloud, options);
-  throw std::invalid_argument("未知地面后端：" + options.ground_backend);
+  result.separation_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - separation_started).count();
+  const auto post_noise_started = Clock::now();
+  filterNonGroundPoints(result, options);
+  result.post_noise_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - post_noise_started).count();
+  return result;
 }
 
 }  // namespace pcdnav

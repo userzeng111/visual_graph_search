@@ -1562,6 +1562,20 @@ CompletionFixture completionFixture(const std::vector<std::array<int,2>>& holes)
   return fixture;
 }
 
+const PipelineStageRecord& refinementStage(const Costmap& map, const std::string& stage) {
+  const auto found = std::find_if(map.refinement_stages.begin(), map.refinement_stages.end(),
+      [&](const PipelineStageRecord& record) { return record.stage == stage; });
+  require(found != map.refinement_stages.end(), "缺少审核阶段记录：" + stage);
+  return *found;
+}
+
+std::size_t stageMetric(const PipelineStageRecord& record, const std::string& name) {
+  const auto found = std::find_if(record.metrics.begin(), record.metrics.end(),
+      [&](const auto& metric) { return metric.first == name; });
+  require(found != record.metrics.end(), "阶段记录缺少统计项：" + name);
+  return found->second;
+}
+
 void testNormalizationAndGhostRemovalSwitches() {
   auto normalized_cloud = makeCloud();
   GroundResult normalized_ground = supportedFlatGround(normalized_cloud, 6.0);
@@ -1574,12 +1588,32 @@ void testNormalizationAndGhostRemovalSwitches() {
   require(normalized.normalized_ground_points->size() == 3 &&
               normalized.removed_ghost_points->empty() && normalized.unclassified_points->empty(),
           "关闭残影移除后改变了独立的近地归一行为");
+  require(normalized.refinement_stages.size() == 4 &&
+              normalized.refinement_stages[0].stage == "classification" &&
+              normalized.refinement_stages[1].stage == "normalization" &&
+              normalized.refinement_stages[2].stage == "ghost_removal" &&
+              normalized.refinement_stages[3].stage == "completion",
+          "代价地图审核必须输出四个顺序明确的阶段记录");
+  const auto& normalize_stage = refinementStage(normalized, "normalization");
+  require(!normalize_stage.skipped && normalize_stage.input_kind == "points" &&
+              normalize_stage.output_kind == "points" && normalize_stage.input_count == 3 &&
+              normalize_stage.output_count == 3 && normalize_stage.elapsed_ms >= 0 &&
+              stageMetric(normalize_stage, "candidate_components") == 1 &&
+              stageMetric(normalize_stage, "accepted_components") == 1 &&
+              stageMetric(normalize_stage, "accepted_cells") == 1 &&
+              stageMetric(normalize_stage, "accepted_points") == 3,
+          "近地归一阶段的耗时、输入输出或通过数量不正确");
+  require(refinementStage(normalized, "ghost_removal").skipped,
+          "关闭残影开关时必须明确记录为跳过");
 
   options.enable_ground_normalization = false;
   const Costmap retained = buildLocalCostmap(normalized_cloud, normalized_ground, options);
   require(retained.normalized_ground_points->empty() && retained.removed_ghost_points->empty() &&
               retained.unclassified_points->size() == 3,
           "同时关闭归一和残影移除后，待定点没有按原始证据保留");
+  require(refinementStage(retained, "normalization").skipped &&
+              refinementStage(retained, "ghost_removal").skipped,
+          "关闭的审核阶段没有在结果中明确标记跳过");
 
   auto ghost_cloud = makeCloud();
   GroundResult ghost_ground = supportedFlatGround(ghost_cloud, 6.0);
@@ -1589,6 +1623,23 @@ void testNormalizationAndGhostRemovalSwitches() {
   require(removed.normalized_ground_points->empty() && removed.removed_ghost_points->size() == 1 &&
               removed.unclassified_points->empty(),
           "单独启用残影移除时没有移除严格审核通过的小残影");
+  const auto& ghost_stage = refinementStage(removed, "ghost_removal");
+  require(!ghost_stage.skipped && ghost_stage.input_count == 1 && ghost_stage.output_count == 1 &&
+              ghost_stage.elapsed_ms >= 0 && stageMetric(ghost_stage, "candidate_components") == 1 &&
+              stageMetric(ghost_stage, "accepted_components") == 1 &&
+              stageMetric(ghost_stage, "accepted_cells") == 1 &&
+              stageMetric(ghost_stage, "accepted_points") == 1 &&
+              refinementStage(removed, "normalization").skipped,
+          "残影阶段的通过数量或前序归一拒绝原因统计错误");
+
+  options.enable_ground_ghost_removal = false;
+  options.enable_ground_normalization = true;
+  options.normalize_max_depth = 0.05;
+  const Costmap tightened = buildLocalCostmap(normalized_cloud, normalized_ground, options);
+  require(tightened.normalized_ground_points->empty() &&
+              tightened.unclassified_points->size() == 3 &&
+              stageMetric(refinementStage(tightened, "normalization"), "rejected_height") == 1,
+          "收紧近地深度后不应归一越界观测，拒绝原因须唯一计数");
 }
 
 void testSmallHoleCompletionKeepsMeasuredEvidence() {
@@ -1600,9 +1651,20 @@ void testSmallHoleCompletionKeepsMeasuredEvidence() {
   addPoint(fixture.cloud,px,py,pz);addPoint(fixture.ground.obstacles,px,py,pz);
   fixture.options.enable_ground_completion = false;
   const auto baseline = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+  require(refinementStage(baseline, "completion").skipped,
+          "关闭补全时必须明确记录阶段已跳过");
   fixture.options.enable_ground_completion = true;
   const auto completed = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
   require(completed.ground_completions.size() == holes.size(), "可靠坡面围住的小孔未完成逐格审核");
+  const auto& completion_stage = refinementStage(completed, "completion");
+  require(!completion_stage.skipped && completion_stage.input_kind == "cells" &&
+              completion_stage.output_kind == "cells" && completion_stage.elapsed_ms >= 0 &&
+              stageMetric(completion_stage, "candidate_components") >= 1 &&
+              stageMetric(completion_stage, "accepted_components") == 1 &&
+              stageMetric(completion_stage, "accepted_cells") == holes.size() &&
+              stageMetric(completion_stage, "recovered_cells") == 1 &&
+              stageMetric(completion_stage, "inferred_cells") == holes.size() - 1,
+          "补全阶段没有区分真实点回收、无点推断和独立计数");
   int recovered = 0,inferred = 0;
   for (const auto& evidence : completed.ground_completions) {
     const int id = evidence.index;
@@ -1646,6 +1708,13 @@ void testSmallHoleCompletionKeepsMeasuredEvidence() {
               disabled.lethal == baseline.lethal && disabled.layer_mask == baseline.layer_mask &&
               disabled.ground_patch == baseline.ground_patch,
           "关闭补全开关后未恢复原始代价地图");
+
+  fixture.options.enable_ground_completion = true;
+  fixture.options.completion_max_cells = 3;
+  const auto restricted = buildLocalCostmap(fixture.cloud,fixture.ground,fixture.options);
+  require(restricted.ground_completions.empty() &&
+              stageMetric(refinementStage(restricted, "completion"), "rejected_size") >= 1,
+          "收紧最大补全格数后仍补全了超限孔洞，或拒绝原因统计不正确");
 }
 
 void testSmallHoleCompletionRejectsUnreliableRegions() {

@@ -1,4 +1,5 @@
 #include "pcdnav/core.hpp"
+#include "pcdnav/parallel.hpp"
 #include <filesystem>
 #include <fstream>
 #include <cstdint>
@@ -248,6 +249,21 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
       <<",\"noiseFilterEnabled\":"<<(options.enable_noise_filter?"true":"false")
       <<",\"noiseRadius\":"<<options.noise_radius
       <<",\"noiseNeighbors\":"<<options.noise_min_neighbors
+      <<",\"processingThreads\":"<<options.processing_threads
+      <<",\"postNoiseEnabled\":"<<(options.enable_post_noise_filter?"true":"false")
+      <<",\"postNoiseRadius\":"<<options.post_noise_radius
+      <<",\"postNoiseNeighbors\":"<<options.post_noise_min_neighbors
+      <<",\"normalizeMaxCells\":"<<options.normalize_max_cells
+      <<",\"normalizeMaxPoints\":"<<options.normalize_max_points
+      <<",\"normalizeMaxDepth\":"<<options.normalize_max_depth
+      <<",\"normalizeMinNeighbors\":"<<options.normalize_min_neighbors
+      <<",\"ghostMaxCells\":"<<options.ghost_max_cells
+      <<",\"ghostMaxPoints\":"<<options.ghost_max_points
+      <<",\"ghostMaxDepth\":"<<options.ghost_max_depth
+      <<",\"ghostMinNeighbors\":"<<options.ghost_min_neighbors
+      <<",\"ghostMeanNeighbors\":"<<options.ghost_mean_neighbors
+      <<",\"completionMaxCells\":"<<options.completion_max_cells
+      <<",\"completionMaxSpan\":"<<options.completion_max_span
       <<",\"groundVoxel\":"<<options.ground.voxel_xy
       <<",\"groundLowPercentile\":"<<options.ground.low_percentile
       <<",\"groundInlier\":"<<options.ground.inlier_threshold
@@ -279,6 +295,10 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
       <<",\"groundCompletion\":"<<(options.enable_ground_completion?"true":"false")<<'}'
       <<",\"low_layer_points\":"<<cloudSize(cm.low_points)<<",\"body_layer_points\":"<<cloudSize(cm.body_points)
      <<",\"high_layer_points\":"<<cloudSize(cm.high_points)<<",\"unclassified_layer_points\":"<<cloudSize(cm.unclassified_points)
+     <<",\"non_ground_before_noise_points\":"<<cloudSize(ground.obstacles_before_noise)
+     <<",\"post_noise_rejected_points\":"<<cloudSize(ground.post_noise_rejected)
+     <<",\"ground_separation_ms\":"<<ground.separation_ms<<",\"post_noise_ms\":"<<ground.post_noise_ms
+     <<",\"processing_threads\":"<<processingThreadCount(options.processing_threads)
      <<",\"normalized_ground_points\":"<<cloudSize(cm.normalized_ground_points)
      <<",\"removed_ghost_points\":"<<cloudSize(cm.removed_ghost_points)
      <<",\"occupied_cells\":"<<markedCells(cm.occupied)<<",\"pending_cells\":"<<markedCells(cm.unclassified)
@@ -352,6 +372,19 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     xyz(stages.filtered,dir/"stage_filtered.xyz");xyz(stages.rejected,dir/"stage_rejected.xyz");
     xyz(stages.candidates,dir/"stage_candidates.xyz");xyz(stages.ground,dir/"stage_ground.xyz");
     xyz(stages.obstacles,dir/"stage_obstacles.xyz");xyz(stages.relative,dir/"stage_relative.xyz");
+    xyz(ground.obstacles_before_noise,dir/"stage_obstacles_before_noise.xyz");
+    xyz(ground.post_noise_rejected,dir/"stage_post_noise_rejected.xyz");
+    auto audit=output(dir/"refinement_stages.json");audit<<'[';
+    for(size_t i=0;i<cm.refinement_stages.size();++i) {
+      const auto& record=cm.refinement_stages[i];if(i) audit<<',';
+      audit<<"{\"stage\":"<<quoted(record.stage)<<",\"elapsed_ms\":"<<record.elapsed_ms
+           <<",\"skipped\":"<<(record.skipped?"true":"false")
+           <<",\"input_count\":"<<record.input_count<<",\"output_count\":"<<record.output_count
+           <<",\"input_kind\":"<<quoted(record.input_kind)<<",\"output_kind\":"<<quoted(record.output_kind);
+      for(const auto& metric:record.metrics) audit<<','<<quoted(metric.first)<<':'<<metric.second;
+      audit<<'}';
+    }
+    audit<<']';
     xyz(ground.model_points,dir/"stage_model.xyz");
     xyz(cm.low_points,dir/"layer_low.xyz");xyz(cm.body_points,dir/"layer_body.xyz");
     xyz(cm.high_points,dir/"layer_high.xyz");xyz(cm.unclassified_points,dir/"layer_unclassified.xyz");

@@ -322,6 +322,7 @@ async function testPipelineProgressAndReusePatch() {
   context.window.pcdnav.runPipeline = async options => {
     calls.push(options);
     logSubscribers.forEach(callback => callback('@@PIPELINE_STAGE {"stage":"plan","elapsed_ms":2,"skipped":false,"input_count":2,"input_kind":"waypoints","output_count":2,"output_kind":"waypoints","success":1}\n'));
+    vtk.frames[0]({ image: 'data:image/png;base64,reused-route', sequence: 4, generation: 1 });
     return {
       ok: true, reusedMap: true, exportDir: 'C:\\Temp\\reuse',
       planResult: { success: true, message: '路径规划成功',
@@ -342,6 +343,14 @@ async function testPipelineProgressAndReusePatch() {
   assert(elements.get('pipeline-progress-ground').textContent.includes('地面 400 点 · 非地面 250 点'),
     '地面阶段应展示分类数量');
   assert(elements.get('pipelineRunStatus').textContent.includes('处理中：地面分离'), '阶段状态应即时更新');
+  for (const [field, section] of [['normalizeMaxCells', 'normalization'], ['ghostMaxDepth', 'ghost_removal'], ['completionMaxSpan', 'completion']]) {
+    assert.strictEqual(elements.get(field).parentElement.parentElement, elements.get(`refinement-${section}`), '审核参数必须归入独立步骤');
+  }
+  vm.runInContext(`__updatePipelineStage({stage:'post_noise',elapsed_ms:9,skipped:false,input_count:100,input_kind:'points',output_count:97,output_kind:'points',rejected_points:3})`, context);
+  assert(elements.get('pipeline-progress-post_noise').textContent.includes('剔除 3 点'), '二次去噪须显示剔除数量');
+  vm.runInContext(`__updatePipelineStage({stage:'normalization',elapsed_ms:2,skipped:false,candidate_components:4,accepted_components:1,accepted_cells:2,accepted_points:3,rejected_height:2,rejected_support:1})`, context);
+  assert(elements.get('pipeline-progress-normalization').textContent.includes('高度不符 2'), '审核失败原因必须可见');
+  assert(elements.get('pipeline-progress-normalization').textContent.includes('无可靠同层支撑 1'), '不能将不同拒绝原因混为已处理');
   vm.runInContext(`__updatePipelineStage({stage:'plan',elapsed_ms:3,skipped:false,input_count:2,input_kind:'waypoints',output_count:5,output_kind:'waypoints',success:1})`, context);
   assert(elements.get('pipeline-progress-plan').textContent.includes('路径点'), '路径阶段数量应显示为路径点');
 
@@ -366,6 +375,7 @@ async function testPipelineProgressAndReusePatch() {
   assert.equal(after.meta.path_count, 2, '轻量规划应只更新路径统计');
   assert.equal(after.path.length, 2, '轻量规划应写入新路径');
   assert.equal(vtk.commands.length, 0, '轻量规划不得重复请求全量VTK场景；路线帧由原生输出');
+  assert.equal(elements.get('cvDbg').src, 'data:image/png;base64,reused-route', '复用规划期间仍须显示原生推送的路线帧');
   assert(elements.get('statusNav').textContent.includes('规划算法 2 ms'),
     '全量结果缺少耗时时应回退使用 plan 阶段事件耗时');
   assert(elements.get('statusNav').textContent.includes('二维界面刷新'), '二维刷新耗时应与算法耗时分开显示');
@@ -493,6 +503,69 @@ async function testVtkLateCommandAcrossReset() {
     await new Promise(done => setImmediate(done));
     assert(elements.get('stageInfo').textContent.includes('当前会话真实故障'), '当前会话的错误必须正常显示');
   }
+}
+
+async function testVtkPausedDuringMapReplacement() {
+  const { context, elements } = rendererContext({ value: null });
+  loadRenderer(context);
+  const oldMap = {
+    rows: 1, cols: 1, baseRegion: [0], inflated: [0], path: [],
+    meta: { rows: 1, cols: 1, resolution: .2, origin_x: 0, origin_y: 0,
+      path_count: 0, path_length: 0, vehicle_height: 1.5, headroom: .5,
+      ground_z: [0], ceiling_z: [null], cost: [0] },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(oldMap)},stages:null,T:null}); mapNeedsRebuild=true;`, context);
+  elements.get('pcd').value = 'D:\\maps\\replacement.pcd';
+  const commands = [];
+  let rejectOldView, finishBuild;
+  context.window.pcdnav.vtkCommand = command => {
+    commands.push(command);
+    if (commands.length === 1) return new Promise((resolve, reject) => { rejectOldView = reject; });
+    return Promise.resolve({ image: 'data:image/png;base64,new-map', sequence: 1, generation: 2 });
+  };
+  context.window.pcdnav.runPipeline = () => new Promise(resolve => { finishBuild = resolve; });
+  vm.runInContext('__requestVtk()', context);
+  assert.equal(commands.length, 1, '建图前必须存在可失效的旧会话VTK请求');
+
+  const build = elements.get('btnBuild').onclick();
+  assert(vm.runInContext('__mapState().running', context), '构建期间必须标记任务运行中');
+  vm.runInContext('__requestVtk()', context);
+  elements.get('cvDbg').listeners.get('wheel')({ deltaY: 120, preventDefault() {} });
+  assert.equal(commands.length, 1, '地图替换期间不能向旧VTK会话发送命令');
+  assert(vm.runInContext('__mapState().vtkNeedView', context), '建图期间的视图刷新应等待新会话，而不是丢失');
+
+  rejectOldView(new Error('没有可用会话'));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, 1, '旧请求结束后也不能在建图期间调度VTK命令');
+  assert(!elements.get('log').textContent.includes('没有可用会话'), '旧会话晚到错误不得污染新地图状态');
+
+  const newMap = {
+    ...oldMap,
+    meta: { ...oldMap.meta },
+    result: { success: true, message: '代价地图构建完成', checks: [], failed_waypoint: -1, failed_segment: -1 },
+  };
+  finishBuild({ ok: true, exportDir: 'C:\\Temp\\replacement', stages: {}, payload: newMap });
+  await build;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(commands.length, 2, '建图结束后应只为新会话发送待处理的视图请求');
+  assert(commands[1].startsWith('view costmap '), '恢复调度时应请求新地图代价网格视图');
+  assert.equal(elements.get('cvDbg').src, 'data:image/png;base64,new-map', '新会话首帧应正常显示');
+  assert(!elements.get('log').textContent.includes('内嵌 VTK 视图失败'), '新地图构建期间不得记录旧会话VTK故障');
+
+  const failed = rendererContext({ value: null });
+  loadRenderer(failed.context);
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(oldMap)},stages:null,T:null}); mapNeedsRebuild=true;`, failed.context);
+  failed.elements.get('pcd').value = 'D:\\maps\\failed-replacement.pcd';
+  let finishFailedBuild;
+  failed.context.window.pcdnav.runPipeline = () => new Promise(resolve => { finishFailedBuild = resolve; });
+  const failedBuild = failed.elements.get('btnBuild').onclick();
+  vm.runInContext('__requestVtk()', failed.context);
+  assert(vm.runInContext('__mapState().vtkNeedView', failed.context), '失败构建期间也要保留待完成的尺寸刷新状态');
+  finishFailedBuild({ ok: false, message: '构建失败' });
+  await failedBuild;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(failed.vtk.commands.length, 0, '建图失败且旧会话可能已关闭时不得重发VTK视图请求');
+  assert(!failed.elements.get('log').textContent.includes('内嵌 VTK 视图失败'), '建图失败不得因旧会话失效而追加VTK错误');
 }
 
 async function testManualMapPicking() {
@@ -1035,6 +1108,7 @@ async function testSettingsReadFailure() {
   await testPipelineDependentControlsToggle();
   await testRendererNativeOutput();
   await testVtkLateCommandAcrossReset();
+  await testVtkPausedDuringMapReplacement();
   await testManualMapPicking();
   await testWaypointPrecheck();
   await testLowObstacleDiagnostics();

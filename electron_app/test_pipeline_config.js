@@ -9,6 +9,14 @@ assert.equal(defaults.voxel, 0);
 assert.equal(defaults.noiseFilterEnabled, true);
 assert.equal(defaults.groundCompletion, true);
 assert.equal(defaults.inflate, false);
+assert.equal(defaults.postNoiseEnabled, true);
+assert.equal(defaults.processingThreads, 0);
+assert.equal(defaults.normalizeMaxCells, 4);
+assert.equal(defaults.completionMaxSpan, 1);
+for (const bad of [{ processingThreads: 65 }, { processingThreads: -1 }, { postNoiseRadius: 0 },
+  { normalizeMaxCells: 5 }, { normalizeMaxPoints: 13 }, { ghostMaxDepth: .19 }, { completionMaxCells: 10 }]) {
+  assert.throws(() => config.normalize(bad), '新增参数不得越过已确认审核边界');
+}
 assert.equal(new Set(config.fields.map(field => field.id)).size, config.fields.length);
 assert.equal(new Set(config.fields.map(field => field.option)).size, config.fields.length);
 const options = config.toOptions({ values: { groundBackend: 'local', supportRadius: '0',
@@ -35,7 +43,7 @@ const service = new PcdNavigationService();
 for (const field of config.fields) {
   const original = { ...defaults, groundBackend: field.backends?.[0] || 'local' };
   const changed = { ...original, [field.option]: field.type === 'boolean' ? !field.default
-    : field.type === 'select' ? 'csf' : field.default + (field.step ?? (field.integer ? 1 : .01)) };
+    : field.type === 'select' ? 'csf' : field.default + (field.default === field.max ? -1 : 1) * (field.step ?? (field.integer ? 1 : .01)) };
   assert.notEqual(mapSignature(original), mapSignature(changed), `参数变化未使地图签名失效：${field.id}`);
   const actualArgs = service.buildArguments(changed, false, 'test-output', false, changed.groundBackend);
   const expectedArgs = config.cliArguments(changed);

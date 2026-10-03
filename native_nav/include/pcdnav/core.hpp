@@ -87,6 +87,8 @@ struct GroundResult {
   std::vector<LocalPlane> patches;
   CloudPtr candidates{new CloudT},ground{new CloudT},obstacles{new CloudT};
   CloudPtr relative{new CloudT}; // 非地面点，Z 为相对局部地面的高度
+  CloudPtr obstacles_before_noise{new CloudT},post_noise_rejected{new CloudT};
+  std::int64_t separation_ms=0,post_noise_ms=0;
   std::shared_ptr<TerrainRaster> terrain;
   CloudPtr model_points{new CloudT}; // 外部算法的高程/模拟面，地图绝对XYZ。
   std::string backend_id="local",backend_label="自实现局部平面",backend_revision;
@@ -104,7 +106,16 @@ struct GroundCompletion {
   double max_prediction_error=0,max_support_distance=0;
   bool clearance_inferred=true;
 };
+struct PipelineStageRecord {
+  std::string stage;
+  std::int64_t elapsed_ms=0;
+  bool skipped=false;
+  std::size_t input_count=0,output_count=0;
+  std::string input_kind="points",output_kind="points";
+  std::vector<std::pair<std::string,std::size_t>> metrics;
+};
 struct Costmap {
+  std::vector<PipelineStageRecord> refinement_stages;
   int rows=0,cols=0;
   double origin_x=0,origin_y=0,resolution=.2;
   std::vector<uint8_t> region,base_region,lethal,inflated,layer_mask,unclassified,occupied;
@@ -165,6 +176,17 @@ struct PipelineOptions {
   double voxel_size=0,resolution=.2,noise_radius=.35,obstacle_ground_radius=3.0;
   int min_points_per_cell=1,noise_min_neighbors=3;
   bool enable_noise_filter=true,enable_ground_normalization=true,enable_ground_ghost_removal=true;
+  // 分离后只在非地面点中查询邻居，保留地面支撑与原始地图范围。
+  bool enable_post_noise_filter=true;
+  double post_noise_radius=.35;
+  int post_noise_min_neighbors=3,processing_threads=0; // 0自动（最多8），1串行。
+  // 可收紧现行小分量审核门槛；同道路、无实体与车辆净空约束始终保留。
+  int normalize_max_cells=4,normalize_max_points=12,normalize_min_neighbors=5;
+  double normalize_max_depth=.12;
+  int ghost_max_cells=4,ghost_max_points=12,ghost_min_neighbors=4,ghost_mean_neighbors=5;
+  double ghost_max_depth=.18;
+  int completion_max_cells=9;
+  double completion_max_span=1;
   bool enable_inflation=false,enable_terrain_limits=false,enable_ground_completion=true;
   std::string ground_backend="local"; // local、grid_map、csf。
   double grid_cluster_tolerance=.15;
@@ -203,8 +225,10 @@ struct PlanResult {
 };
 CloudPtr loadPcd(const std::string& path);
 CloudPtr voxelDownsample(const CloudPtr& in,double leaf);
-CloudPtr removeIsolatedPoints(const CloudPtr& in,double radius,int min_neighbors,CloudPtr& rejected);
-GroundResult fitLocalGround(const CloudPtr& cloud,const GroundOptions& options);
+CloudPtr removeIsolatedPoints(const CloudPtr& in,double radius,int min_neighbors,CloudPtr& rejected,
+                             int threads=0,std::vector<int>* kept_indices=nullptr);
+void filterNonGroundPoints(GroundResult& ground,const PipelineOptions& options);
+GroundResult fitLocalGround(const CloudPtr& cloud,const GroundOptions& options,int threads=0);
 GroundResult extractGround(const CloudPtr& cloud,const PipelineOptions& options);
 class CostmapAdapter {
  public:
@@ -217,16 +241,11 @@ std::vector<PathPoint> planGridAStar(const Costmap& cm,double sx,double sy,doubl
 bool autoGoals(const Costmap& cm,const Vehicle& vehicle,PathPoint& start,PathPoint& goal);
 std::vector<WaypointCheck> checkWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
 PlanResult planWaypoints(const Costmap& cm,const Vehicle& vehicle,const std::vector<PathPoint>& waypoints,const PlannerOptions& options);
-struct PipelineStageRecord {
-  std::string stage;
-  std::int64_t elapsed_ms=0;
-  bool skipped=false;
-  std::size_t input_count=0,output_count=0;
-  std::string input_kind="points",output_kind="points";
-  std::vector<std::pair<std::string,std::size_t>> metrics;
-};
 using PipelineStageCallback=std::function<void(const PipelineStageRecord&)>;
-struct DebugStages { CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative; };
+struct DebugStages {
+  CloudPtr raw,voxel,filtered,rejected,candidates,ground,obstacles,relative;
+  CloudPtr obstacles_before_noise,post_noise_rejected;
+};
 DebugStages preparePointCloud(const CloudPtr& input,const PipelineOptions& options,
                               const std::vector<double>& roi={},
                               const PipelineStageCallback& on_stage={});

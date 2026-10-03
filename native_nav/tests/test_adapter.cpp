@@ -114,6 +114,8 @@ void checkNativeBackends() {
   for(double dz : {.2,1.,3.}) add(cloud,17.03,2.93,slope(17.03,2.93)+dz);
   for(const std::string backend : {"grid_map","csf"}) {
     PipelineOptions options;options.ground_backend=backend;
+    // 此用例用每层单点验证原始多高度分类，显式关闭新增去噪；滤波保留规则由noise测试覆盖。
+    options.enable_post_noise_filter=false;
     options.grid_min_cluster_points=3;
     const auto ground=extractGround(cloud,options);
     require(ground.backend_id==backend && ground.backend_revision.size()==40,"未使用可追溯开源后端");

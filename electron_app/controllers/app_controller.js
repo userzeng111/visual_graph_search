@@ -415,12 +415,13 @@ function clearVtk() {
   state.vtkDirect = null;
   state.vtkDrag = null;
   state.vtkWheel = 0;
+  state.vtkPointer = null;
   state.vtkFrameSequence = -1;
   view.clearVtkImage();
 }
 
 function scheduleVtk() {
-  if (!hasVtkSession() || !canVtk() || state.vtkScheduled || state.vtkBusy) return;
+  if (state.running || !hasVtkSession() || !canVtk() || state.vtkScheduled || state.vtkBusy) return;
   if (typeof window.requestAnimationFrame === 'function') {
     state.vtkScheduled = true;
     window.requestAnimationFrame(() => { state.vtkScheduled = false; flushVtk(); });
@@ -431,7 +432,7 @@ function scheduleVtk() {
 
 function flushVtk() {
   state.vtkScheduled = false;
-  if (!hasVtkSession() || !canVtk() || state.vtkBusy) return;
+  if (state.running || !hasVtkSession() || !canVtk() || state.vtkBusy) return;
   let command = state.vtkDirect;
   state.vtkDirect = null;
   if (!command && state.vtkNeedView) {
@@ -480,13 +481,13 @@ function requestVtkView() {
 }
 
 function sendVtk(command) {
-  if (!hasVtkSession() || !canVtk()) return;
+  if (state.running || !hasVtkSession() || !canVtk()) return;
   state.vtkDirect = command;
   scheduleVtk();
 }
 
 function queueVtkDrag(mode, dx, dy) {
-  if (!Number.isFinite(dx) || !Number.isFinite(dy) || (!dx && !dy)) return;
+  if (state.running || !Number.isFinite(dx) || !Number.isFinite(dy) || (!dx && !dy)) return;
   if (!state.vtkDrag || state.vtkDrag.mode !== mode) state.vtkDrag = { mode, dx: 0, dy: 0 };
   state.vtkDrag.dx = Math.max(-1000, Math.min(1000, state.vtkDrag.dx + dx));
   state.vtkDrag.dy = Math.max(-1000, Math.min(1000, state.vtkDrag.dy + dy));
@@ -494,7 +495,7 @@ function queueVtkDrag(mode, dx, dy) {
 }
 
 function queueVtkWheel(delta) {
-  if (!Number.isFinite(delta) || !delta) return;
+  if (state.running || !Number.isFinite(delta) || !delta) return;
   state.vtkWheel = Math.max(-1000, Math.min(1000, state.vtkWheel + delta));
   scheduleVtk();
 }
@@ -567,17 +568,18 @@ async function run(useAuto = false, costmapOnly = false) {
   }
   const controls = [...document.querySelectorAll('button,input,select,textarea')]
     .map((element) => [element, element.disabled]);
-    const runId = ++runSequence;
+  const runId = ++runSequence;
     activePlanningElapsedMs = null;
   const clock = () => typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
   const clickedAt = clock();
   const mayReuseMap = !costmapOnly && !!state.navView && !state.mapNeedsRebuild;
+  let replacementReady = false;
   view.clearPipelineProgress(costmapOnly ? '正在构建代价地图' : '正在运行规划');
   clearTimeout(checkTimer);
   model.setWaypoints({ start: $('start').value, goal: $('goal').value,
     via: $('via').value, inspect: $('inspect').value });
   model.beginTask();
-  if (!mayReuseMap) requestVtkView();
+  if (!mayReuseMap) clearVtk();
   drawNav();
   controls.forEach(([element]) => { element.disabled = true; });
   const actionButton = $(costmapOnly ? 'btnBuild' : useAuto ? 'btnAuto' : 'btnRun');
@@ -597,6 +599,7 @@ async function run(useAuto = false, costmapOnly = false) {
       model.setPlanResult(r.planResult, options.inspect);
     } else if (r.payload) {
       model.setCostmapResult(r.payload, r.stages, options.inspect);
+      replacementReady = true;
       updateNativeStageControls();
       updateNativeLayerControls();
       updateBackendResult(state.navView.meta);
@@ -659,6 +662,11 @@ async function run(useAuto = false, costmapOnly = false) {
   } finally {
     flushPipelineLog();
     model.endTask();
+    if (!mayReuseMap) {
+      if (replacementReady) requestVtkView();
+      else state.vtkNeedView = false;
+    }
+    scheduleVtk();
     actionButton.textContent = actionLabel;
     controls.forEach(([element, disabled]) => { element.disabled = disabled; });
     updateNativeOutputAvailability();
@@ -736,6 +744,7 @@ async function runNativeOutput() {
     log(`原生算法输出失败：${error.message || error}`);
   } finally {
     model.endTask();
+    scheduleVtk();
     button.textContent = label;
     controls.forEach(([element, disabled]) => { element.disabled = disabled; });
     updateNativeOutputAvailability();

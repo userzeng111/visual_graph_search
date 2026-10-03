@@ -1,7 +1,7 @@
 #include "pcdnav/core.hpp"
+#include "pcdnav/parallel.hpp"
 
 #include <pcl/filters/filter.h>
-#include <pcl/filters/radius_outlier_removal.h>
 #include <pcl/filters/voxel_grid.h>
 #include <pcl/io/pcd_io.h>
 #include <pcl/search/kdtree.h>
@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -20,6 +21,10 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+#ifdef _OPENMP
+#include <omp.h>
+#endif
 
 namespace pcdnav {
 namespace {
@@ -858,28 +863,144 @@ CloudPtr voxelDownsample(const CloudPtr& in, double leaf) {
 }
 
 CloudPtr removeIsolatedPoints(const CloudPtr& in, double radius, int min_neighbors,
-                              CloudPtr& rejected) {
+                              CloudPtr& rejected, int threads,
+                              std::vector<int>* kept_indices) {
   if (!std::isfinite(radius) || radius <= 0.0 || min_neighbors < 1) {
     throw std::invalid_argument("孤立点滤波参数无效");
   }
+  const int thread_count = processingThreadCount(threads);
   rejected = makeCloud();
+  if (kept_indices) kept_indices->clear();
   if (!in || in->empty()) return makeCloud();
+
+  if (in->size() > static_cast<std::size_t>(std::numeric_limits<int>::max())) {
+    throw std::length_error("点云超过 PCL 整数索引范围");
+  }
+  std::size_t finite_count = 0;
+  for (const auto& point : in->points) {
+    if (std::isfinite(point.x) && std::isfinite(point.y) &&
+        std::isfinite(point.z)) ++finite_count;
+  }
+
   auto filtered = makeCloud();
-  pcl::RadiusOutlierRemoval<PointT> filter(true);
-  filter.setInputCloud(in);
-  filter.setRadiusSearch(radius);
-  filter.setMinNeighborsInRadius(min_neighbors);
-  filter.filter(*filtered);
-  const auto removed = filter.getRemovedIndices();
-  rejected->reserve(removed ? removed->size() : 0U);
-  if (removed) {
-    for (int index : *removed) {
-      if (index >= 0 && static_cast<std::size_t>(index) < in->size()) {
-        rejected->push_back(in->points[static_cast<std::size_t>(index)]);
+  filtered->reserve(finite_count);
+  rejected->reserve(finite_count);
+  if (kept_indices) kept_indices->reserve(finite_count);
+  if (finite_count == 0) return filtered;
+
+  // PCL ROR 要求 min_neighbors 个其他点，K 查询还包含查询点本身。
+  const std::size_t required = static_cast<std::size_t>(min_neighbors) + 1U;
+  std::vector<std::uint8_t> keep(in->size(), 0);
+  if (required <= finite_count) {
+    pcl::search::KdTree<PointT>::Ptr tree(new pcl::search::KdTree<PointT>(false));
+    tree->setInputCloud(in);
+    const double radius_squared = radius * radius;
+    const bool dense = in->is_dense;
+    const auto query = [&](std::size_t index, std::vector<int>& neighbours,
+                           std::vector<float>& squared_distances) {
+      const PointT& point = in->points[index];
+      if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+          !std::isfinite(point.z)) return;
+      if (dense) {
+        const int found = tree->nearestKSearch(
+            point, static_cast<int>(required), neighbours, squared_distances);
+        keep[index] = found >= static_cast<int>(required) &&
+                              static_cast<double>(squared_distances[required - 1U]) <=
+                                  radius_squared
+                          ? 1
+                          : 0;
+      } else {
+        // 与 PCL ROR 非 dense 分支相同，交给 radiusSearch 处理半径边界精度。
+        const int found = tree->radiusSearch(
+            point, radius, neighbours, squared_distances,
+            static_cast<unsigned int>(required));
+        keep[index] = found >= static_cast<int>(required) ? 1 : 0;
+      }
+    };
+
+    std::vector<std::vector<int>> neighbours_by_thread;
+    std::vector<std::vector<float>> distances_by_thread;
+    neighbours_by_thread.reserve(static_cast<std::size_t>(thread_count));
+    distances_by_thread.reserve(static_cast<std::size_t>(thread_count));
+    for (int thread = 0; thread < thread_count; ++thread) {
+      neighbours_by_thread.emplace_back(required);
+      distances_by_thread.emplace_back(required);
+    }
+    std::vector<std::exception_ptr> query_errors(
+        static_cast<std::size_t>(thread_count));
+#ifdef _OPENMP
+#pragma omp parallel num_threads(thread_count)
+    {
+      const std::size_t thread = static_cast<std::size_t>(omp_get_thread_num());
+#pragma omp for schedule(static)
+      for (std::int64_t index = 0;
+           index < static_cast<std::int64_t>(in->size()); ++index) {
+        if (query_errors[thread]) continue;
+        try {
+          query(static_cast<std::size_t>(index), neighbours_by_thread[thread],
+                distances_by_thread[thread]);
+        } catch (...) {
+          query_errors[thread] = std::current_exception();
+        }
       }
     }
+#else
+    (void)thread_count;
+    for (std::size_t index = 0; index < in->size(); ++index) {
+      query(index, neighbours_by_thread[0], distances_by_thread[0]);
+    }
+#endif
+    for (const auto& error : query_errors) {
+      if (error) std::rethrow_exception(error);
+    }
   }
+
+  // 稳定压缩保持点序；非有限点已在上游 load 阶段剔除，这里防止异常输入污染搜索树。
+  for (std::size_t index = 0; index < in->size(); ++index) {
+    const auto& point = in->points[index];
+    if (!std::isfinite(point.x) || !std::isfinite(point.y) ||
+        !std::isfinite(point.z)) continue;
+    if (keep[index] != 0) {
+      filtered->push_back(point);
+      if (kept_indices) kept_indices->push_back(static_cast<int>(index));
+    } else {
+      rejected->push_back(point);
+    }
+  }
+  filtered->is_dense = true;
+  rejected->is_dense = true;
   return filtered;
+}
+
+void filterNonGroundPoints(GroundResult& ground,
+                           const PipelineOptions& options) {
+  if (!ground.obstacles) ground.obstacles = makeCloud();
+  ground.obstacles_before_noise = ground.obstacles;
+  ground.post_noise_rejected = makeCloud();
+  if (!options.enable_post_noise_filter || ground.obstacles->empty()) {
+    ground.post_noise_ms = 0;
+    return;
+  }
+  if (!ground.relative || ground.relative->size() != ground.obstacles->size()) {
+    throw std::runtime_error("非地面点与相对高度数据未按原顺序对齐");
+  }
+
+  const auto started = std::chrono::steady_clock::now();
+  std::vector<int> kept_indices;
+  ground.obstacles = removeIsolatedPoints(
+      ground.obstacles, options.post_noise_radius,
+      options.post_noise_min_neighbors, ground.post_noise_rejected,
+      options.processing_threads, &kept_indices);
+  auto filtered_relative = makeCloud();
+  filtered_relative->reserve(kept_indices.size());
+  filtered_relative->is_dense = ground.relative->is_dense;
+  for (const int index : kept_indices) {
+    filtered_relative->push_back(
+        ground.relative->points[static_cast<std::size_t>(index)]);
+  }
+  ground.relative = std::move(filtered_relative);
+  ground.post_noise_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now() - started).count();
 }
 
 DebugStages preparePointCloud(const CloudPtr& input, const PipelineOptions& options,
@@ -938,7 +1059,8 @@ DebugStages preparePointCloud(const CloudPtr& input, const PipelineOptions& opti
   const std::size_t noise_input = stages.voxel->size();
   if (options.enable_noise_filter) {
     stages.filtered = removeIsolatedPoints(stages.voxel, options.noise_radius,
-                                            options.noise_min_neighbors, stages.rejected);
+                                            options.noise_min_neighbors, stages.rejected,
+                                            options.processing_threads);
   } else {
     stages.filtered = stages.voxel;
     stages.rejected = makeCloud();
@@ -948,7 +1070,9 @@ DebugStages preparePointCloud(const CloudPtr& input, const PipelineOptions& opti
   return stages;
 }
 
-GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options) {
+GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options,
+                            int threads) {
+  const int thread_count = processingThreadCount(threads);
   if (!std::isfinite(options.voxel_xy) || options.voxel_xy <= 0.0 ||
       !std::isfinite(options.inlier_threshold) || options.inlier_threshold <= 0.0 ||
       !std::isfinite(options.classification_threshold) ||
@@ -998,7 +1122,7 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
       std::min(0.05, std::max(0.01, options.inlier_threshold * 0.5)));
   const auto selectPlane = [&](const LocalPlane& patch, const std::vector<int>& ids,
                                BucketKey key, double attempt_percentile,
-                               const CloudPtr& candidate_output,
+                               std::vector<int>* candidate_output,
                                std::vector<int>& selected_inliers) {
     std::vector<float> heights;
     heights.reserve(ids.size());
@@ -1015,9 +1139,8 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
       if (point.z <= threshold) low_candidates.push_back(id);
     }
     if (candidate_output) {
-      for (int id : low_candidates) {
-        candidate_output->push_back(cloud->points[static_cast<std::size_t>(id)]);
-      }
+      candidate_output->insert(candidate_output->end(), low_candidates.begin(),
+                               low_candidates.end());
     }
     Plane selected;
     selected_inliers.clear();
@@ -1049,28 +1172,50 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
     return selected;
   };
 
-  std::vector<const std::vector<int>*> ids_by_patch;
-  ids_by_patch.reserve(keys.size());
-  std::vector<std::vector<int>> inliers_by_patch;
-  inliers_by_patch.reserve(keys.size());
-
-  for (BucketKey key : keys) {
-    const auto bucket_it = buckets.find(key);
-    const auto& ids = bucket_it->second;
-    const int bx = static_cast<int>(static_cast<std::uint32_t>(key));
-    const int by = static_cast<int>(key >> 32U);
-    LocalPlane patch;
-    patch.x = bounds.min_x + static_cast<double>(bx) * options.voxel_xy;
-    patch.y = bounds.min_y + static_cast<double>(by) * options.voxel_xy;
-    patch.size = options.voxel_xy;
-    patch.points = static_cast<int>(ids.size());
-    std::vector<int> inliers;
-    // 调试阶段保留首次（用户配置）低位候选；初次成功块的处理完全不变。
-    patch.plane = selectPlane(patch, ids, key, percentile, result.candidates, inliers);
-    patch.inliers = static_cast<int>(inliers.size());
-    result.patches.push_back(patch);
-    ids_by_patch.push_back(&ids);
-    inliers_by_patch.push_back(std::move(inliers));
+  std::vector<const std::vector<int>*> ids_by_patch(keys.size(), nullptr);
+  std::vector<std::vector<int>> inliers_by_patch(keys.size());
+  std::vector<std::vector<int>> candidate_ids_by_patch(keys.size());
+  result.patches.resize(keys.size());
+  std::vector<std::exception_ptr> fit_errors(keys.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) num_threads(thread_count) if(thread_count > 1)
+#endif
+  for (long long patch_index_raw = 0;
+       patch_index_raw < static_cast<long long>(keys.size()); ++patch_index_raw) {
+    const std::size_t patch_id = static_cast<std::size_t>(patch_index_raw);
+    try {
+      const BucketKey key = keys[patch_id];
+      const auto bucket_it = buckets.find(key);
+      const auto& ids = bucket_it->second;
+      const int bx = static_cast<int>(static_cast<std::uint32_t>(key));
+      const int by = static_cast<int>(key >> 32U);
+      LocalPlane patch;
+      patch.x = bounds.min_x + static_cast<double>(bx) * options.voxel_xy;
+      patch.y = bounds.min_y + static_cast<double>(by) * options.voxel_xy;
+      patch.size = options.voxel_xy;
+      patch.points = static_cast<int>(ids.size());
+      // 调试候选按 patch 暂存，稍后按排序后的 key 合并，保持输出稳定。
+      patch.plane = selectPlane(patch, ids, key, percentile,
+                                &candidate_ids_by_patch[patch_id],
+                                inliers_by_patch[patch_id]);
+      patch.inliers = static_cast<int>(inliers_by_patch[patch_id].size());
+      result.patches[patch_id] = std::move(patch);
+      ids_by_patch[patch_id] = &ids;
+    } catch (...) {
+      fit_errors[patch_id] = std::current_exception();
+    }
+  }
+  for (const auto& error : fit_errors) {
+    if (error) std::rethrow_exception(error);
+  }
+  std::size_t candidate_count = 0;
+  for (const auto& ids : candidate_ids_by_patch) candidate_count += ids.size();
+  result.candidates->reserve(candidate_count);
+  for (auto& candidate_ids : candidate_ids_by_patch) {
+    for (int id : candidate_ids) {
+      result.candidates->push_back(cloud->points[static_cast<std::size_t>(id)]);
+    }
+    std::vector<int>().swap(candidate_ids);
   }
 
   // 先固定首次拟合得到的锚点。回收面永远不会参与锚点的可用性判断。
@@ -1085,7 +1230,7 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
       if (recovery_percentile <= 0.0) continue;
       std::vector<int> recovered_inliers;
       const Plane recovered_plane = selectPlane(
-          patch, ids, keys[patch_id], recovery_percentile, CloudPtr{}, recovered_inliers);
+          patch, ids, keys[patch_id], recovery_percentile, nullptr, recovered_inliers);
       if (!recovered_plane.valid) continue;
       LocalPlane recovered = patch;
       recovered.plane = recovered_plane;
@@ -1102,12 +1247,27 @@ GroundResult fitLocalGround(const CloudPtr& cloud, const GroundOptions& options)
   }
 
   // 局部面只读初次严格种子和这一次 RANSAC 支持内点，后续分类不会反向扩张它。
-  for (std::size_t patch_id = 0; patch_id < result.patches.size(); ++patch_id) {
-    auto& patch = result.patches[patch_id];
-    if (!patch.plane.valid) continue;
-    if (options.enable_surface_growth) {
-      buildLocalSurfaceRegion(patch, *cloud, *ids_by_patch[patch_id],
-                              inliers_by_patch[patch_id], options);
+  if (options.enable_surface_growth) {
+    std::vector<std::exception_ptr> surface_errors(result.patches.size());
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic) num_threads(thread_count) if(thread_count > 1)
+#endif
+    for (long long patch_index_raw = 0;
+         patch_index_raw < static_cast<long long>(result.patches.size());
+         ++patch_index_raw) {
+      const std::size_t patch_id = static_cast<std::size_t>(patch_index_raw);
+      try {
+        auto& patch = result.patches[patch_id];
+        if (patch.plane.valid) {
+          buildLocalSurfaceRegion(patch, *cloud, *ids_by_patch[patch_id],
+                                  inliers_by_patch[patch_id], options);
+        }
+      } catch (...) {
+        surface_errors[patch_id] = std::current_exception();
+      }
+    }
+    for (const auto& error : surface_errors) {
+      if (error) std::rethrow_exception(error);
     }
   }
 
@@ -1174,15 +1334,66 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       options.obstacle_ground_radius < 0.0 ||
       options.min_points_per_cell <= 0 || options.min_points_per_cell > 65535 || options.vehicle.length <= 0.0 ||
       options.vehicle.width <= 0.0 || options.vehicle.height <= 0.0 ||
-      options.vehicle.headroom < 0.0 || options.vehicle.safety_margin < 0.0) {
+      options.vehicle.headroom < 0.0 || options.vehicle.safety_margin < 0.0 ||
+      options.normalize_max_cells < 1 || options.normalize_max_cells > 4 ||
+      options.normalize_max_points < 1 || options.normalize_max_points > 12 ||
+      !std::isfinite(options.normalize_max_depth) || options.normalize_max_depth <= 0.0 ||
+      options.normalize_max_depth > 0.12 || options.normalize_min_neighbors < 5 ||
+      options.normalize_min_neighbors > 8 || options.ghost_max_cells < 1 ||
+      options.ghost_max_cells > 4 || options.ghost_max_points < 1 ||
+      options.ghost_max_points > 12 || !std::isfinite(options.ghost_max_depth) ||
+      options.ghost_max_depth <= 0.0 || options.ghost_max_depth > 0.18 ||
+      options.ghost_min_neighbors < 4 || options.ghost_min_neighbors > 8 ||
+      options.ghost_mean_neighbors < 5 || options.ghost_mean_neighbors > 8 ||
+      options.completion_max_cells < 1 || options.completion_max_cells > 9 ||
+      !std::isfinite(options.completion_max_span) || options.completion_max_span <= 0.0 ||
+      options.completion_max_span > 1.0) {
     throw std::invalid_argument("代价地图参数无效");
   }
 
+  using Clock = std::chrono::steady_clock;
+  const auto classification_started = Clock::now();
+  const std::size_t classification_input_points =
+      (ground.ground ? ground.ground->size() : 0U) +
+      (ground.obstacles ? ground.obstacles->size() : 0U);
   Costmap map;
   map.resolution = options.resolution;
   const Bounds bounds = cloudBounds(cloud);
   if (!bounds.valid) {
     makeUnknownCostmap(map);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - classification_started).count();
+    PipelineStageRecord classification;
+    classification.stage = "classification";
+    classification.elapsed_ms = elapsed;
+    classification.input_count = classification_input_points;
+    classification.input_kind = "points";
+    classification.output_count = map.region.size();
+    classification.output_kind = "cells";
+    classification.metrics = {{"supported_cells", 0}, {"pending_cells", 0},
+                              {"occupied_cells", 0}};
+    map.refinement_stages.push_back(std::move(classification));
+    const auto appendEmptyRefinement = [&](const char* stage, bool skipped,
+                                           const char* input_kind, const char* output_kind) {
+      PipelineStageRecord record;
+      record.stage = stage;
+      record.skipped = skipped;
+      record.input_kind = input_kind;
+      record.output_kind = output_kind;
+      record.metrics = {{"candidate_components", 0}, {"accepted_components", 0},
+                        {"accepted_cells", 0}, {"accepted_points", 0},
+                        {"rejected_size", 0}, {"rejected_support", 0},
+                        {"rejected_height", 0}, {"rejected_neighbours", 0},
+                        {"rejected_boundary", 0}, {"rejected_normal", 0},
+                        {"rejected_clearance", 0}};
+      map.refinement_stages.push_back(std::move(record));
+    };
+    appendEmptyRefinement("normalization", !options.enable_ground_normalization,
+                          "points", "points");
+    appendEmptyRefinement("ghost_removal", !options.enable_ground_ghost_removal,
+                          "points", "points");
+    appendEmptyRefinement("completion", !options.enable_ground_completion,
+                          "cells", "cells");
     return map;
   }
 
@@ -1794,11 +2005,49 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
   // 仅规范已有真实地面支撑格上的少量近地待定观测。这里不拟合新面、不改
   // ground_z/来源、不向相邻无支撑格传播；待定格先按完整连通分量审核，避免
   // 从大面积灰区中挑出少量点绕过保守判定。
-  const double normalize_depth = std::min(options.ground.inlier_threshold, 0.12);
+  const double normalize_depth = std::min(options.ground.inlier_threshold,
+                                          options.normalize_max_depth);
   const double ghost_depth = std::min({options.ground.max_step,
                                        options.ground.inlier_threshold +
                                            options.ground.classification_threshold,
-                                       0.18});
+                                       options.ghost_max_depth});
+  struct RefinementStats {
+    std::size_t candidate_components = 0, accepted_components = 0;
+    std::size_t accepted_cells = 0, accepted_points = 0;
+    std::size_t rejected_size = 0, rejected_support = 0, rejected_height = 0;
+    std::size_t rejected_neighbours = 0, rejected_boundary = 0;
+    std::size_t rejected_normal = 0, rejected_clearance = 0;
+    void reject(const std::string& reason) {
+      if (reason == "size") ++rejected_size;
+      else if (reason == "support") ++rejected_support;
+      else if (reason == "height") ++rejected_height;
+      else if (reason == "neighbours") ++rejected_neighbours;
+      else if (reason == "boundary") ++rejected_boundary;
+      else if (reason == "normal") ++rejected_normal;
+      else if (reason == "clearance") ++rejected_clearance;
+    }
+    std::vector<std::pair<std::string, std::size_t>> metrics() const {
+      return {{"candidate_components", candidate_components},
+              {"accepted_components", accepted_components},
+              {"accepted_cells", accepted_cells}, {"accepted_points", accepted_points},
+              {"rejected_size", rejected_size}, {"rejected_support", rejected_support},
+              {"rejected_height", rejected_height}, {"rejected_neighbours", rejected_neighbours},
+              {"rejected_boundary", rejected_boundary}, {"rejected_normal", rejected_normal},
+              {"rejected_clearance", rejected_clearance}};
+    }
+  };
+  RefinementStats normalization_stats, ghost_stats, completion_stats;
+  std::size_t normalization_input_points = 0, ghost_input_points = 0;
+  std::size_t completion_input_cells = 0;
+  Clock::duration normalization_elapsed{}, ghost_elapsed{}, completion_elapsed{};
+  std::int64_t classification_elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - classification_started).count();
+  const std::size_t classified_supported_cells = static_cast<std::size_t>(std::count_if(
+      map.ground_z.begin(), map.ground_z.end(), [](double z) { return std::isfinite(z); }));
+  const std::size_t classified_pending_cells = static_cast<std::size_t>(std::count(
+      map.unclassified.begin(), map.unclassified.end(), std::uint8_t{1}));
+  const std::size_t classified_occupied_cells = static_cast<std::size_t>(std::count(
+      map.occupied.begin(), map.occupied.end(), std::uint8_t{1}));
   std::unordered_set<int> visited_pending;
   std::unordered_set<int> normalized_cells;
   std::unordered_set<int> removed_ghost_cells;
@@ -1827,9 +2076,11 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
     }
     return reliable;
   };
+  const auto refinement_loop_started = Clock::now();
   for (const auto& entry : pending_by_cell) {
     const int start = entry.first;
     if (visited_pending.find(start) != visited_pending.end()) continue;
+    const auto shared_started = Clock::now();
     std::vector<int> component_cells;
     std::vector<int> queue{start};
     visited_pending.emplace(start);
@@ -1854,7 +2105,15 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       }
     }
 
-    bool normalize = options.enable_ground_normalization && component_cells.size() <= 4U;
+    bool normalize = options.enable_ground_normalization &&
+                     component_cells.size() <= static_cast<std::size_t>(options.normalize_max_cells);
+    std::string normalize_rejection;
+    if (options.enable_ground_normalization) {
+      ++normalization_stats.candidate_components;
+      if (component_cells.size() > static_cast<std::size_t>(options.normalize_max_cells)) {
+        normalize_rejection = "size";
+      }
+    }
     std::size_t point_count = 0;
     int road_id = -1;
     for (int id : component_cells) {
@@ -1864,41 +2123,87 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       if (!std::isfinite(map.ground_z[index]) || !sourceValid(support_patch[index]) ||
           low[index] != 0 || body[index] != 0 || road_component[index] < 0) {
         normalize = false;
+        if (options.enable_ground_normalization && normalize_rejection.empty()) {
+          normalize_rejection = "support";
+        }
         continue;
       }
       if (road_id < 0) {
         road_id = road_component[index];
       } else if (road_id != road_component[index]) {
         normalize = false;
+        if (options.enable_ground_normalization && normalize_rejection.empty()) {
+          normalize_rejection = "support";
+        }
       }
-      for (const auto& observation : observations->second) {
-        if (!std::isfinite(observation.relative) ||
-            observation.relative < -normalize_depth ||
-            observation.relative >= -options.ground.classification_threshold) {
+      if (options.enable_ground_normalization) {
+        for (const auto& observation : observations->second) {
+          if (!std::isfinite(observation.relative) ||
+              observation.relative < -normalize_depth ||
+              observation.relative >= -options.ground.classification_threshold) {
+            normalize = false;
+            if (normalize_rejection.empty()) normalize_rejection = "height";
+            break;
+          }
+        }
+      }
+    }
+    normalization_input_points += options.enable_ground_normalization ? point_count : 0;
+    if (options.enable_ground_normalization && point_count >
+            static_cast<std::size_t>(options.normalize_max_points) &&
+        normalize_rejection.empty()) {
+      normalize_rejection = "size";
+    }
+    if (point_count > static_cast<std::size_t>(options.normalize_max_points)) normalize = false;
+    if (road_id < 0) {
+      normalize = false;
+      if (options.enable_ground_normalization && normalize_rejection.empty()) {
+        normalize_rejection = "support";
+      }
+    }
+    if (normalize) {
+      for (int id : component_cells) {
+        if (reliableRoadNeighbourCount(id, road_id) < options.normalize_min_neighbors) {
           normalize = false;
+          if (normalize_rejection.empty()) normalize_rejection = "neighbours";
           break;
         }
       }
     }
-    if (point_count > 12U || road_id < 0) normalize = false;
-    if (normalize) {
-      for (int id : component_cells) {
-        if (reliableRoadNeighbourCount(id, road_id) < 5) {
-          normalize = false;
-          break;
-        }
+    if (options.enable_ground_normalization) {
+      normalization_elapsed += Clock::now() - shared_started;
+      if (normalize) {
+        ++normalization_stats.accepted_components;
+        normalization_stats.accepted_cells += component_cells.size();
+        normalization_stats.accepted_points += point_count;
+      } else {
+        normalization_stats.reject(normalize_rejection.empty() ? "support" : normalize_rejection);
       }
     }
     if (normalize) {
       normalized_cells.insert(component_cells.begin(), component_cells.end());
       continue;
     }
+    if (!options.enable_ground_ghost_removal) continue;
 
-    // 规范失败后才检查残影：仍必须是完整小分量、同一路面已有真实支撑，且每点
-    // 都是靠近地面的负残差。它不会写成地面，目的是移除离散残影诊断而非填补洞。
-    bool remove_ghost = options.enable_ground_ghost_removal &&
-                        component_cells.size() <= 4U && point_count <= 12U &&
+    // 归一失败后才检查残影；共享的连通分量扫描只记入归一阶段，避免两阶段重复计时。
+    if (!options.enable_ground_normalization) {
+      ghost_elapsed += Clock::now() - shared_started;
+    }
+    const auto ghost_started = Clock::now();
+    ghost_input_points += point_count;
+    ++ghost_stats.candidate_components;
+    bool remove_ghost = component_cells.size() <=
+                            static_cast<std::size_t>(options.ghost_max_cells) &&
+                        point_count <= static_cast<std::size_t>(options.ghost_max_points) &&
                         road_id >= 0;
+    std::string ghost_rejection;
+    if (component_cells.size() > static_cast<std::size_t>(options.ghost_max_cells) ||
+        point_count > static_cast<std::size_t>(options.ghost_max_points)) {
+      ghost_rejection = "size";
+    } else if (road_id < 0) {
+      ghost_rejection = "support";
+    }
     int reliable_sum = 0;
     for (int id : component_cells) {
       const std::size_t index = static_cast<std::size_t>(id);
@@ -1908,27 +2213,46 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
           (map.layer_mask[index] & layerBit(6)) != 0 ||
           road_component[index] != road_id) {
         remove_ghost = false;
+        if (ghost_rejection.empty()) ghost_rejection = "support";
         break;
       }
       for (const auto& observation : observations->second) {
         if (!std::isfinite(observation.relative) || observation.relative >= 0.0 ||
             -observation.relative > ghost_depth) {
           remove_ghost = false;
+          if (ghost_rejection.empty()) ghost_rejection = "height";
           break;
         }
       }
       if (!remove_ghost) break;
       const int reliable = reliableRoadNeighbourCount(id, road_id);
-      if (reliable < 4) {
+      if (reliable < options.ghost_min_neighbors) {
         remove_ghost = false;
+        if (ghost_rejection.empty()) ghost_rejection = "neighbours";
         break;
       }
       reliable_sum += reliable;
     }
-    if (remove_ghost && reliable_sum >= 5 * static_cast<int>(component_cells.size())) {
+    if (remove_ghost && reliable_sum < options.ghost_mean_neighbors *
+                                           static_cast<int>(component_cells.size())) {
+      remove_ghost = false;
+      if (ghost_rejection.empty()) ghost_rejection = "neighbours";
+    }
+    ghost_elapsed += Clock::now() - ghost_started;
+    if (remove_ghost) {
       removed_ghost_cells.insert(component_cells.begin(), component_cells.end());
+      ++ghost_stats.accepted_components;
+      ghost_stats.accepted_cells += component_cells.size();
+      ghost_stats.accepted_points += point_count;
+    } else {
+      ghost_stats.reject(ghost_rejection.empty() ? "support" : ghost_rejection);
     }
   }
+  if (!options.enable_ground_normalization && !options.enable_ground_ghost_removal) {
+    classification_elapsed_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
+        Clock::now() - refinement_loop_started).count();
+  }
+  auto normalization_apply_started = Clock::now();
   for (int id : normalized_cells) {
     const std::size_t index = static_cast<std::size_t>(id);
     // low/body 已在审核阶段否决；高空实体可以和同XY的近地观测共存。
@@ -1936,6 +2260,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
     map.occupied[index] = high[index] != 0 ? 1 : 0;
     map.layer_mask[index] &= static_cast<std::uint8_t>(~layerBit(7));
   }
+  if (options.enable_ground_normalization) {
+    normalization_elapsed += Clock::now() - normalization_apply_started;
+  }
+  const auto ghost_apply_started = Clock::now();
   for (int id : removed_ghost_cells) {
     const std::size_t index = static_cast<std::size_t>(id);
     // 残影没有改变地面来源；高空实体仍按原有层保留占据和可视化。
@@ -1943,6 +2271,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
     map.occupied[index] = high[index] != 0 ? 1 : 0;
     map.layer_mask[index] &= static_cast<std::uint8_t>(~layerBit(7));
   }
+  if (options.enable_ground_ghost_removal) {
+    ghost_elapsed += Clock::now() - ghost_apply_started;
+  }
+  const auto classification_partition_started = Clock::now();
   for (const auto& entry : pending_by_cell) {
     const bool normalized = normalized_cells.find(entry.first) != normalized_cells.end();
     const bool removed_ghost = removed_ghost_cells.find(entry.first) !=
@@ -1957,7 +2289,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       }
     }
   }
+  classification_elapsed_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - classification_partition_started).count();
 
+  const auto final_classification_started = Clock::now();
   for (std::size_t id = 0; id < count; ++id) {
     const std::uint8_t layers = map.layer_mask[id];
     const bool known_ground = std::isfinite(map.ground_z[id]);
@@ -1996,7 +2331,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
     // bit0 只表达经过验证且可通行的地面；致命、未知或地形限制不能同时伪装为自由层。
     if (map.lethal[id] != 0) map.layer_mask[id] &= static_cast<std::uint8_t>(~layerBit(0));
   }
+  classification_elapsed_ms += std::chrono::duration_cast<std::chrono::milliseconds>(
+      Clock::now() - final_classification_started).count();
 
+  const auto completion_started = Clock::now();
   if (options.enable_ground_completion) {
     // 冻结原图后整块审核：8邻域外连未知、大孔、实体接触区都不补。
     // 回收真实点与纯孔洞推断共用此掩码，任何补出格都不会成为新的道路证据。
@@ -2040,11 +2378,21 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
           cells.push_back(next);
         }
       }
-      if (touches_edge || cells.size() > 9U ||
-          (max_row - min_row + 1) * map.resolution > 1.0 + 1e-9 ||
-          (max_col - min_col + 1) * map.resolution > 1.0 + 1e-9) continue;
+      ++completion_stats.candidate_components;
+      completion_input_cells += cells.size();
+      if (touches_edge) {
+        completion_stats.reject("boundary");
+        continue;
+      }
+      if (cells.size() > static_cast<std::size_t>(options.completion_max_cells) ||
+          (max_row - min_row + 1) * map.resolution > options.completion_max_span + 1e-9 ||
+          (max_col - min_col + 1) * map.resolution > options.completion_max_span + 1e-9) {
+        completion_stats.reject("size");
+        continue;
+      }
       std::vector<int> boundary;
       bool valid = true;
+      std::string rejection;
       int component = -1;
       double ceiling = std::numeric_limits<double>::infinity();
       for (int id : cells) {
@@ -2055,6 +2403,7 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
           if (!reliableBoundary(other) ||
               (component >= 0 && road_component[other] != component)) {
             valid = false;
+            if (rejection.empty()) rejection = "boundary";
             continue;
           }
           component = road_component[other];
@@ -2062,12 +2411,21 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
           if (std::find(boundary.begin(),boundary.end(),other) == boundary.end()) boundary.push_back(other);
         }
       }
-      if (!valid || boundary.empty()) continue;
+      if (!valid || boundary.empty()) {
+        completion_stats.reject(rejection.empty() ? "boundary" : rejection);
+        continue;
+      }
       for (int first : boundary) for (int second : boundary) {
         if (!sourcePlane(first).valid ||
-            planeNormalDot(sourcePlane(first),sourcePlane(second)) < options.ground.min_normal_z) valid = false;
+            planeNormalDot(sourcePlane(first),sourcePlane(second)) < options.ground.min_normal_z) {
+          valid = false;
+          if (rejection.empty()) rejection = "normal";
+        }
       }
-      if (!valid) continue;
+      if (!valid) {
+        completion_stats.reject(rejection.empty() ? "normal" : rejection);
+        continue;
+      }
       // 所有局部面在同一XY位置投影后才比较残差，坡面自身的高程变化不会被当作台阶。
       const auto predict = [&](double x,double y,double& height,double& error,double& distance) {
         double weighted = 0.0,weights = 0.0;
@@ -2094,23 +2452,38 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
         if (found == residual_by_cell.end()) continue;
         for (const auto& point : found->second) {
           double prediction = 0.0,error = 0.0,distance = 0.0;
-          if (!predict(point.x,point.y,prediction,error,distance)) {valid = false;break;}
+          if (!predict(point.x,point.y,prediction,error,distance)) {
+            valid = false;
+            if (rejection.empty()) rejection = "height";
+            break;
+          }
           bool matches = true;
           for (int source : boundary) {
             if (std::fabs(point.z - sourcePlane(source).height(point.x,point.y)) >
                 options.ground.classification_threshold) matches = false;
           }
-          if (!matches) {valid = false;break;}
+          if (!matches) {
+            valid = false;
+            if (rejection.empty()) rejection = "height";
+            break;
+          }
           // 沿用现有参考选择的道路冲突判定，且来源必须真的位于已审核的孔洞边界。
           const auto choice = selectReference(point.x,point.y,id / map.cols,id % map.cols,
                                                options.obstacle_ground_radius);
           if (!choice.valid || std::find(boundary.begin(),boundary.end(),choice.support) == boundary.end() ||
-              road_component[choice.support] != component) {valid = false;break;}
+              road_component[choice.support] != component) {
+            valid = false;
+            if (rejection.empty()) rejection = "support";
+            break;
+          }
           recovered.push_back({point,choice.patch,choice.surface});
         }
         if (!valid) break;
       }
-      if (!valid) continue;
+      if (!valid) {
+        completion_stats.reject(rejection.empty() ? "support" : rejection);
+        continue;
+      }
       std::vector<ProposedCompletion> local;
       for (int id : cells) {
         double x = 0.0,y = 0.0;
@@ -2119,7 +2492,9 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
         auto& evidence = candidate.evidence;
         evidence.index = id;evidence.kind = 2;evidence.source_cells = boundary;
         if (!predict(x,y,candidate.ground,evidence.max_prediction_error,evidence.max_support_distance)) {
-          valid = false;break;
+          valid = false;
+          if (rejection.empty()) rejection = "height";
+          break;
         }
         const RecoveredPoint* nearest = nullptr;
         double nearest_distance = std::numeric_limits<double>::infinity();
@@ -2150,15 +2525,26 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
         }
         // 有保留实测点的格必须由该观测恢复，不能在点不一致时退成“无点孔洞”。
         if (residual_by_cell.find(id) != residual_by_cell.end() && evidence.kind != 1) {
-          valid = false;break;
+          valid = false;
+          if (rejection.empty()) rejection = "support";
+          break;
         }
         candidate.ceiling = ceiling;
         if (std::isnan(ceiling) || ceiling < candidate.ground + options.vehicle.lethalHeight()) {
-          valid = false;break;
+          valid = false;
+          if (rejection.empty()) rejection = "clearance";
+          break;
         }
         local.push_back(std::move(candidate));
       }
-      if (valid) proposed.insert(proposed.end(),local.begin(),local.end());
+      if (valid) {
+        ++completion_stats.accepted_components;
+        completion_stats.accepted_cells += local.size();
+        completion_stats.accepted_points += recovered.size();
+        proposed.insert(proposed.end(),local.begin(),local.end());
+      } else {
+        completion_stats.reject(rejection.empty() ? "support" : rejection);
+      }
     }
     for (const auto& candidate : proposed) {
       const auto& evidence = candidate.evidence;
@@ -2171,8 +2557,50 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       map.region[id] = 0;map.lethal[id] = 0;map.cost[id] = 0.0;map.layer_mask[id] = layerBit(0);
       map.ground_completions.push_back(evidence);
     }
+    completion_elapsed = Clock::now() - completion_started;
   }
   map.base_region = map.region;
+  const auto appendRefinementStage = [&](const std::string& stage, Clock::duration elapsed,
+      bool skipped, std::size_t input_count, const std::string& input_kind,
+      std::size_t output_count, const std::string& output_kind,
+      std::vector<std::pair<std::string, std::size_t>> metrics) {
+    PipelineStageRecord record;
+    record.stage = stage;
+    record.elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count();
+    record.skipped = skipped;
+    record.input_count = input_count;
+    record.input_kind = input_kind;
+    record.output_count = output_count;
+    record.output_kind = output_kind;
+    record.metrics = std::move(metrics);
+    map.refinement_stages.push_back(std::move(record));
+  };
+  PipelineStageRecord classification;
+  classification.stage = "classification";
+  classification.elapsed_ms = classification_elapsed_ms;
+  classification.input_count = classification_input_points;
+  classification.input_kind = "points";
+  classification.output_count = count;
+  classification.output_kind = "cells";
+  classification.metrics = {{"supported_cells", classified_supported_cells},
+                            {"pending_cells", classified_pending_cells},
+                            {"occupied_cells", classified_occupied_cells}};
+  map.refinement_stages.push_back(std::move(classification));
+  appendRefinementStage("normalization", normalization_elapsed,
+      !options.enable_ground_normalization, normalization_input_points, "points",
+      normalization_stats.accepted_points, "points", normalization_stats.metrics());
+  appendRefinementStage("ghost_removal", ghost_elapsed,
+      !options.enable_ground_ghost_removal, ghost_input_points, "points",
+      ghost_stats.accepted_points, "points", ghost_stats.metrics());
+  auto completion_metrics = completion_stats.metrics();
+  const std::size_t recovered_cells = static_cast<std::size_t>(std::count_if(
+      map.ground_completions.begin(), map.ground_completions.end(),
+      [](const GroundCompletion& record) { return record.kind == 1; }));
+  completion_metrics.emplace_back("recovered_cells", recovered_cells);
+  completion_metrics.emplace_back("inferred_cells", map.ground_completions.size() - recovered_cells);
+  appendRefinementStage("completion", completion_elapsed,
+      !options.enable_ground_completion, completion_input_cells, "cells",
+      completion_stats.accepted_cells, "cells", std::move(completion_metrics));
   if (!options.enable_inflation) return map;
   const int inflate_cells = static_cast<int>(
       std::ceil(options.vehicle.inflationRadius() / map.resolution));

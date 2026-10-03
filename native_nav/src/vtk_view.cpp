@@ -740,7 +740,7 @@ void savePng(vtkRenderWindow* window, const std::string& screenshot) {
   }
 }
 
-enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Terrain, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion };
+enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Terrain, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion, PostNoise, PostNoiseRejected, NormalizedGround, RemovedGhost };
 
 struct EmbeddedState {
   EmbeddedStage stage = EmbeddedStage::Costmap;
@@ -779,7 +779,11 @@ const char* embeddedStageName(EmbeddedStage stage) {
     case EmbeddedStage::Voxel: return "体素降采样";
     case EmbeddedStage::Patches: return "粗候选与连续局部地面";
     case EmbeddedStage::Terrain: return "适配后的地面模型与观测支撑";
-    case EmbeddedStage::Segmentation: return "地面与非地面分离";
+    case EmbeddedStage::Segmentation: return "地面与非地面分离（去噪前）";
+    case EmbeddedStage::PostNoise: return "非地面二次去噪对照";
+    case EmbeddedStage::PostNoiseRejected: return "非地面二次去噪剔除点";
+    case EmbeddedStage::NormalizedGround: return "地面审核：近地点归一";
+    case EmbeddedStage::RemovedGhost: return "地面审核：疑似残影剔除";
     case EmbeddedStage::Relative: return "非地面相对高度";
     case EmbeddedStage::Ground: return "地面点";
     case EmbeddedStage::Obstacles: return "非地面点";
@@ -791,11 +795,13 @@ const char* embeddedStageName(EmbeddedStage stage) {
 }
 
 bool parseEmbeddedStage(const std::string& text, EmbeddedStage& stage) {
-  static const std::array<std::pair<const char*, EmbeddedStage>, 13> kStages = {{{"raw", EmbeddedStage::Raw},
+  static const std::array<std::pair<const char*, EmbeddedStage>, 17> kStages = {{{"raw", EmbeddedStage::Raw},
       {"filtered", EmbeddedStage::Filtered}, {"rejected", EmbeddedStage::Rejected},
       {"voxel", EmbeddedStage::Voxel}, {"patches", EmbeddedStage::Patches},
       {"terrain", EmbeddedStage::Terrain},
       {"segmentation", EmbeddedStage::Segmentation}, {"relative", EmbeddedStage::Relative},
+      {"post_noise", EmbeddedStage::PostNoise}, {"post_noise_rejected", EmbeddedStage::PostNoiseRejected},
+      {"normalized_ground", EmbeddedStage::NormalizedGround}, {"removed_ghost", EmbeddedStage::RemovedGhost},
       {"ground", EmbeddedStage::Ground}, {"obstacles", EmbeddedStage::Obstacles},
       {"costmap", EmbeddedStage::Costmap}, {"top", EmbeddedStage::Top}, {"ground_completion", EmbeddedStage::GroundCompletion}}};
   for (const auto& item : kStages) {
@@ -913,6 +919,22 @@ void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, Embedde
         text << "\n当前为 " << ground.backend_label
              << " 适配后的模型/候选，不按 RANSAC 平面解释；绿点才是原始地面观测";
       }
+    }
+    if (stage == EmbeddedStage::PostNoise || stage == EmbeddedStage::PostNoiseRejected) {
+      text << (stage == EmbeddedStage::PostNoise
+          ? "\n青蓝=非地面保留点，红=二次去噪剔除点"
+          : "\n暗绿=原地面背景，红=二次去噪剔除点");
+      text << "；邻域只含非地面，地面不参与计数";
+      text << "\n全图：去噪前 " << ground.obstacles_before_noise->size()
+           << "，保留 " << ground.obstacles->size() << "，剔除 " << ground.post_noise_rejected->size();
+    }
+    if (stage == EmbeddedStage::NormalizedGround || stage == EmbeddedStage::RemovedGhost) {
+      text << (stage == EmbeddedStage::NormalizedGround
+          ? "\n暗绿=原地面，青=归一观测；亮灰=保留的待定观测"
+          : "\n暗绿=原地面，橙=被移除残影；亮灰=保留的待定观测");
+      text << "\n全图：归一 " << costmap.normalized_ground_points->size()
+           << " 点，残影 " << costmap.removed_ghost_points->size()
+           << " 点；参数与拒绝原因见建图流程第4阶段和阶段统计";
     }
     if (stage == EmbeddedStage::Terrain) {
       if (ground.backend_id == "local") {
@@ -1034,7 +1056,7 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
           addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points, false, display_focus);
         }
         if ((state.overlay_mask & 2U) != 0) {
-          addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
+          addCloud(renderer, stages.obstacles_before_noise ? stages.obstacles_before_noise : stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
         }
         break;
       case EmbeddedStage::Relative:
@@ -1045,6 +1067,24 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
         break;
       case EmbeddedStage::Obstacles:
         addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
+        break;
+      case EmbeddedStage::PostNoise:
+        addCloud(renderer, stages.obstacles, {70, 185, 230}, .85, 3, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, 5, bounds, &rejected_points, false, display_focus);
+        break;
+      case EmbeddedStage::PostNoiseRejected:
+        addCloud(renderer, stages.ground, {45, 105, 65}, .25, 2, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, 5, bounds, &rejected_points, false, display_focus);
+        break;
+      case EmbeddedStage::NormalizedGround:
+      case EmbeddedStage::RemovedGhost:
+        addCloud(renderer, stages.ground, {45, 105, 65}, .3, 2, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, costmap.unclassified_points, {188, 198, 212}, .7, 3, bounds, &rejected_points, false, display_focus);
+        if (state.stage == EmbeddedStage::NormalizedGround) {
+          addCloud(renderer, costmap.normalized_ground_points, {57, 203, 213}, 1, 6, bounds, &highlight_points, false, display_focus);
+        } else {
+          addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, 1, 6, bounds, &highlight_points, false, display_focus);
+        }
         break;
       case EmbeddedStage::GroundCompletion:
         addGroundCompletion(renderer, costmap, bounds);

@@ -156,6 +156,58 @@ expect_invalid(--csf-resolution 0)
 expect_invalid(--csf-threshold 0)
 expect_invalid(--csf-rigidness 4)
 expect_invalid(--csf-iterations 0)
+expect_invalid(--threads 65)
+expect_invalid(--threads -1)
+expect_invalid(--threads 1.5)
+execute_process(COMMAND "${CLI}" --pcd "${PCD}" ${DENSE_PLANE_ARGS} --threads 0 --costmap-only
+  --export-dir "${WORK}/auto_threads"
+  RESULT_VARIABLE auto_threads_code OUTPUT_VARIABLE auto_threads_log ERROR_VARIABLE auto_threads_error)
+if(NOT auto_threads_code EQUAL 0)
+  message(FATAL_ERROR "默认自动线程入口失败：${auto_threads_log} ${auto_threads_error}")
+endif()
+file(READ "${WORK}/auto_threads/meta.json" auto_threads_meta)
+if(NOT auto_threads_meta MATCHES "\"processingThreads\":0")
+  message(FATAL_ERROR "默认自动线程配置没有保存")
+endif()
+expect_invalid(--post-noise-radius 0)
+expect_invalid(--post-noise-min-neighbors 0)
+expect_invalid(--normalize-max-cells 5)
+expect_invalid(--ghost-max-depth .19)
+expect_invalid(--completion-max-cells 10)
+execute_process(COMMAND "${CLI}" --pcd "${PCD}" ${DENSE_PLANE_ARGS} --threads 2
+  --post-noise-radius .4 --post-noise-min-neighbors 2 --no-post-noise
+  --normalize-max-cells 2 --normalize-max-points 8 --normalize-max-depth .1 --normalize-min-neighbors 6
+  --ghost-max-cells 3 --ghost-max-points 9 --ghost-max-depth .15 --ghost-min-neighbors 5 --ghost-mean-neighbors 6
+  --completion-max-cells 4 --completion-max-span .8
+  --costmap-only --export-dir "${WORK}/refinement"
+  RESULT_VARIABLE audit_code OUTPUT_VARIABLE audit_log ERROR_VARIABLE audit_error)
+if(NOT audit_code EQUAL 0)
+  message(FATAL_ERROR "审核配置与二次去噪入口失败：${audit_log} ${audit_error}")
+endif()
+file(READ "${WORK}/refinement/meta.json" audit_meta)
+foreach(expected "\"processingThreads\":2" "\"postNoiseEnabled\":false" "\"postNoiseRadius\":0.4" "\"postNoiseNeighbors\":2"
+    "\"normalizeMaxCells\":2" "\"normalizeMaxPoints\":8" "\"normalizeMaxDepth\":0.1" "\"normalizeMinNeighbors\":6"
+    "\"ghostMaxCells\":3" "\"ghostMaxPoints\":9" "\"ghostMaxDepth\":0.15" "\"ghostMinNeighbors\":5" "\"ghostMeanNeighbors\":6"
+    "\"completionMaxCells\":4" "\"completionMaxSpan\":0.8")
+  string(FIND "${audit_meta}" "${expected}" found)
+  if(found EQUAL -1)
+    message(FATAL_ERROR "实际导出未记录配置值：${expected}")
+  endif()
+endforeach()
+file(READ "${WORK}/refinement/refinement_stages.json" audit_stages)
+foreach(stage classification normalization ghost_removal completion)
+  if(NOT audit_stages MATCHES "\"stage\":\"${stage}\"" OR NOT audit_log MATCHES "\"stage\":\"${stage}\"")
+    message(FATAL_ERROR "审核阶段未同时导出和显示：${stage}")
+  endif()
+endforeach()
+if(NOT audit_log MATCHES "\"stage\":\"post_noise\"[^\n]*\"skipped\":true")
+  message(FATAL_ERROR "二次去噪关闭时未显示跳过")
+endif()
+foreach(file stage_obstacles_before_noise.xyz stage_post_noise_rejected.xyz layer_normalized_ground.xyz layer_removed_ghost.xyz)
+  if(NOT EXISTS "${WORK}/refinement/${file}")
+    message(FATAL_ERROR "审核阶段缺少可复查点云：${file}")
+  endif()
+endforeach()
 file(WRITE "${WORK}/not_directory" "禁止当成导出目录")
 execute_process(COMMAND "${CLI}" --pcd "${PCD}" ${DENSE_PLANE_ARGS} --costmap-only --export-dir "${WORK}/not_directory"
   RESULT_VARIABLE code OUTPUT_QUIET ERROR_QUIET)

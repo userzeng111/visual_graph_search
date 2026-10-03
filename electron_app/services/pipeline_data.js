@@ -6,6 +6,8 @@ const stageFiles = Object.freeze({
   raw: 'stage_raw.xyz', voxel: 'stage_voxel.xyz', filtered: 'stage_filtered.xyz',
   rejected: 'stage_rejected.xyz', terrain: 'stage_terrain.xyz', ground: 'stage_ground.xyz',
   candidates: 'stage_candidates.xyz', obstacles: 'stage_obstacles.xyz', relative: 'stage_relative.xyz',
+  obstacles_before_noise: 'stage_obstacles_before_noise.xyz', post_noise_rejected: 'stage_post_noise_rejected.xyz',
+  normalized_ground: 'layer_normalized_ground.xyz', removed_ghost: 'layer_removed_ghost.xyz',
 });
 
 function byteView(buffer) {
@@ -237,7 +239,8 @@ function validateVtkCommand(command) {
   if (typeof command !== 'string' || command.length > 256) throw new Error('VTK 命令无效');
   const parts = command.trim().split(/\s+/);
   const stages = new Set(['raw', 'voxel', 'filtered', 'rejected', 'patches', 'terrain',
-    'segmentation', 'relative', 'ground', 'ground_completion', 'obstacles', 'costmap', 'top']);
+    'segmentation', 'post_noise', 'post_noise_rejected', 'normalized_ground', 'removed_ghost',
+    'relative', 'ground', 'ground_completion', 'obstacles', 'costmap', 'top']);
   if (parts[0] === 'view' && parts.length === 6 && stages.has(parts[1])) {
     const regionMask = boundedNumber(parts[2], '区域掩码', 0, 255, true);
     const overlayMask = boundedNumber(parts[3], '覆盖层掩码', 0, 63, true);

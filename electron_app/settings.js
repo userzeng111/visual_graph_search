@@ -11,7 +11,8 @@ const positive = value => numeric(value) && Number(value) > 0;
 const nonnegative = value => numeric(value) && Number(value) >= 0;
 const boolean = value => typeof value === 'boolean';
 const stages = ['raw', 'voxel', 'filtered', 'rejected', 'patches', 'terrain', 'segmentation',
-  'relative', 'ground', 'obstacles', 'ground_completion', 'costmap', 'top'];
+  'relative', 'ground', 'obstacles', 'ground_completion', 'costmap', 'top',
+  'post_noise', 'post_noise_rejected', 'normalized_ground', 'removed_ghost'];
 const values = {
   veh: ['车辆尺寸与顶部余量', value => typeof value === 'string' && value.length <= 128 &&
     value.split(',').length === 4 && value.split(',').every((part, i) =>

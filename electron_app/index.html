@@ -56,6 +56,8 @@
     .side-tab.active { background:#236eaf; border-color:#4d9bd5; }
     .side-panel[hidden] { display:none; }
     .pipeline-stage { margin:7px 0; background:#171d26; }
+    .refinement-section { min-width:0; margin:12px 0; padding:8px; border:1px solid #405364; border-radius:5px; }
+    .refinement-section legend { color:#9dd9ff; font-weight:bold; }
     .pipeline-stage summary { color:#d7e7f7; font-weight:600; }
     .stage-description { padding:0 10px 5px; }
     .pipeline-field { margin:6px 0; }
@@ -195,7 +197,11 @@
           <option value="rejected">2b 被剔除的孤立点</option>
           <option value="patches">3 地面候选 / 局部面</option>
           <option value="terrain">3a 地面模型（外部后端）</option>
-          <option value="segmentation">4 地面与非地面分离</option>
+          <option value="segmentation">4 地面与非地面分离（去噪前）</option>
+          <option value="post_noise">4a 非地面二次去噪对照</option>
+          <option value="post_noise_rejected">4b 二次去噪剔除点</option>
+          <option value="normalized_ground">审核：近地点归一结果</option>
+          <option value="removed_ghost">审核：疑似残影剔除结果</option>
           <option value="relative">5 非地面相对高度</option>
           <option value="ground">地面点</option>
           <option value="obstacles">非地面点</option>

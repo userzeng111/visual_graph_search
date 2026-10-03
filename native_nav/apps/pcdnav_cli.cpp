@@ -1,4 +1,5 @@
 #include "pcdnav/core.hpp"
+#include "pcdnav/parallel.hpp"
 #include "pcdnav/native_output.hpp"
 #include <pcl/io/pcd_io.h>
 #include <chrono>
@@ -55,6 +56,11 @@ static void usage() {
     <<"  --via x,y 可重复；--planner hybrid|grid；--allow-reverse；--no-smooth\n"
     <<"  --resolution 0.2 --voxel 0（默认关闭） --noise-radius 0.35 --noise-min-neighbors 3\n"
     <<"  --no-noise 关闭半径离群点滤波；--no-local-surface-growth 保留严格粗平面种子\n"
+    <<"  --threads 0 自动最多8线程，1串行；--no-post-noise 关闭分离后非地面去噪\n"
+    <<"  --post-noise-radius 0.35 --post-noise-min-neighbors 3（不计自身及地面）\n"
+    <<"  --normalize-max-cells 4 --normalize-max-points 12 --normalize-max-depth 0.12 --normalize-min-neighbors 5\n"
+    <<"  --ghost-max-cells 4 --ghost-max-points 12 --ghost-max-depth 0.18 --ghost-min-neighbors 4 --ghost-mean-neighbors 5\n"
+    <<"  --completion-max-cells 9 --completion-max-span 1；审核参数仅收紧现行范围\n"
     <<"  --no-ground-normalization --no-ground-ghost-removal 分别关闭近地归一和小残影移除\n"
     <<"  --ground-voxel 6 --ground-inlier 0.12 --ground-classify 0.06\n"
     <<"  --min-inlier-ratio 0.5 --min-coverage-ratio 0.2 --ground-cluster-tolerance 0.4\n"
@@ -86,7 +92,7 @@ int main(int argc,char** argv) {
     for(int i=1;i<argc;++i) {
       std::string a=argv[i];auto next=[&](){if(++i>=argc)throw std::runtime_error("缺少参数值："+a);return std::string(argv[i]);};
       auto num=[&](){return numeric(next(),a);};
-      auto integer=[&](){double v=num();if(v<1||v>10000000||std::floor(v)!=v)throw std::runtime_error(a+" 必须是正整数");return static_cast<int>(v);};
+      auto integer=[&](int minimum=1){double v=num();if(v<minimum||v>10000000||std::floor(v)!=v)throw std::runtime_error(a+(minimum==0?" 必须是非负整数":" 必须是正整数"));return static_cast<int>(v);};
       if(a=="--help"||a=="-h"){usage();return 0;}
       else if(a=="--pcd")pcd=next();else if(a=="--maps-dir")maps=next();else if(a=="--map-name")name=next();
       else if(a=="--export-dir")out=next();else if(a=="--screenshots")shots=next();else if(a=="--save-png")png=next();
@@ -104,6 +110,21 @@ int main(int argc,char** argv) {
       else if(a=="--roi"){roi=values(next(),a);if(roi.size()!=4||roi[0]>=roi[2]||roi[1]>=roi[3])throw std::runtime_error("局部范围应为 xmin,ymin,xmax,ymax");}
       else if(a=="--resolution")opt.resolution=num();else if(a=="--voxel")opt.voxel_size=num();
       else if(a=="--noise-radius")opt.noise_radius=num();else if(a=="--noise-min-neighbors")opt.noise_min_neighbors=integer();
+      else if(a=="--threads")opt.processing_threads=integer(0);
+      else if(a=="--no-post-noise")opt.enable_post_noise_filter=false;
+      else if(a=="--normalize-max-cells")opt.normalize_max_cells=integer();
+      else if(a=="--normalize-max-points")opt.normalize_max_points=integer();
+      else if(a=="--normalize-max-depth")opt.normalize_max_depth=num();
+      else if(a=="--normalize-min-neighbors")opt.normalize_min_neighbors=integer();
+      else if(a=="--ghost-max-cells")opt.ghost_max_cells=integer();
+      else if(a=="--ghost-max-points")opt.ghost_max_points=integer();
+      else if(a=="--ghost-max-depth")opt.ghost_max_depth=num();
+      else if(a=="--ghost-min-neighbors")opt.ghost_min_neighbors=integer();
+      else if(a=="--ghost-mean-neighbors")opt.ghost_mean_neighbors=integer();
+      else if(a=="--completion-max-cells")opt.completion_max_cells=integer();
+      else if(a=="--completion-max-span")opt.completion_max_span=num();
+      else if(a=="--post-noise-radius")opt.post_noise_radius=num();
+      else if(a=="--post-noise-min-neighbors")opt.post_noise_min_neighbors=integer();
       else if(a=="--ground-voxel")opt.ground.voxel_xy=num();else if(a=="--ground-inlier")opt.ground.inlier_threshold=num();
       else if(a=="--ground-classify"||a=="--classification-threshold")opt.ground.classification_threshold=num();
       else if(a=="--min-inlier-ratio")opt.ground.min_inlier_ratio=num();
@@ -144,6 +165,9 @@ int main(int argc,char** argv) {
       throw std::runtime_error("地图分辨率、体素或地面参数超出有效范围");
     if(opt.ground.classification_threshold>opt.ground.inlier_threshold)
       throw std::runtime_error("地面点分类容差不得大于拟合容差");
+    if(opt.processing_threads<0||opt.processing_threads>64||opt.post_noise_radius<=0||
+       opt.post_noise_min_neighbors<1||opt.post_noise_min_neighbors>10000000)
+      throw std::runtime_error("计算线程数或分离后去噪参数超出有效范围");
     if(opt.ground_backend!="local"&&opt.ground_backend!="grid_map"&&opt.ground_backend!="csf")
       throw std::runtime_error("地面后端必须为 local、grid_map 或 csf");
     if(opt.grid_cluster_tolerance<=0||opt.grid_cluster_tolerance>100||opt.grid_min_cluster_points<1||opt.grid_min_cluster_points>1000000||
@@ -202,17 +226,16 @@ int main(int argc,char** argv) {
       }
       return 0;
     }
+    std::cout<<"计算线程上限 "<<processingThreadCount(opt.processing_threads)<<"（配置 "<<opt.processing_threads<<"；CSF布料约束串行）\n";
     stages=preparePointCloud(stages.raw,opt,roi,emitPipelineStage);
     std::cout<<"[1] 原始点云 "<<stages.raw->size()<<"\n";VtkScene scene;scene.cloud=stages.raw;stage(scene,"1 原始离线地图","01_raw.png");
     std::cout<<"[2] "<<(opt.voxel_size>0?"体素降采样":"未降采样（保留原始点）")<<" "<<stages.voxel->size()<<"\n";scene.cloud=stages.voxel;stage(scene,"2 体素降采样","02_voxel.png");
     std::cout<<"[2.1] "<<(opt.enable_noise_filter?"孤立点去噪":"已关闭孤立点去噪")
              <<" 保留 "<<stages.filtered->size()<<" 剔除 "<<stages.rejected->size()<<"\n";
     scene={};scene.cloud=stages.filtered;scene.rejected=stages.rejected;stage(scene,"2.1 孤立点去噪","02_filtered.png");
-    const auto ground_started=std::chrono::steady_clock::now();
     auto ground=extractGround(stages.filtered,opt);
-    const auto ground_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now()-ground_started).count();
     stages.candidates=ground.candidates;stages.ground=ground.ground;stages.obstacles=ground.obstacles;stages.relative=ground.relative;
+    stages.obstacles_before_noise=ground.obstacles_before_noise;stages.post_noise_rejected=ground.post_noise_rejected;
     int valid=0,recovered=0;size_t local_surface_cells=0;
     for(const auto& p:ground.patches){
       valid+=p.plane.valid;recovered+=p.plane.valid&&p.recovered;
@@ -223,14 +246,20 @@ int main(int argc,char** argv) {
       model_cells=ground.terrain->height.size();
       observed_model_cells=static_cast<size_t>(std::count(ground.terrain->observed.begin(),ground.terrain->observed.end(),uint8_t{1}));
     }
-    emitPipelineStage(pipelineStage("ground",ground_ms,false,stages.filtered->size(),"points",
-        ground.ground->size()+ground.obstacles->size(),"points",
+    emitPipelineStage(pipelineStage("ground",ground.separation_ms,false,stages.filtered->size(),"points",
+        ground.ground->size()+ground.obstacles_before_noise->size(),"points",
         {{"ground_points",ground.ground->size()},
-         {"non_ground_points",ground.obstacles->size()},
+         {"non_ground_points",ground.obstacles_before_noise->size()},
          {"model_points",ground.model_points->size()},
          {"valid_patches",static_cast<std::size_t>(valid)},
          {"local_surface_cells",local_surface_cells},
          {"surface_growth_enabled",opt.ground.enable_surface_growth?1U:0U}}));
+    emitPipelineStage(pipelineStage("post_noise",ground.post_noise_ms,!opt.enable_post_noise_filter,
+        ground.obstacles_before_noise->size(),"points",ground.obstacles->size(),"points",
+        {{"rejected_points",ground.post_noise_rejected->size()}}));
+    std::cout<<"[3.1] 分离后非地面去噪"<<(opt.enable_post_noise_filter?"":"（已关闭）")
+             <<" 输入 "<<ground.obstacles_before_noise->size()<<" 保留 "<<ground.obstacles->size()
+             <<" 剔除 "<<ground.post_noise_rejected->size()<<"，地面保持 "<<ground.ground->size()<<" 点\n";
     std::cout<<"[3] 地面后端 "<<ground.backend_label<<"（"<<ground.backend_id;
     if(!ground.backend_revision.empty())std::cout<<" @ "<<ground.backend_revision;
     std::cout<<"）地面点 "<<ground.ground->size()<<" 非地面点 "<<ground.obstacles->size()
@@ -250,7 +279,8 @@ int main(int argc,char** argv) {
       scene.cloud=ground.model_points;
       stage(scene,"3 "+ground.backend_label+"适配后的地面模型（模型不等于可通行）","03_model.png");
     }
-    scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles;scene.patches=&ground.patches;stage(scene,"4 地面内点与非地面点","04_segmentation.png");
+    scene={};scene.highlight=stages.ground;scene.rejected=stages.obstacles_before_noise;scene.patches=&ground.patches;stage(scene,"4 地面与非地面分离（去噪前）","04_segmentation.png");
+    scene={};scene.cloud=stages.obstacles;scene.rejected=stages.post_noise_rejected;stage(scene,"4.1 非地面去噪：青蓝保留，红色剔除","04_post_noise.png");
     scene={};scene.cloud=stages.relative;stage(scene,"5 非地面点相对高度（仅此图使用相对 Z）","05_relative.png");
     const auto costmap_started=std::chrono::steady_clock::now();
     auto cm=CostmapAdapter::convert(stages.filtered,ground,opt);
@@ -259,7 +289,8 @@ int main(int argc,char** argv) {
     const std::size_t free_cells=static_cast<std::size_t>(std::count(cm.region.begin(),cm.region.end(),uint8_t{0}));
     const std::size_t unknown_cells=static_cast<std::size_t>(std::count(cm.region.begin(),cm.region.end(),uint8_t{5}));
     const std::size_t occupied_cells=static_cast<std::size_t>(std::count(cm.occupied.begin(),cm.occupied.end(),uint8_t{1}));
-    emitPipelineStage(pipelineStage("costmap",costmap_ms,false,stages.filtered->size(),"points",
+    for(const auto& record:cm.refinement_stages) emitPipelineStage(record);
+    emitPipelineStage(pipelineStage("costmap",costmap_ms,false,ground.ground->size()+ground.obstacles->size(),"points",
         cm.region.size(),"cells",{{"free_cells",free_cells},{"unknown_cells",unknown_cells},
         {"occupied_cells",occupied_cells}}));
     const auto recovered_cells=std::count_if(cm.ground_completions.begin(),cm.ground_completions.end(),[](const GroundCompletion& c){return c.kind==1;});
@@ -267,6 +298,10 @@ int main(int argc,char** argv) {
              <<cm.ground_completions.size()-static_cast<size_t>(recovered_cells)<<" 格；净空推断单独标记\n";
     scene={};scene.costmap=&cm;scene.ground_completion=true;scene.top_view=true;
     stage(scene,"5.1 地面补全来源验证","05_ground_completion.png");
+    scene={};scene.cloud=stages.ground;scene.highlight=cm.normalized_ground_points;scene.rejected=cm.unclassified_points;
+    stage(scene,"5.2 近地点归一：亮绿接受，红色仍待定","05_normalized_ground.png");
+    scene={};scene.cloud=stages.ground;scene.rejected=cm.removed_ghost_points;
+    stage(scene,"5.3 疑似残影：红色为剔除点，地面未改变","05_removed_ghost.png");
     std::vector<size_t> layer_counts(8,0);for(auto mask:cm.layer_mask)for(size_t bit=0;bit<layer_counts.size();++bit)if((mask&(uint8_t{1}<<bit))!=0)++layer_counts[bit];
     size_t legacy_free=0;for(auto r:cm.region)if(r==0)++legacy_free;
     std::cout<<"[6] 代价地图 "<<cm.rows<<"x"<<cm.cols<<" 图层位统计（同一格可共存）：可行 "<<layer_counts[0]<<" 车体障碍 "<<layer_counts[1]<<" 低障 "<<layer_counts[2]<<" 高空 "<<layer_counts[3]<<" 膨胀 "<<layer_counts[4]<<" 未知空间 "<<layer_counts[5]<<" 地形超限 "<<layer_counts[6]<<" 已占据待定 "<<layer_counts[7]<<"；实体占据不等同车辆致命，高空可能不阻挡；旧主类别摘要：可行 "<<legacy_free<<"/"<<cm.region.size()<<"\n";

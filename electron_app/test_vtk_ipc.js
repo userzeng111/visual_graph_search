@@ -7,6 +7,8 @@ const os = require('os');
 const path = require('path');
 const { PassThrough, Writable } = require('stream');
 const vm = require('vm');
+const { PcdNavigationService } = require('./services/pcd_navigation_service');
+const { navigationArguments } = require('./services/pipeline_data');
 
 const delay = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
 
@@ -37,6 +39,96 @@ function writeExport(exportDir, includeLayerMask, normalHigh = false) {
   }
   fs.writeFileSync(path.join(exportDir, 'costmap.png'), Buffer.from('地图'));
   fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('初始帧'));
+}
+
+async function testCheckSupersededWhileWaitingForInitialFrame() {
+  const service = new PcdNavigationService({ cliPath: 'mock' });
+  let releaseInitialFrame;
+  const commands = [];
+  const viewer = {
+    closed: false, ready: true, checkSequence: 0, navAck: null,
+    commandTail: Promise.resolve(),
+    initialFramePromise: new Promise(resolve => { releaseInitialFrame = resolve; }),
+    child: { stdin: { write(command, callback) {
+      commands.push(command.trim());
+      const ack = viewer.navAck;
+      viewer.navAck = null;
+      clearTimeout(ack.timeout);
+      process.nextTick(() => ack.resolve({ ok: true, checks: [] }));
+      callback();
+    } } },
+  };
+  service.activeViewer = viewer;
+  const args = navigationArguments({ start: '0,0', vehicle: '2,1,1.5,.5' }, 'check');
+  const outdated = service.queueNavigation(viewer, 'check', args);
+  await Promise.resolve();
+  const superseded = service.queueNavigation(viewer, 'check', args);
+  const latest = service.queueNavigation(viewer, 'check', args);
+  releaseInitialFrame();
+  const [oldResult, middleResult, latestResult] = await Promise.all([outdated, superseded, latest]);
+  assert(oldResult.superseded, '等待初始帧期间过期的预检必须丢弃');
+  assert(middleResult.superseded, '只保留队列中最新的待执行预检');
+  assert(latestResult.ok, '最新预检必须正常等待独占协议ACK');
+  assert.equal(commands.length, 1, '等待首帧时只能发送最新预检');
+  assert(commands[0].startsWith('check 1 '), '过期预检不能占用原生ACK编号');
+}
+
+async function testNavigationTimeoutCoversBudgetAndClosesViewer() {
+  const service = new PcdNavigationService({ cliPath: 'mock' });
+  const timers = [];
+  const commands = [];
+  const closedInput = [];
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  global.setTimeout = (callback, delay, ...args) => {
+    const timer = { callback: () => callback(...args), delay, cleared: false,
+      unref() { return this; } };
+    timers.push(timer);
+    return timer;
+  };
+  global.clearTimeout = (timer) => { if (timer) timer.cleared = true; };
+  try {
+    const viewer = {
+      closed: false, ready: true, checkSequence: 0, navAck: null,
+      initialFrameReady: true, initialFramePromise: Promise.resolve(),
+      commandTail: Promise.resolve(), rejectInitialFrame() {},
+      child: {
+        killed: false, exitCode: null,
+        stdin: {
+          write(command, callback) { commands.push(command.trim()); callback?.(); },
+          end(command) { closedInput.push(command); },
+        },
+        kill() { this.killed = true; },
+      },
+    };
+    service.activeViewer = viewer;
+    const args = navigationArguments({
+      start: '0,0', via: ['4,0'], goal: '8,0', vehicle: '2,1,1.5,.5',
+      planner: 'hybrid', timeLimit: 120, maxExpansions: 5000000,
+    }, 'plan');
+    const request = service.queueNavigation(viewer, 'plan', args);
+    for (let attempt = 0; attempt < 5 && !viewer.navAck; ++attempt) await Promise.resolve();
+    assert(viewer.navAck, '规划请求必须进入独占ACK等待');
+    assert.equal(commands.length, 1, '必须只发送一条规划命令');
+    assert.equal(commands[0].split(' ')[9], '3', '三点请求必须按原协议发送');
+    const requestTimer = timers.find((timer) => timer === viewer.navAck.timeout);
+    assert(requestTimer, '规划请求必须注册IPC等待超时');
+    assert(requestTimer.delay >= 960000,
+      '120秒×两路段×Hybrid和栅格回退×低障重试的IPC等待必须达到960秒以上');
+
+    requestTimer.callback();
+    await assert.rejects(request, /超时/, '真实触发IPC超时后必须拒绝规划请求');
+    assert(viewer.closed, 'IPC超时后必须关闭失效地图viewer');
+    assert.equal(service.activeViewer, null, 'IPC超时后不得继续暴露失效viewer');
+    assert.equal(viewer.navAck, null, 'IPC超时后必须清理独占ACK');
+    assert(requestTimer.cleared, '超时拒绝时必须清理当前ACK定时器');
+    assert.deepStrictEqual(closedInput, ['close\n'], 'IPC超时后必须通知原生会话关闭');
+    assert(timers.some((timer) => timer !== requestTimer && timer.delay === 1000),
+      '关闭失效viewer后必须安排原生进程清理');
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+  }
 }
 
 function writeNativeExport(exportDir, backend) {
@@ -76,7 +168,7 @@ class MockChild extends EventEmitter {
         if (command.startsWith('view ') || command.startsWith('focus ') || command === 'reset') {
           this.frame(this.nextSequence++);
         }
-        if (/^(check|plan) /.test(command) && !this.holdNavigation) {
+        if (/^(check|plan) /.test(command)) {
           const parts = command.split(' ');
           const checks = Array.from({ length: Number(parts[9]) }, (_, index) => {
             const offset = 10 + index * 3;
@@ -92,7 +184,9 @@ class MockChild extends EventEmitter {
             points: this.planFails ? [] : checks.map((check) => check.accepted), elapsed_ms: 3,
           };
           const sendResult = () => this.stdout.write(`@@NAV_RESULT ${parts[1]} ${JSON.stringify(result)}\n`);
-          if (parts[0] === 'plan') {
+          if (this.holdNavigation) {
+            this.pendingNavigationResult = sendResult;
+          } else if (parts[0] === 'plan') {
             const sequence = this.nextSequence++;
             process.nextTick(() => {
               sendResult();
@@ -111,6 +205,12 @@ class MockChild extends EventEmitter {
       fs.writeFileSync(path.join(this.exportDir, 'vtk_stage.txt'), this.stageDescription, 'utf8');
     }
     this.stdout.write(`@@VTK_FRAME ${sequence}\n`);
+  }
+
+  releaseNavigation() {
+    const sendResult = this.pendingNavigationResult;
+    this.pendingNavigationResult = null;
+    if (sendResult) process.nextTick(sendResult);
   }
 
   close(code) {
@@ -152,6 +252,7 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
       lifecycle.get('window-all-closed')?.();
     }
   }
+
   const electron = {
     app: {
       whenReady: () => ({ then(callback) { ready = callback; } }),
@@ -188,8 +289,8 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     process.nextTick(() => {
       if (exitBeforeReady !== null) { child.close(exitBeforeReady); return; }
       child.stdout.write(nativeOutput
-        ? '原生准备完成\n@@VTK_FRAME 0\n@@NATIVE_READY\n@@VTK_READY\n@@VTK_FRAME 1\n'
-        : '准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
+        ? '原生构建耗时 37 ms\n原生准备完成\n@@VTK_FRAME 0\n@@NATIVE_READY\n@@VTK_READY\n@@VTK_FRAME 1\n'
+        : '总耗时 42 ms\n准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
     });
     return child;
   };
@@ -240,6 +341,8 @@ function eventFrom(sender) { return { sender, senderFrame: sender.mainFrame }; }
 function mainEvent(harness) { return eventFrom(harness.owner); }
 
 async function run() {
+  await testCheckSupersededWhileWaitingForInitialFrame();
+  await testNavigationTimeoutCoversBudgetAndClosesViewer();
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'pcdnav-vtk-test-'));
   const executable = path.join(temporary, 'pcdnav_cli.exe');
   fs.writeFileSync(executable, 'mock');
@@ -413,6 +516,9 @@ async function run() {
     const first = await runPipeline(mainEvent(mainHarness), { pcd: 'first.pcd', debugVtk: true,
       groundVoxel: '6', groundClassify: '0.06', noiseRadius: '0.35', noiseNeighbors: '3' });
     assert.strictEqual(first.ok, true, 'READY 后必须先返回导出的成功结果');
+    assert.equal(first.timings.nativeTotalMs, 42, '构建耗时必须读取原生总耗时日志');
+    assert(Number.isFinite(first.timings.readExportMs) && first.timings.readExportMs >= 0,
+      '导出读取耗时必须来自单独计时');
     assert.deepStrictEqual(Array.from(first.payload.baseRegion), [0], '必须读取 base_region 原始层');
     assert.deepStrictEqual(Array.from(first.payload.layerMask), [0x80],
       '旧未分类实体必须迁移到已占据待定位且清除未知空间位');
@@ -461,7 +567,8 @@ async function run() {
     await assert.rejects(vtkCommand(mainEvent(mainHarness), 'view costmap 256 0 640 480'), /允许范围/,
                          '区域掩码不得超过 8 位');
     for (const [flag, value] of [['--ground-voxel','6'], ['--ground-classify','0.06'],
-      ['--noise-radius','0.35'], ['--noise-min-neighbors','3']]) {
+      ['--noise-radius','0.35'], ['--noise-min-neighbors','3'],
+      ['--time-limit','6'], ['--max-expansions','150000']]) {
       assert.strictEqual(children[0].argv[children[0].argv.indexOf(flag) + 1], value, `未转发参数 ${flag}`);
     }
     assert.strictEqual(children[0].argv[children[0].argv.indexOf('--ground-backend') + 1], 'local',
@@ -477,16 +584,24 @@ async function run() {
     const checkWaypoints = handlers.get('check-waypoints');
     const sameMap = { pcd: 'first.pcd', embeddedView: true, start: '0,0', goal: '3,4',
       vehicle: '3,1,1.5,0.5', margin: '.3', radius: '5' };
-    const checked = await checkWaypoints(mainEvent(mainHarness), { ...sameMap, goal: undefined });
+    const checked = await checkWaypoints(mainEvent(mainHarness), { ...sameMap, goal: undefined,
+      timeLimit: 9, maxExpansions: 300000, processingThreads: 16 });
     assert(checked.ok && checked.checks.length === 1, '只有起点也应直接在已有地图上检查车辆');
+    assert(children[0].commands.at(-1).endsWith(' 9 300000'),
+      '手动预检预算必须传入复用地图会话');
     const frameCountBeforePlan = firstSender.events.filter(event => event.channel === 'vtk-frame').length;
     children[0].planFrameDelayMs = 30;
-    const planned = await runPipeline(mainEvent(mainHarness), sameMap);
+    const planned = await runPipeline(mainEvent(mainHarness), { ...sameMap,
+      timeLimit: 11, maxExpansions: 350000, processingThreads: 16 });
     assert(planned.ok && planned.reusedMap && children.length === 1,
       '只改点位、平面车体尺寸或规划参数不得重新启动点云程序');
     assert.deepStrictEqual(Array.from(planned.planResult.points, point => [point.x, point.y]),
       [[0, 0], [3, 4]], '复用规划必须返回新路径点');
     assert.equal(planned.planResult.elapsed_ms, 3, '轻量规划响应保留C++耗时');
+    assert.deepStrictEqual(planned.timings, { readExportMs: 0 },
+      '轻量规划不把算法耗时冒充建图总耗时，也不重复读取整图导出');
+    assert(children[0].commands.at(-1).endsWith(' 11 350000'),
+      '手动规划预算必须传入复用地图会话');
     assert(!Object.hasOwn(planned, 'payload') && !Object.hasOwn(planned, 'stages'),
       '复用规划不得将整图图层或阶段点云重复跨IPC返回');
     assert.equal(firstSender.events.filter(event => event.channel === 'vtk-frame').length, frameCountBeforePlan,
@@ -563,6 +678,9 @@ async function run() {
     });
     assert(nativeResult.ok && nativeResult.nativeOutput && nativeResult.payload === null,
       '原生输出必须作为独立会话返回，不能伪装成代价地图载荷');
+    assert.equal(nativeResult.timings.nativeTotalMs, 37, '原生输出必须解析其构建总耗时');
+    assert(Number.isFinite(nativeResult.timings.readExportMs) && nativeResult.timings.readExportMs >= 0,
+      '原生元数据读取耗时必须有效');
     assert.deepStrictEqual(Array.from(nativeResult.nativeStages), ['raw', 'terrain'], 'grid_map 原生输出只能提供原始点云与高程模型阶段');
     const nativeChild = nativeHarness.children[0];
     assert.deepStrictEqual(Array.from(nativeChild.argv), [

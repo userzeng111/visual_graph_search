@@ -17,6 +17,7 @@
 
 #include "c2cdist.h"
 #include <cmath>
+#include <cstdint>
 
 
 void c2cdist::calCloud2CloudDist(Cloth           & cloth,
@@ -28,8 +29,14 @@ void c2cdist::calCloud2CloudDist(Cloth           & cloth,
 
     const int maxCol = cloth.num_particles_width - 1;
     const int maxRow = cloth.num_particles_height - 1;
+    const int pointCount = static_cast<int>(pc.size());
+    std::vector<std::uint8_t> is_ground(pc.size(), 0);
+#ifdef CSF_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(processing_threads_) if(processing_threads_ > 1 && pointCount >= 1024)
+#endif
+    for (int point_index = 0; point_index < pointCount; ++point_index) {
+        const std::size_t i = static_cast<std::size_t>(point_index);
 
-    for (std::size_t i = 0; i < pc.size(); i++) {
         double pc_x = pc[i].x;
         double pc_z = pc[i].z;
 
@@ -82,9 +89,14 @@ void c2cdist::calCloud2CloudDist(Cloth           & cloth,
         double height_var = fxy - pc[i].y;
 
         if (std::fabs(height_var) < class_treshold) {
-            groundIndexes.push_back(i);
+            is_ground[i] = 1;
+        }
+    }
+    for (int point_index = 0; point_index < pointCount; ++point_index) {
+        if (is_ground[static_cast<std::size_t>(point_index)] != 0) {
+            groundIndexes.push_back(point_index);
         } else {
-            offGroundIndexes.push_back(i);
+            offGroundIndexes.push_back(point_index);
         }
     }
 }

@@ -289,6 +289,78 @@ void testSuccessfulPlanAcknowledgesAfterFailedRefresh() {
           "规划刷新渲染失败必须先报告VTK错误，随后仍返回成功的规划结果");
 }
 
+void testNavigationBudgetsAndLegacyCommands() {
+  std::filesystem::create_directories(std::filesystem::u8path(u8"规划预算"));
+  auto fixture = makeNavigationFixture(false, true, 0.8);
+  pcdnav::controllers::EmbeddedNavigationSession session(
+      fixture.stages, fixture.ground, fixture.map, fixture.path, fixture.initial_plan,
+      fixture.options, fixture.planner, "规划预算会话", "规划预算/vtk_frame.png",
+      [](const pcdnav::EmbeddedNavigationScene&) { return std::uint64_t{501}; });
+  std::istringstream commands(
+      "check 501 0.5 0.3 0 0.4 grid 0 1 1 2 2 auto 0.1 1000\n"
+      "plan 502 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto 0.1 1000\n"
+      "plan 507 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto\n"
+      "plan 503 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto 0.09 1000\n"
+      "plan 504 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto 6 999\n"
+      "plan 505 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto 6 5000001\n"
+      "plan 506 0.5 0.3 0 0.4 grid 0 1 2 2 2 auto 6 2 auto 6 1000 extra\n"
+      "close\n");
+  std::ostringstream output;
+  session.run(commands, output);
+  const auto text = output.str();
+  require(text.find("@@NAV_RESULT 501 {\"ok\":true") != std::string::npos &&
+              text.find("@@NAV_RESULT 502 {\"ok\":true") != std::string::npos &&
+              text.find("@@NAV_RESULT 507 {\"ok\":true") != std::string::npos,
+          "新协议的检查与规划预算必须被接受；实际输出：\n" + text);
+  for (const auto id : {503, 504, 505, 506}) {
+    require(text.find("@@NAV_RESULT " + std::to_string(id) + " {\"ok\":false") !=
+                std::string::npos,
+            "越界或多余规划预算必须拒绝，编号=" + std::to_string(id) +
+                "；实际输出：\n" + text);
+  }
+
+  std::filesystem::create_directories(std::filesystem::u8path(u8"规划预算搜索"));
+  auto search_fixture = makeNavigationFixture(false, true, 0.8);
+  search_fixture.map.rows = 40;
+  search_fixture.map.cols = 65;
+  search_fixture.map.resolution = 0.2;
+  const auto cells = static_cast<std::size_t>(search_fixture.map.rows) * search_fixture.map.cols;
+  search_fixture.map.region.assign(cells, 0);
+  search_fixture.map.lethal.assign(cells, 0);
+  search_fixture.map.inflated.assign(cells, 0);
+  search_fixture.map.ground_z.assign(cells, 0.0);
+  search_fixture.map.ceiling_z.assign(cells, std::numeric_limits<double>::infinity());
+  for (int row = 0; row < search_fixture.map.rows; ++row) {
+    const auto wall = static_cast<std::size_t>(search_fixture.map.index(row, 32));
+    search_fixture.map.region[wall] = 1;
+    search_fixture.map.lethal[wall] = 1;
+  }
+  pcdnav::controllers::EmbeddedNavigationSession search_session(
+      search_fixture.stages, search_fixture.ground, search_fixture.map, search_fixture.path,
+      search_fixture.initial_plan, search_fixture.options, search_fixture.planner,
+      "搜索预算会话", "规划预算搜索/vtk_frame.png",
+      [](const pcdnav::EmbeddedNavigationScene&) { return std::uint64_t{601}; });
+  std::istringstream search_commands(
+      "plan 508 0.5 0.3 0 0.4 hybrid 0 1 2 2 4 0 10 4 0 120 1000\n"
+      "plan 509 0.5 0.3 0 0.4 hybrid 0 1 2 2 4 0 10 4 0 120 5000000\n"
+      "close\n");
+  std::ostringstream search_output;
+  search_session.run(search_commands, search_output);
+  const auto search_text = search_output.str();
+  const auto limited = search_text.find("@@NAV_RESULT 508 ");
+  const auto expanded = search_text.find("@@NAV_RESULT 509 ");
+  require(limited != std::string::npos && expanded != std::string::npos,
+          "预算对照的规划请求必须都返回协议应答；实际输出：\n" + search_text);
+  const auto limited_end = search_text.find('\n', limited);
+  const auto expanded_end = search_text.find('\n', expanded);
+  const auto limited_result = search_text.substr(limited, limited_end - limited);
+  const auto expanded_result = search_text.substr(expanded, expanded_end - expanded);
+  require(limited_result.find("达到扩展预算") != std::string::npos &&
+              expanded_result.find("搜索队列耗尽") != std::string::npos &&
+              expanded_result.find("达到扩展预算") == std::string::npos,
+          "嵌入会话必须将maxExpansions实际应用到Hybrid搜索；实际输出：\n" + search_text);
+}
+
 void testInitialValidationFailuresStayFatalButFrameWriteFailuresAreLocal() {
   auto fixture = makeNavigationFixture(false, true, 0.8);
   pcdnav::controllers::EmbeddedNavigationSession invalid_navigation(
@@ -408,6 +480,7 @@ int main() {
     testConcurrentNavigationSessionsKeepTheirOwnState();
     testCameraActionIsNotReplayedAfterRendererFailure();
     testSuccessfulPlanAcknowledgesAfterFailedRefresh();
+    testNavigationBudgetsAndLegacyCommands();
     testInitialValidationFailuresStayFatalButFrameWriteFailuresAreLocal();
     testRendererFailureAndNativeProtocolAreSessionLocal();
     std::cout << "内嵌视图协议和会话隔离通过\n";

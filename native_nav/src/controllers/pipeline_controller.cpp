@@ -99,7 +99,9 @@ int runPipeline(PipelineRequest request,const PipelineViews& views,std::ostream&
       }
       return 0;
     }
-    output<<"计算线程上限 "<<processingThreadCount(opt.processing_threads)<<"（配置 "<<opt.processing_threads<<"；CSF布料约束串行）\n";
+    output<<"计算线程上限 "<<processingThreadCount(opt.processing_threads)<<"（配置 "<<opt.processing_threads;
+    if(opt.ground_backend=="csf")output<<"；CSF布料迭代串行";
+    output<<"）\n";
     stages=preparePointCloud(stages.raw,opt,roi,emitStage);
     output<<"[1] 原始点云 "<<stages.raw->size()<<"\n";VtkScene scene;scene.cloud=stages.raw;stage(scene,"1 原始离线地图","01_raw.png");
     output<<"[2] "<<(opt.voxel_size>0?"体素降采样":"未降采样（保留原始点）")<<" "<<stages.voxel->size()<<"\n";scene.cloud=stages.voxel;stage(scene,"2 体素降采样","02_voxel.png");
@@ -209,7 +211,16 @@ int runPipeline(PipelineRequest request,const PipelineViews& views,std::ostream&
     scene={};scene.costmap=&cm;scene.path=&display;scene.vehicle=&opt.vehicle;stage(scene,"6 局部地面代价地图与固定车高","06_costmap_3d.png");
     scene.top_view=true;stage(scene,"7 代价地图俯视与离线路径","07_costmap_top.png");
     if(!png.empty()) {auto parent=fs::u8path(png).parent_path();if(!parent.empty())fs::create_directories(parent);show(scene,"代价地图俯视",png,false);}
-    if(!out.empty()){std::string error;if(!exportForUi(cm,plan,ground,stages,opt,out,error))throw std::runtime_error(error);output<<"导出目录："<<out<<"\n";}
+    if(!out.empty()) {
+      const auto export_started=std::chrono::steady_clock::now();
+      std::string error;
+      if(!exportForUi(cm,plan,ground,stages,opt,out,error))throw std::runtime_error(error);
+      const auto export_ms=std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now()-export_started).count();
+      emitStage(pipelineStage("export",export_ms,false,cm.region.size(),"cells",
+          cm.region.size(),"cells"));
+      output<<"导出目录："<<out<<"\n";
+    }
     output<<"总耗时 "<<std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now()-t0).count()<<" ms\n";
     if(embedded) {
       output<<"@@NAV_READY 1\n";

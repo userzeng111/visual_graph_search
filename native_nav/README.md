@@ -9,7 +9,7 @@
 从仓库根目录构建：
 
 ```powershell
-cmake -S native_nav -B native_nav/build -G "Visual Studio 17 2022" -A x64
+cmake -S native_nav -B native_nav/build -G "Visual Studio 17 2022" -A x64 -DPCDNAV_ENABLE_OPENMP=ON -DPCDNAV_CSF_ENABLE_OPENMP=ON
 cmake --build native_nav/build --config Release -j 8
 ```
 
@@ -30,7 +30,9 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 
 主窗口普通手动点位通过嵌入式 C++ 会话预检和规划，修改车高/顶部余量或建图参数才重建；开启膨胀时车长、车宽和安全余量变化也需重建。复用规划只返回路径与预检结果，界面保留地图和二维底图。未指定朝向允许离散方向检查，显式朝向不变；候选位姿可放置不代表整段可达。`path.json` 保存路径和逐点检查，`ceiling_known.raw` 区分未知、开放和有限顶部；原始地图导出在同会话规划中不重写。
 
-各定制后端经`preparePointCloud`共用ROI、体素和前处理去噪，后续使用共同`CostmapAdapter`；没有跨构建中间点云缓存。主窗口按前处理、地面提取、网格分类、审核补全四阶段显示50项共享配置（含后端专用字段）；参数及显示选项自动保存。地面分离后默认只对非地面点再做孤立点去噪，VTK可逐阶段对照分离前、保留和剔除点。地面审核与补全再分成近地归一、疑似残影剔除、封闭小孔补全三组，各组开关和阈值独立显示、校验及导出统计。局部块拟合和邻域查询支持OpenMP；CSF布料模拟保持串行，无OpenMP时退回串行。原生算法输出仍绕过项目定制流程。参数范围、CLI 调用和实测限制见[分离后去噪与审核阶段配置](docs/20260930-分离后去噪与审核阶段配置.md)。
+各定制后端经`preparePointCloud`共用ROI、体素和前处理去噪，后续使用共同`CostmapAdapter`；没有跨构建中间点云缓存。主窗口按前处理、地面提取、网格分类、审核补全四阶段及独立性能设置显示52项共享配置（含后端专用字段）；参数及显示选项自动保存。地面分离后默认只对非地面点再做孤立点去噪，VTK可逐阶段对照分离前、保留和剔除点。地面审核与补全再分成近地归一、疑似残影剔除、封闭小孔补全三组，各组开关和阈值独立显示、校验及导出统计。局部块拟合、邻域查询和独立代价格分类支持OpenMP；CSF点转换和逐点分类可并行，布料迭代保持串行，无OpenMP时退回串行。性能设置可保存建图线程、单次搜索时间和Hybrid扩展预算；线程/预算变更不使地图过期，预算变更清除旧路，后续规划使用新值。原生算法输出仍绕过项目定制流程。参数范围、CLI 调用和实测限制见[分离后去噪与审核阶段配置](docs/20260930-分离后去噪与审核阶段配置.md)。
+
+本轮缓冲导出、分类复用与统一性能配置已通过双构建各11项CTest、六组Node、全图产物对照及真实界面验证，日常Release已同步；线程日志按后端限定CSF说明，2026-10-05用户验收后共同归档。8线程本机完整garden/park的自实现与CSF耗时中位数降低约30%–49%；完整数据、生效方式与测量限制见[建图导航性能设置与验证](docs/20261005-建图导航性能设置与验证.md)。
 
 低障默认先避让，必要时才检查条件通行；新增 `non_low_ceiling_z` 与 `non_low_ceiling_known.raw` 保留独立净空证据，原分类和 `lethal` 不改。`path.json` 增加端点条件与路线实际低障通行标记，主窗口和内嵌VTK同步显示。C++及真实地图回归通过，用户已认可，已与MVC重构共同归档；策略、类职责及复现命令见[低障优先避让与条件通行](docs/20260928-低障优先避让与条件通行.md)。
 
@@ -117,7 +119,9 @@ node native_nav/tests/check_native_output.js PCD/maps/lio_park_GlobalMap.pcd gri
 | `--planner hybrid\|grid` | 默认 `hybrid`；`grid` 仅输出栅格参考路径。 |
 | `--allow-reverse`、`--min-turn-radius`、`--safety-margin` | 倒车、转弯半径和安全余量。 |
 | `--screenshots 目录` | 保存各个 VTK 阶段 PNG（含分离后二次去噪对照），不弹窗。 |
-| `--threads 0\|1..64` | 线程上限；0自动最多8，1串行。无OpenMP时退回串行。 |
+| `--threads 0\|1..64` | 线程上限；0自动最多8，1串行。无OpenMP时退回串行；仅实际并行阶段使用，16不保证快于8。 |
+| `--time-limit` | 单次路径搜索时间上限（秒），默认6；UI提供0.1–120。多路段、Hybrid回退和低障重试会累计。CLI保留原有正数范围。 |
+| `--max-expansions` | Hybrid A*每次搜索扩展上限，默认150000；UI提供1000–5000000，CLI保留1–10000000。栅格A*不受此节点预算限制。 |
 | `--post-noise-radius`、`--post-noise-min-neighbors`、`--no-post-noise` | 分离后非地面点二次去噪，默认半径0.35m、最少邻居3；最后一项关闭该阶段。 |
 | `--noise-radius`、`--noise-min-neighbors` | 去噪邻域半径及最少邻居数，默认0.35m、3；稀疏地图需按点距调整。 |
 | `--ground-classify` | 地面点分类容差，默认0.06m，与拟合容差0.12m分开。 |

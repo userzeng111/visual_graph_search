@@ -5,7 +5,7 @@
 | 目录 | 上游 | 固定提交 | 许可证 | 本地适配 |
 | --- | --- | --- | --- | --- |
 | `grid_map` | https://github.com/ANYbotics/grid_map | `cdd0ea25724723302fa7c1a2e30e3fb8b0a578f4` | BSD-3-Clause，见 `grid_map/LICENSE` | 移除 ROS/YAML 参数和日志；保留 `grid_map_core` 与 `GridMapPclLoader` 的格内欧氏聚类、最低簇均值。参数由 `NativeParameters` 注入；修复 loader/processor 参数不同步、边界 `getIndex()` 未检查及百万空格分配。 |
-| `csf` | https://github.com/jianboqi/CSF | `d5952dade8011136a40544d78d970c8c959a10ba` | Apache-2.0，见 `csf/LICENSE` | 增加一次布料模拟同时返回地面索引和内存布料点的接口，避免上游默认导出写入工作目录；默认单线程。 |
+| `csf` | https://github.com/jianboqi/CSF | `d5952dade8011136a40544d78d970c8c959a10ba` | Apache-2.0，见 `csf/LICENSE` | 增加一次布料模拟同时返回地面索引和内存布料点的接口，避免上游默认导出写入工作目录；实例持有线程数，仅点转换与稳定逐点分类使用OpenMP。布料迭代及相邻粒子约束维持串行；原生输出实例默认1线程。 |
 
 上游算法输出只是地面候选或高程模型。车辆可通行性、多高度障碍、净空、未知区域和规划仍由 `CostmapAdapter` 统一处理。
 

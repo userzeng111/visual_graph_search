@@ -73,6 +73,7 @@ public:
 
     // set pointcloud from vector
     void setPointCloud(std::vector<csf::Point> points);
+    void setProcessingThreads(int processing_threads);
 
     // set point cloud from a two-dimentional array. it defines a N*3 point cloud by the given rows.
     // it is the method used to set point cloud from python (numpy array)
@@ -128,6 +129,7 @@ private:
 #else // ifdef _CSF_DLL_EXPORT_
     csf::PointCloud point_cloud;
 #endif // ifdef _CSF_DLL_EXPORT_
+    int processing_threads_ = 1;
 
 public:
 

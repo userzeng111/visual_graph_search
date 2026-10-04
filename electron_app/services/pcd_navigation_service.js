@@ -11,6 +11,24 @@ const {
   validateVtkCommand,
 } = require('./pipeline_data');
 
+function navigationTimeoutMs(mode, args) {
+  if (mode === 'check') return Math.min(2147483647, Math.max(15000, args.count * 250));
+  const segments = Math.max(1, args.count - 1);
+  // Hybrid 失败后还会尝试栅格回退；PreferAvoid 最坏还会按低障策略重试。
+  const attempts = (args.planner === 'hybrid' ? 2 : 1) * 2;
+  return Math.min(2147483647, 30000 + segments * (args.timeLimit * attempts * 1000 + 5000));
+}
+
+function pipelineTimings(log, readExportMs) {
+  const matches = [...String(log).matchAll(/(?:总耗时|原生构建耗时)\s+(\d+(?:\.\d+)?)\s*ms/g)];
+  const nativeTotalMs = matches.length ? Number(matches[matches.length - 1][1]) : 0;
+  return { nativeTotalMs, readExportMs };
+}
+
+function monotonicMs() {
+  return Number(process.hrtime.bigint()) / 1e6;
+}
+
 class PcdNavigationService {
   constructor({ spawnProcess = spawn, cliPath, tempDir = os.tmpdir(), env = process.env } = {}) {
     this.spawnProcess = spawnProcess;
@@ -193,16 +211,24 @@ class PcdNavigationService {
   }
 
   queueNavigation(viewer, mode, args) {
+    const checkSequence = mode === 'check' ? ++viewer.checkSequence : null;
+    if (mode === 'plan') ++viewer.checkSequence;
     const execute = async () => {
+      if (mode === 'check' && checkSequence !== viewer.checkSequence) {
+        return { ok: false, superseded: true, message: '预检请求已被更新请求取代' };
+      }
       if (!this.isActiveViewer(viewer) || !viewer.ready) throw new Error('地图会话已失效，请重新构建');
       await viewer.initialFramePromise;
       if (!this.isActiveViewer(viewer)) throw new Error('地图会话已关闭');
+      if (mode === 'check' && checkSequence !== viewer.checkSequence) {
+        return { ok: false, superseded: true, message: '预检请求已被更新请求取代' };
+      }
       return new Promise((resolve, reject) => {
         const id = ++this.navigationSequence;
         const timeout = setTimeout(() => {
           this.rejectNavigation(viewer, '等待原生规划响应超时，请重新构建地图');
           this.closeViewer(viewer);
-        }, mode === 'check' ? 15000 : Math.max(30000, args.count * 7000));
+        }, navigationTimeoutMs(mode, args));
         viewer.navAck = { id, resolve, reject, timeout };
         try {
           viewer.child.stdin.write(`${mode} ${id} ${args.text}\n`, (error) => {
@@ -319,7 +345,8 @@ class PcdNavigationService {
         const result = await this.queueNavigation(current, 'plan', args);
         if (!result.ok) throw new Error(result.message || '原生规划请求失败');
         this.emitLog({ onLog: forwardLog }, `${result.message}；规划耗时 ${result.elapsed_ms ?? '未知'} ms（未重建地图）\n`);
-        return { ok: !!result.success, reusedMap: true, planResult: result, exportDir: current.exportDir, logForwarded };
+        return { ok: !!result.success, reusedMap: true, planResult: result, exportDir: current.exportDir,
+          timings: { readExportMs: 0 }, logForwarded };
       } catch (error) {
         this.emitLog({ onLog: forwardLog }, `规划失败：${error.message}\n`);
         return { ok: false, log: error.message, reusedMap: true, logForwarded };
@@ -366,6 +393,7 @@ class PcdNavigationService {
           frameAck: null,
           navAck: null,
           navSupported: false,
+          checkSequence: 0,
           nativeOutput,
           nativeReady: false,
           vtkReady: false,
@@ -376,6 +404,7 @@ class PcdNavigationService {
         };
         if (embeddedView) this.activeViewer = viewer;
         let log = '';
+        let readExportMs = 0;
         let settled = false;
         const settle = (result) => {
           if (settled) return;
@@ -407,7 +436,9 @@ class PcdNavigationService {
           if (!this.isActiveViewer(viewer) || viewer.ready) return;
           viewer.ready = true;
           try {
+            const readStarted = monotonicMs();
             const exported = readExport(exportDir, { includeStageClouds: false, compactLayers: true });
+            readExportMs += monotonicMs() - readStarted;
             viewer.exported = exported;
             viewer.payloadReady = true;
             if (fs.existsSync(path.join(exportDir, 'costmap.png'))) this.lastExport = exportDir;
@@ -418,6 +449,7 @@ class PcdNavigationService {
               exportDir,
               payload: exported.payload,
               stages: exported.stages,
+              timings: pipelineTimings(log, readExportMs),
             });
             void this.publishLatestFrame(viewer);
           } catch (error) {
@@ -430,12 +462,15 @@ class PcdNavigationService {
           if (!this.isActiveViewer(viewer) || viewer.ready || !viewer.nativeReady || !viewer.vtkReady) return;
           viewer.ready = true;
           try {
+            const readStarted = monotonicMs();
             const native = readNativeExport(exportDir);
+            readExportMs += monotonicMs() - readStarted;
             viewer.native = native;
             viewer.payloadReady = true;
             if (fs.existsSync(path.join(exportDir, 'vtk_frame.png'))) this.lastExport = exportDir;
             settle({ ok: true, code: null, log, exportDir, nativeOutput: true,
-              nativeMeta: native.meta, nativeStages: native.stages, payload: null, stages: null });
+              nativeMeta: native.meta, nativeStages: native.stages, payload: null, stages: null,
+              timings: pipelineTimings(log, readExportMs) });
             void this.publishLatestFrame(viewer);
           } catch (error) {
             appendLog(`\n[原生输出读取失败] ${error}`);
@@ -539,7 +574,9 @@ class PcdNavigationService {
             return;
           }
           try {
+            const readStarted = monotonicMs();
             const exported = readExport(exportDir);
+            readExportMs += monotonicMs() - readStarted;
             if (fs.existsSync(path.join(exportDir, 'costmap.png'))) this.lastExport = exportDir;
             settle({
               ok: code === 0 && Boolean(exported.payload.result.success),
@@ -548,6 +585,7 @@ class PcdNavigationService {
               exportDir,
               payload: exported.payload,
               stages: exported.stages,
+              timings: pipelineTimings(log, readExportMs),
             });
           } catch (error) {
             appendLog(`\n[导出读取失败] ${error}`);

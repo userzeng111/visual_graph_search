@@ -22,7 +22,8 @@ const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'vtkP
   ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
 const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
   ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
-const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
+const settingDetailIds = [...pipeline.groups.filter(group => group.collapsible !== false)
+  .map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
 
 function collectSettings() {
   model.setFormSnapshot(view.readForm());
@@ -186,7 +187,15 @@ function cssToWorldNav(x, y) { return view.cssToWorldNav(x, y); }
 function regionMask() { return view.regionMask(); }
 function overlayMask() { return view.overlayMask(); }
 function updatePlanHint() { return view.updatePlanHint(); }
-function drawNav() { return view.drawNav(); }
+let lastNavDrawMs = 0;
+function drawNav() {
+  const started = typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
+  try { return view.drawNav(); }
+  finally {
+    const ended = typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
+    lastNavDrawMs = Math.max(0, ended - started);
+  }
+}
 function drawDebug() { return view.drawDebug(); }
 
 function showPipelineLog(text) {
@@ -383,7 +392,8 @@ for (const field of pipeline.fields) {
   $(id).addEventListener(event, () => {
     view.validatePipelineForm();
     updateGroundBackendControls();
-    mapParametersChanged();
+    if (field.affectsMap !== false) mapParametersChanged();
+    else if (field.affectsRoute) pathPointsChanged();
   });
 }
 mapParameterIds.push('roi');
@@ -601,6 +611,7 @@ async function run(useAuto = false, costmapOnly = false) {
     activePlanningElapsedMs = null;
   const clock = () => typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
   const clickedAt = clock();
+  let timingResult = null, navDrawMs = null;
   const mayReuseMap = !costmapOnly && !!state.navView && !state.mapNeedsRebuild;
   let replacementReady = false;
   view.clearPipelineProgress(costmapOnly ? '正在构建代价地图' : '正在运行规划');
@@ -621,6 +632,7 @@ async function run(useAuto = false, costmapOnly = false) {
   try {
     const options = collectPipelineOptions(useAuto, costmapOnly);
     const r = await bridge.runPipeline(options);
+    timingResult = r;
     if (!r.payload && !r.planResult) reportPipelineFailure(r, '未生成结果');
     if (!r.ok) $('logPanel').open = true;
     const isLightPlan = r.reusedMap === true && r.planResult && state.navView;
@@ -640,6 +652,7 @@ async function run(useAuto = false, costmapOnly = false) {
         const roles = useAuto ? ['自动起点', ...options.via.map((_, i) => `中间点 ${i + 1}`), '自动终点'] : waypointRoles(options);
         showWaypointChecks(state.navView.result.checks, roles);
       } else drawNav();
+      navDrawMs = lastNavDrawMs;
       // 复用规划只更新二维路径；原生侧会自行推送对应 VTK 路线帧，避免重建整幅三维场景。
       if (!isLightPlan) drawDebug();
       const m = state.navView.meta;
@@ -706,15 +719,20 @@ async function run(useAuto = false, costmapOnly = false) {
       : Number.isFinite(state.navView?.result?.elapsed_ms) ? state.navView.result.elapsed_ms
         : Number.isFinite(activePlanningElapsedMs) ? activePlanningElapsedMs : null;
     const statusBeforeTiming = $('statusNav').textContent;
-    const showRefreshTiming = () => {
+    const showTimingSummary = () => {
       if (runId !== runSequence) return;
-      const refreshMs = Math.max(0, clock() - clickedAt);
-      const timing = [`二维界面刷新 ${refreshMs.toFixed(0)} ms`];
+      const totalWaitMs = Math.max(0, clock() - clickedAt);
+      const timing = [`总等待 ${totalWaitMs.toFixed(0)} ms`];
       if (planningMs !== null) timing.unshift(`规划算法 ${planningMs.toFixed(0)} ms`);
+      const nativeMs = timingResult?.timings?.nativeTotalMs;
+      const exportReadMs = timingResult?.timings?.readExportMs;
+      if (Number.isFinite(nativeMs)) timing.push(`原生总耗时 ${Math.max(0, nativeMs).toFixed(0)} ms`);
+      if (Number.isFinite(exportReadMs)) timing.push(`导出读取 ${Math.max(0, exportReadMs).toFixed(0)} ms`);
+      if (navDrawMs !== null) timing.push(`本次二维绘制 ${navDrawMs.toFixed(1)} ms`);
       $('statusNav').textContent = `${statusBeforeTiming} | ${timing.join(' · ')}`;
     };
-    if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(showRefreshTiming);
-    else setTimeout(showRefreshTiming, 0);
+    if (typeof window.requestAnimationFrame === 'function') window.requestAnimationFrame(showTimingSummary);
+    else setTimeout(showTimingSummary, 0);
   }
 }
 
@@ -845,7 +863,8 @@ $('btnDefaults').onclick = () => {
   if (mapParameterIds.some(id => previous.values[id] !== settingsDefaults.values[id]) ||
       mapCheckIds.some(id => previous.checks[id] !== settingsDefaults.checks[id]) || inflationGeometryChanged) mapParametersChanged();
   else if (previous.values.veh !== settingsDefaults.values.veh) vehicleParametersChanged();
-  else if (['radius', 'margin', 'planner'].some(id => previous.values[id] !== settingsDefaults.values[id]) ||
+  else if (['radius', 'margin', 'planner', ...pipeline.fields.filter(field => field.affectsRoute).map(field => field.id)]
+      .some(id => previous.values[id] !== settingsDefaults.values[id]) ||
            ['reverse', 'smooth'].some(id => previous.checks[id] !== settingsDefaults.checks[id])) pathPointsChanged();
   else { drawNav(); requestVtkView(); }
   return saveSettingsSnapshot(collectSettings());

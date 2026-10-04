@@ -331,7 +331,8 @@ GroundResult extractCsfGround(const CloudPtr& cloud, const PipelineOptions& opti
   csf.params.rigidness = options.csf_rigidness;
   csf.params.interations = options.csf_iterations;
   csf.params.bSloopSmooth = options.csf_slope_smoothing;
-  csf.setPointCloud(csf_points);
+  csf.setProcessingThreads(processingThreadCount(options.processing_threads));
+  csf.setPointCloud(std::move(csf_points));
   std::vector<int> ground_indices, non_ground_indices;
   std::vector<double> cloth;
   // 调用上游一次模拟接口：分类与模型使用同一份布料结果，不产生 cloth_nodes.txt。

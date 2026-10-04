@@ -206,12 +206,16 @@ function mapSignature(options, { fsModule = fs, pathModule = path } = {}) {
   let source = null;
   try { const stat = fsModule.statSync(pcd); source = [stat.size, stat.mtimeMs]; } catch (_) { /* CLI 将报告文件读取失败。 */ }
   const values = pipeline.normalize(options);
-  return JSON.stringify([pcd.toLowerCase(), source, values,
+  const mapValues = Object.fromEntries(pipeline.fields
+    .filter((field) => field.affectsMap && (!field.backends || field.backends.includes(values.groundBackend)))
+    .map((field) => [field.option, values[field.option]]));
+  return JSON.stringify([pcd.toLowerCase(), source, mapValues,
     String(options.roi || '').replace(/\s/g, ''), height, headroom,
     values.inflate ? [length, width, Number(options.margin ?? .2)] : null]);
 }
 
 function navigationArguments(options, mode) {
+  const settings = pipeline.normalize(options);
   const [length, width] = vehicleValues(options);
   const margin = boundedNumber(String(options.margin ?? .2), '安全余量', 0, 10);
   const radius = boundedNumber(String(options.radius || 4), '转弯半径', .001, 1000);
@@ -231,8 +235,11 @@ function navigationArguments(options, mode) {
       boundedNumber(values[1], '路径点 Y', -1e6, 1e6),
       values.length === 3 ? boundedNumber(values[2], '车头朝向', -1e6, 1e6) : 'auto'].join(' ');
   });
-  return { count: points.length, text: [length, width, margin, radius, planner,
-    options.allowReverse ? 1 : 0, options.noSmooth ? 0 : 1, points.length, ...points].join(' ') };
+  return { count: points.length, planner, timeLimit: settings.timeLimit,
+    maxExpansions: settings.maxExpansions,
+    text: [length, width, margin, radius, planner, options.allowReverse ? 1 : 0,
+      options.noSmooth ? 0 : 1, points.length, ...points,
+      settings.timeLimit, settings.maxExpansions].join(' ') };
 }
 
 function validateVtkCommand(command) {

@@ -291,9 +291,21 @@ bool parseNavigationRequest(const io::EmbeddedCommandLine& command, const Vehicl
   planner.smooth = args[7] == "1";
   int count = 0;
   const int minimum_count = command.verb == "check" ? 1 : 2;
-  if (!io::parseEmbeddedInteger(args[8], minimum_count, 256, count) ||
-      args.size() != 9 + static_cast<std::size_t>(count) * 3) {
+  if (!io::parseEmbeddedInteger(args[8], minimum_count, 256, count)) {
     error = "路径点数量或坐标无效；坐标、航向必须为有限数值，未指定航向应填写 auto";
+    return false;
+  }
+  const std::size_t legacy_size = 9 + static_cast<std::size_t>(count) * 3;
+  if (args.size() == legacy_size + 2) {
+    int max_expansions = 0;
+    if (!number(args.size() - 2, 0.1, 120, planner.time_limit_s) ||
+        !io::parseEmbeddedInteger(args.back(), 1000, 5000000, max_expansions)) {
+      error = "规划预算超出范围；时间上限应为0.1至120秒，Hybrid扩展数应为1000至5000000";
+      return false;
+    }
+    planner.max_expansions = max_expansions;
+  } else if (args.size() != legacy_size) {
+    error = "路径点数量、坐标或规划预算无效；坐标、航向必须为有限数值";
     return false;
   }
 

@@ -1,4 +1,5 @@
 #include "pcdnav/algorithms/ground.hpp"
+#include "pcdnav/algorithms/costmap.hpp"
 #include "pcdnav/backends/ground.hpp"
 #include "pcdnav/parallel.hpp"
 
@@ -7,6 +8,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace {
 
@@ -94,8 +96,7 @@ void requireSameCsf(const GroundResult& first, const GroundResult& second) {
   requireSameCloud(first.obstacles, second.obstacles, "CSF非地面");
 }
 
-void testLocalGroundIsDeterministicAcrossThreads() {
-  const CloudPtr cloud = flatCloud();
+GroundOptions deterministicGroundOptions() {
   GroundOptions options;
   options.voxel_xy = 6.0;
   options.low_percentile = 100.0;
@@ -108,6 +109,70 @@ void testLocalGroundIsDeterministicAcrossThreads() {
   options.min_inlier_ratio = .5;
   options.min_coverage_ratio = .2;
   options.cluster_tolerance = .8;
+  return options;
+}
+
+void requireSameDoubles(const std::vector<double>& first,
+                        const std::vector<double>& second,
+                        const char* name) {
+  require(first.size() == second.size(),
+          std::string(name) + " 数量随线程数变化");
+  for (std::size_t i = 0; i < first.size(); ++i) {
+    require((std::isnan(first[i]) && std::isnan(second[i])) ||
+                first[i] == second[i],
+            std::string(name) + " 数值随线程数变化");
+  }
+}
+
+void testCostmapFinalCellsAreDeterministicAcrossThreads() {
+  const CloudPtr cloud = flatCloud();
+  const GroundOptions ground_options = deterministicGroundOptions();
+  const GroundResult ground = fitLocalGround(cloud, ground_options, 1);
+  PipelineOptions serial_options;
+  serial_options.ground = ground_options;
+  serial_options.resolution = .1;
+  serial_options.processing_threads = 1;
+  serial_options.enable_ground_completion = false;
+  PipelineOptions parallel_options = serial_options;
+  parallel_options.processing_threads = 4;
+
+  const Costmap serial = CostmapAdapter::convert(cloud, ground, serial_options);
+  const Costmap parallel = CostmapAdapter::convert(cloud, ground, parallel_options);
+  require(serial.region.size() >= 1024,
+          "代价图用例没有覆盖并行逐格分类阈值");
+  require(serial.rows == parallel.rows && serial.cols == parallel.cols &&
+              serial.origin_x == parallel.origin_x &&
+              serial.origin_y == parallel.origin_y,
+          "代价图几何随线程数变化");
+  require(serial.region == parallel.region &&
+              serial.base_region == parallel.base_region &&
+              serial.lethal == parallel.lethal &&
+              serial.inflated == parallel.inflated &&
+              serial.layer_mask == parallel.layer_mask &&
+              serial.unclassified == parallel.unclassified &&
+              serial.occupied == parallel.occupied &&
+              serial.ground_patch == parallel.ground_patch &&
+              serial.ground_surface == parallel.ground_surface &&
+              serial.ground_model_cell == parallel.ground_model_cell &&
+              serial.ground_evidence == parallel.ground_evidence,
+          "代价图分类或来源数组随线程数变化");
+  requireSameDoubles(serial.ground_z, parallel.ground_z, "代价图地面高程");
+  requireSameDoubles(serial.reference_ground_z, parallel.reference_ground_z,
+                     "代价图参考地面高程");
+  requireSameDoubles(serial.ceiling_z, parallel.ceiling_z, "代价图障碍顶高程");
+  requireSameDoubles(serial.non_low_ceiling_z, parallel.non_low_ceiling_z,
+                     "代价图非低障顶高程");
+  requireSameDoubles(serial.cost, parallel.cost, "代价图通行代价");
+  requireSameCloud(serial.low_points, parallel.low_points, "代价图低障点");
+  requireSameCloud(serial.body_points, parallel.body_points, "代价图车体障碍点");
+  requireSameCloud(serial.high_points, parallel.high_points, "代价图高空障碍点");
+  requireSameCloud(serial.unclassified_points, parallel.unclassified_points,
+                   "代价图待定点");
+}
+
+void testLocalGroundIsDeterministicAcrossThreads() {
+  const CloudPtr cloud = flatCloud();
+  const GroundOptions options = deterministicGroundOptions();
 
   const GroundResult serial = fitLocalGround(cloud, options, 1);
   const GroundResult parallel = fitLocalGround(cloud, options, 4);
@@ -155,6 +220,7 @@ int main() {
   try {
     testLocalGroundIsDeterministicAcrossThreads();
     testCsfSamplingIsDeterministicAcrossThreads();
+    testCostmapFinalCellsAreDeterministicAcrossThreads();
     testThreadLimitValidation();
   } catch (const std::exception& error) {
     std::cerr << "并行地面分离测试失败：" << error.what() << '\n';

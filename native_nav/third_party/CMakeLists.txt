@@ -47,11 +47,12 @@ add_library(pcdnav_csf STATIC ${PCDNAV_CSF_SOURCES})
 target_include_directories(pcdnav_csf PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/csf/src)
 target_link_libraries(pcdnav_csf PUBLIC pcdnav_build_options)
 
-# 默认单线程：CSF 上游在进程级设置 OpenMP 线程，多个地图构建并发时会相互影响。
-# 确认并发行为后才允许显式打开。
-option(PCDNAV_CSF_ENABLE_OPENMP "为 CSF 启用 OpenMP" OFF)
-if(PCDNAV_CSF_ENABLE_OPENMP)
-  find_package(OpenMP REQUIRED)
+# CSF 仅并行点坐标转换与逐点分类，线程数由每个 CSF 实例持有。
+# 布料迭代与约束保持串行；原生输出实例默认为单线程。
+option(PCDNAV_CSF_ENABLE_OPENMP "为 CSF 启用 OpenMP" ${PCDNAV_ENABLE_OPENMP})
+if(PCDNAV_CSF_ENABLE_OPENMP AND PCDNAV_ENABLE_OPENMP AND OpenMP_CXX_FOUND)
   target_compile_definitions(pcdnav_csf PRIVATE CSF_USE_OPENMP)
   target_link_libraries(pcdnav_csf PRIVATE OpenMP::OpenMP_CXX)
+elseif(PCDNAV_CSF_ENABLE_OPENMP)
+  message(STATUS "CSF 未启用 OpenMP，按串行执行")
 endif()

@@ -19,7 +19,8 @@ try {
       noiseNeighbors: '4', supportRadius: '0', obstacleGroundRadius: '4', maxStep: '0',
       groundBackend: 'csf', gridClusterTolerance: '.2', gridMinClusterPoints: '5',
       csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
-      processingThreads: '4', postNoiseRadius: '.4', postNoiseNeighbors: '5',
+      processingThreads: '16', timeLimit: '12.5', maxExpansions: '250000',
+      postNoiseRadius: '.4', postNoiseNeighbors: '5',
       normalizeMaxCells: '3', normalizeMaxPoints: '10', normalizeMaxDepth: '.1', normalizeMinNeighbors: '6',
       ghostMaxCells: '3', ghostMaxPoints: '10', ghostMaxDepth: '.15', ghostMinNeighbors: '5', ghostMeanNeighbors: '6',
       completionMaxCells: '4', completionMaxSpan: '.8',
@@ -57,6 +58,9 @@ try {
   assert.equal(loaded.settings.values.voxel, '0');
   assert.equal(loaded.settings.values.groundBackend, 'csf');
   assert.equal(loaded.settings.values.csfIterations, '600');
+  assert.equal(loaded.settings.values.processingThreads, '16', '线程设置必须跨重启保存');
+  assert.equal(loaded.settings.values.timeLimit, '12.5', '规划时间预算必须跨重启保存');
+  assert.equal(loaded.settings.values.maxExpansions, '250000', '规划扩展预算必须跨重启保存');
   assert.equal(loaded.settings.checks.csfSlopeSmoothing, false);
   assert.equal(loaded.settings.checks.smooth, false);
   assert.equal(loaded.settings.overlayMask, 0);
@@ -73,6 +77,7 @@ try {
     !Object.hasOwn(legacy.settings.values, 'vtkPointSize'), '旧倍率值必须忽略，由界面使用1像素默认值');
 
   const partial = writeSettings(file, { values: { veh: '无效', radius: 'Infinity', noiseNeighbors: '1.2', stageSel: '旧阶段',
+    timeLimit: '0.05', maxExpansions: '900',
     groundBackend: 'unknown', csfRigidness: '4' }, checks: { smooth: 'false', reverse: false, csfSlopeSmoothing: 'false' }, regionMask: -1 }, loaded.settings);
   assert(partial.warning.includes('车辆尺寸'));
   assert.equal(partial.settings.values.veh, sample.values.veh);
@@ -81,6 +86,8 @@ try {
   assert.equal(partial.settings.values.stageSel, 'terrain');
   assert.equal(partial.settings.values.groundBackend, 'csf');
   assert.equal(partial.settings.values.csfRigidness, '3');
+  assert.equal(partial.settings.values.timeLimit, '12.5', '非法时间预算不得覆盖上次有效配置');
+  assert.equal(partial.settings.values.maxExpansions, '250000', '非法扩展预算不得覆盖上次有效配置');
   assert.equal(partial.settings.checks.csfSlopeSmoothing, false);
   assert.equal(partial.settings.checks.reverse, false);
   assert.equal(partial.settings.checks.smooth, false);

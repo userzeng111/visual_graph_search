@@ -6,7 +6,8 @@
     ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
   const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
     ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
-  const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
+  const settingDetailIds = [...pipeline.groups.filter(group => group.collapsible !== false)
+    .map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
 
   const createModel = () => {
     const state = {

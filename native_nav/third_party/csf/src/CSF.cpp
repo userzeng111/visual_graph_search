@@ -23,6 +23,7 @@
 #include "Rasterization.h"
 #include "c2cdist.h"
 #include <fstream>
+#include <stdexcept>
 
 
 CSF::CSF(int index) {
@@ -49,12 +50,19 @@ CSF::CSF() {
 CSF::~CSF()
 {}
 
+void CSF::setProcessingThreads(int processing_threads) {
+    if (processing_threads < 1 || processing_threads > 64) {
+        throw std::invalid_argument("CSF 线程数必须在 1 到 64 之间");
+    }
+    processing_threads_ = processing_threads;
+}
+
 void CSF::setPointCloud(std::vector<csf::Point> points) {
     point_cloud.resize(points.size());
 
     int pointCount = static_cast<int>(points.size());
     #ifdef CSF_USE_OPENMP
-    #pragma omp parallel for
+    #pragma omp parallel for schedule(static) num_threads(processing_threads_) if(processing_threads_ > 1 && pointCount >= 1024)
     #endif
     for (int i = 0; i < pointCount; i++) {
         csf::Point las;
@@ -68,6 +76,9 @@ void CSF::setPointCloud(std::vector<csf::Point> points) {
 void CSF::setPointCloud(double *points, int rows, int cols) {
 	point_cloud.resize(rows);
     #define A(i, j) points[i * cols + j]
+#ifdef CSF_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(processing_threads_) if(processing_threads_ > 1 && rows >= 1024)
+#endif
     for (int i = 0; i < rows; i++) {
         point_cloud[i] = {A(i, 0), -A(i, 2) , A(i, 1)};
     }
@@ -78,6 +89,9 @@ void CSF::setPointCloud(double *points, int rows, int cols) {
 void CSF::setPointCloud(double *points, int rows) {
 	#define Mat(i, j) points[i + j * rows]
 	point_cloud.resize(rows);
+#ifdef CSF_USE_OPENMP
+#pragma omp parallel for schedule(static) num_threads(processing_threads_) if(processing_threads_ > 1 && rows >= 1024)
+#endif
     for (int i = 0; i < rows; i++) {
         point_cloud[i] = {Mat(i, 0), -Mat(i, 2) , Mat(i, 1)};
     }
@@ -87,7 +101,7 @@ void CSF::setPointCloud(csf::PointCloud& pc) {
     point_cloud.resize(pc.size());
     int pointCount = static_cast<int>(pc.size());
     #ifdef CSF_USE_OPENMP
-    #pragma omp parallel for
+    #pragma omp parallel for schedule(static) num_threads(processing_threads_) if(processing_threads_ > 1 && pointCount >= 1024)
     #endif
     for (int i = 0; i < pointCount; i++) {
         csf::Point las;
@@ -186,7 +200,7 @@ void CSF::do_filtering(std::vector<int>& groundIndexes,
     auto cloth = do_cloth();
     if (exportCloth)
         cloth.saveToFile();
-    c2cdist c2c(params.class_threshold);
+    c2cdist c2c(params.class_threshold, processing_threads_);
     c2c.calCloud2CloudDist(cloth, point_cloud, groundIndexes, offGroundIndexes);
 }
 
@@ -196,7 +210,7 @@ void CSF::do_filtering_with_cloth(std::vector<int>& groundIndexes,
     auto cloth = do_cloth();
     // toVector 返回原始地图 XYZ；不调用 saveToFile，避免污染当前工作目录。
     clothCoordinates = cloth.toVector();
-    c2cdist c2c(params.class_threshold);
+    c2cdist c2c(params.class_threshold, processing_threads_);
     c2c.calCloud2CloudDist(cloth, point_cloud, groundIndexes, offGroundIndexes);
 }
 

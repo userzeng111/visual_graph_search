@@ -26,7 +26,8 @@
 class c2cdist {
 public:
 
-    c2cdist(double threshold) : class_treshold(threshold) {}
+    c2cdist(double threshold, int processing_threads = 1)
+        : class_treshold(threshold), processing_threads_(processing_threads) {}
 
     ~c2cdist() {}
 
@@ -40,6 +41,7 @@ public:
 private:
 
     double class_treshold; //
+    int processing_threads_;
 };
 
 

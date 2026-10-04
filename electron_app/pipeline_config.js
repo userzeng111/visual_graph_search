@@ -7,6 +7,7 @@
     { id: 'ground', title: '2 · 地面提取', description: '在顶部选择建图算法；这里调整对应的地面提取参数。' },
     { id: 'costmap', title: '3 · 网格与障碍分类', description: '根据局部地面及固定车高分类，同格可保留多种高度层。' },
     { id: 'refinement', title: '4 · 地面审核与补全', description: '三个独立步骤：近地归一 → 残影剔除 → 封闭小孔补全。参数可收紧现行门槛；无可靠支撑或存在真实实体时始终保留。' },
+    { id: 'performance', title: '性能设置', collapsible: false, description: '建图线程数在下次实际建图时生效；规划预算只约束之后发起的路径搜索，按单次搜索计。' },
   ];
   const fields = [
     { id: 'groundBackend', option: 'groundBackend', flag: '--ground-backend', type: 'select', group: 'ground', label: '代价地图算法', default: 'local', choices: [['local', '自实现局部平面'], ['csf', 'CSF 地面分离'], ['grid_map', 'grid_map 高程']] },
@@ -14,7 +15,9 @@
     { id: 'noiseFilterEnabled', option: 'noiseFilterEnabled', falseFlag: '--no-noise', type: 'boolean', group: 'preprocess', label: '孤立点去噪', default: true },
     { id: 'noiseRadius', option: 'noiseRadius', flag: '--noise-radius', group: 'preprocess', label: '去噪邻域半径', unit: 'm', default: .35, min: .001, step: .05, enabledBy: 'noiseFilterEnabled' },
     { id: 'noiseNeighbors', option: 'noiseNeighbors', flag: '--noise-min-neighbors', group: 'preprocess', label: '最少邻居数', default: 3, min: 1, max: 10000000, integer: true, enabledBy: 'noiseFilterEnabled' },
-    { id: 'processingThreads', option: 'processingThreads', flag: '--threads', group: 'preprocess', label: '计算线程数', default: 0, min: 0, max: 64, integer: true, hint: '0自动（最多8），1串行对照。并行局部块、邻域查询及CSF模型采样；CSF布料约束仍串行。' },
+    { id: 'processingThreads', option: 'processingThreads', flag: '--threads', group: 'performance', label: '建图计算线程数', default: 0, min: 0, max: 64, integer: true, affectsMap: false, hint: '0自动（最多8）；手动可设1–64，1为串行对照。修改后不使当前地图过期，下次重新建图时生效。CSF布料约束仍串行。' },
+    { id: 'timeLimit', option: 'timeLimit', flag: '--time-limit', group: 'performance', label: '单次搜索时间上限', unit: '秒', default: 6, min: .1, max: 120, step: .1, affectsMap: false, affectsRoute: true, hint: '之后的每次路径搜索各自受此时限约束；修改任一规划预算会清除旧路径并触发点位预检，但预检规则和耗时限制不受搜索预算影响。多路段、Hybrid/栅格回退及低障重试可能累计等待。' },
+    { id: 'maxExpansions', option: 'maxExpansions', flag: '--max-expansions', group: 'performance', label: 'Hybrid A* 最大扩展数', default: 150000, min: 1000, max: 5000000, integer: true, affectsMap: false, affectsRoute: true, hint: '只限制之后发起的Hybrid A*路径搜索；提高上限会增加搜索机会和CPU使用，栅格A*不受此项限制。' },
     { id: 'groundVoxel', option: 'groundVoxel', flag: '--ground-voxel', group: 'ground', label: '局部地面块', unit: 'm', default: 6, min: .001, step: .5, backends: ['local'] },
     { id: 'groundLowPercentile', option: 'groundLowPercentile', flag: '--ground-low-percentile', group: 'ground', label: '低位候选分位', unit: '%', default: 30, min: .001, max: 100, step: 1, backends: ['local'] },
     { id: 'groundInlier', option: 'groundInlier', flag: '--ground-inlier', group: 'ground', label: '近地审核 / 拟合容差', unit: 'm', default: .12, min: .001, step: .01, hint: '共用近地审核阈值；自实现还用于平面拟合。' },

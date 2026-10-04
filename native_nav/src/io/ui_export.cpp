@@ -1,6 +1,8 @@
 #include "pcdnav/io/ui_export.hpp"
 #include "pcdnav/parallel.hpp"
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <filesystem>
 #include <fstream>
 #include <cstdint>
@@ -9,6 +11,7 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <type_traits>
 
 namespace pcdnav {
 namespace fs = std::filesystem;
@@ -31,6 +34,50 @@ static std::string quoted(const std::string& s) {
 }
 static void number(std::ostream& f,double value) {
   if(std::isfinite(value)) f<<value; else f<<"null";
+}
+// 大数组使用固定缓冲和原有10位有效数字，避免逐值流格式化与小块写入。
+// 显式flush使写入异常仍由exportForUi统一报告，析构不执行可能抛错的写入。
+class NumericBuffer {
+ public:
+  explicit NumericBuffer(std::ostream& output) : output_(output) {}
+  void separator(char value) {
+    if(size_==buffer_.size())flush();
+    buffer_[size_++]=value;
+  }
+  void append(double value) {
+    if(buffer_.size()-size_<64)flush();
+    if(!std::isfinite(value)) {
+      std::memcpy(buffer_.data()+size_,"null",4);size_+=4;return;
+    }
+    const auto result=std::to_chars(buffer_.data()+size_,buffer_.data()+buffer_.size(),
+                                    value,std::chars_format::general,10);
+    finishNumber(result);
+  }
+  void append(std::int64_t value) {
+    if(buffer_.size()-size_<32)flush();
+    finishNumber(std::to_chars(buffer_.data()+size_,buffer_.data()+buffer_.size(),value));
+  }
+  void flush() {
+    output_.write(buffer_.data(),static_cast<std::streamsize>(size_));size_=0;
+  }
+ private:
+  void finishNumber(const std::to_chars_result& result) {
+    if(result.ec!=std::errc{})throw std::runtime_error("导出数值格式化失败");
+    size_=static_cast<std::size_t>(result.ptr-buffer_.data());
+  }
+  std::ostream& output_;
+  std::array<char,65536> buffer_{};
+  std::size_t size_=0;
+};
+template<class T>
+static void numberArray(std::ostream& output,const std::vector<T>& values) {
+  NumericBuffer buffer(output);
+  for(size_t i=0;i<values.size();++i) {
+    if(i)buffer.separator(',');
+    if constexpr(std::is_floating_point_v<T>)buffer.append(static_cast<double>(values[i]));
+    else buffer.append(static_cast<std::int64_t>(values[i]));
+  }
+  buffer.flush();
 }
 static void point(std::ostream& f,const PathPoint& p) {
   f<<"{\"x\":";number(f,p.x);f<<",\"y\":";number(f,p.y);
@@ -83,14 +130,19 @@ bool exportPlanForUi(const PlanResult& plan,const std::string& directory,std::st
 }
 static void xyz(const CloudPtr& cloud,const fs::path& p) {
   auto f=output(p);
+  NumericBuffer buffer(f);
   if(cloud) {
     const size_t step=std::max<size_t>(1,(cloud->size()+149999)/150000);
     for(size_t i=0;i<cloud->size();i+=step) {
       const auto& q=cloud->points[i];
-      if(std::isfinite(q.x)&&std::isfinite(q.y)&&std::isfinite(q.z)) f<<q.x<<' '<<q.y<<' '<<q.z<<'\n';
+      if(std::isfinite(q.x)&&std::isfinite(q.y)&&std::isfinite(q.z)) {
+        buffer.append(static_cast<double>(q.x));buffer.separator(' ');
+        buffer.append(static_cast<double>(q.y));buffer.separator(' ');
+        buffer.append(static_cast<double>(q.z));buffer.separator('\n');
+      }
     }
   }
-  f.close();
+  buffer.flush();f.close();
 }
 static size_t cloudSize(const CloudPtr& cloud) { return cloud ? cloud->size() : 0; }
 static size_t markedCells(const std::vector<uint8_t>& values) {
@@ -329,23 +381,23 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     f
       <<",\"vehicle_height\":"<<options.vehicle.height<<",\"headroom\":"<<options.vehicle.headroom<<",\"has_debug_stages\":true"
      <<",\"ground_z\":[";
-    for(size_t i=0;i<cm.ground_z.size();++i){if(i)f<<',';number(f,cm.ground_z[i]);}
+    numberArray(f,cm.ground_z);
     f<<"],\"ground_patch\":[";
-    for(size_t i=0;i<cm.ground_patch.size();++i){if(i)f<<',';f<<cm.ground_patch[i];}
+    numberArray(f,cm.ground_patch);
     f<<"],\"ground_surface\":[";
-    for(size_t i=0;i<cm.ground_surface.size();++i){if(i)f<<',';f<<cm.ground_surface[i];}
+    numberArray(f,cm.ground_surface);
     f<<"],\"ground_model_cell\":[";
-    for(size_t i=0;i<cm.ground_model_cell.size();++i){if(i)f<<',';f<<cm.ground_model_cell[i];}
+    numberArray(f,cm.ground_model_cell);
     f<<"],\"ground_evidence\":[";
-    for(size_t i=0;i<cm.ground_evidence.size();++i){if(i)f<<',';f<<static_cast<int>(cm.ground_evidence[i]);}
+    numberArray(f,cm.ground_evidence);
     f<<"],\"reference_ground_z\":[";
-    for(size_t i=0;i<cm.reference_ground_z.size();++i){if(i)f<<',';number(f,cm.reference_ground_z[i]);}
+    numberArray(f,cm.reference_ground_z);
     f<<"],\"ceiling_z\":[";
-    for(size_t i=0;i<cm.ceiling_z.size();++i){if(i)f<<',';number(f,cm.ceiling_z[i]);}
+    numberArray(f,cm.ceiling_z);
     f<<"],\"non_low_ceiling_z\":[";
-    for(size_t i=0;i<cm.non_low_ceiling_z.size();++i){if(i)f<<',';number(f,cm.non_low_ceiling_z[i]);}
+    numberArray(f,cm.non_low_ceiling_z);
     f<<"],\"cost\":[";
-    for(size_t i=0;i<cm.cost.size();++i){if(i)f<<',';number(f,cm.cost[i]);}
+    numberArray(f,cm.cost);
     f<<"],\"patches\":[";
     for(size_t i=0;i<ground.patches.size();++i) {
       if(i)f<<',';const auto& p=ground.patches[i];

@@ -53,7 +53,7 @@
     summary { cursor:pointer; padding:9px; font-size:12px; color:#c3d2e4; }
     .settings { padding:0 10px 8px; }
     .side-tabs { position:sticky; top:-12px; z-index:2; display:flex; gap:6px; padding:8px 0; background:#1c212a; }
-    .side-tab { margin:0; border:1px solid #3a4558; }
+    .side-tab { flex:1; min-width:0; margin:0; padding:8px 4px; border:1px solid #3a4558; font-size:12px; }
     .side-tab.active { background:#236eaf; border-color:#4d9bd5; }
     .side-panel[hidden] { display:none; }
     .pipeline-stage { margin:7px 0; background:#171d26; }
@@ -132,6 +132,7 @@
     <div class="side-tabs" role="tablist" aria-label="工作区">
       <button class="side-tab active" type="button" data-side-panel="waypoints" role="tab" aria-selected="true">导航选点</button>
       <button class="side-tab" type="button" data-side-panel="pipeline" role="tab" aria-selected="false">建图流程</button>
+      <button class="side-tab" type="button" data-side-panel="performance" role="tab" aria-selected="false">性能设置</button>
     </div>
     <section class="side-panel" id="side-waypoints" role="tabpanel">
     <h2>路径点与车辆规划</h2>
@@ -170,7 +171,13 @@
       <details class="pipeline-progress-details"><summary>阶段耗时与数量</summary><ol id="pipelineProgress" class="pipeline-progress" aria-label="处理阶段"></ol></details>
       <div id="pipelineValidation" class="hint" role="status">参数格式有效</div>
       <div id="pipelineSettings"></div>
-      <div class="hint">代价地图使用本页设置；原生输出固定采用官方默认参数。</div>
+      <div class="hint">代价地图使用本页设置；体素、栅格分辨率、CSF分辨率和迭代次数等质量参数仍在这里，修改后需重建且可能改变地图细节。原生输出固定采用官方默认参数。</div>
+    </section>
+    <section class="side-panel" id="side-performance" role="tabpanel" hidden>
+      <h2>性能设置</h2>
+      <div class="hint">线程数下次建图生效；搜索预算在之后的路径搜索中生效。性能设置不会使已建地图过期。</div>
+      <div id="performanceValidation" class="hint" role="status" aria-live="polite">参数格式有效</div>
+      <div id="performanceSettings"></div>
     </section>
     <button id="btnSave">保存代价地图 PNG</button>
     <div id="settingsStatus" class="hint" role="status">正在读取配置…</div>

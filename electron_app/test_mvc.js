@@ -17,7 +17,7 @@ const first = modelContext.PcdNavMVC.createModel();
 const second = modelContext.PcdNavMVC.createModel();
 first.state.pcd = 'D:/maps/first.pcd';
 first.setFormSnapshot({
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3', vtkPointScale: '2.5' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3', vtkPointScale: '2.5', processingThreads: '16', timeLimit: '12.5', maxExpansions: '250000' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
   regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, vtkSettings: false },
 });
@@ -37,17 +37,22 @@ assert.equal(request.noSmooth, true);
 assert.equal(request.csfSlopeSmoothing, false);
 assert.equal(request.voxel, 0, '数值零必须保留并转换为数字');
 assert.equal(request.supportRadius, 0, '合法的零支撑半径必须保留');
+assert.equal(request.processingThreads, 16, '建图线程应传入下一次建图请求');
+assert.equal(request.timeLimit, 12.5, '规划时间预算应传入后续请求');
+assert.equal(request.maxExpansions, 250000, 'Hybrid A*扩展预算应传入后续请求');
 assert.equal(request.roi, '0,0,1,1', 'ROI 应参与本次地图构建请求');
 assert.equal(request.vtkPointSize, undefined, 'VTK 点大小只影响模型显示，不得进入建图请求');
 assert.equal(mapSignature(request), mapSignature({ ...request, vtkPointSize: '20' }),
   'VTK 点大小变化不得污染地图签名或触发重建');
+assert.equal(mapSignature(request), mapSignature({ ...request, processingThreads: '32', timeLimit: '30', maxExpansions: '500000' }),
+  '性能参数变化不得使地图失效');
 
 const automatic = first.pipelineOptions(true, false);
 assert.equal(automatic.autoGoals, true);
 assert.equal(automatic.start, undefined);
 assert.equal(automatic.goal, undefined);
 assert.deepEqual(JSON.parse(JSON.stringify(first.settingsSnapshot())), {
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3', processingThreads: '16', timeLimit: '12.5', maxExpansions: '250000' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
   regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, vtkSettings: false },
 });

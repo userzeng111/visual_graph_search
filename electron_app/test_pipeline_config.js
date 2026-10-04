@@ -1,5 +1,7 @@
 'use strict';
 const assert = require('assert/strict');
+const fs = require('fs');
+const path = require('path');
 const config = require('./pipeline_config');
 const { mapSignature } = require('./services/pipeline_data');
 const { PcdNavigationService } = require('./services/pcd_navigation_service');
@@ -13,9 +15,26 @@ assert.equal(defaults.postNoiseEnabled, true);
 assert.equal(defaults.fragmentFilterEnabled, true);
 assert(config.cliArguments({ fragmentFilterEnabled: false }).includes('--no-fragment-filter'));
 assert.equal(defaults.processingThreads, 0);
+assert.equal(defaults.timeLimit, 6);
+assert.equal(defaults.maxExpansions, 150000);
+const performanceGroup = config.groups.find(group => group.id === 'performance');
+assert.match(performanceGroup.description, /之后发起的路径搜索/);
+assert.match(performanceGroup.description, /按单次搜索计/);
+assert.doesNotMatch(performanceGroup.description, /预检.*生效/);
+assert.match(config.fields.find(field => field.id === 'timeLimit').hint, /之后的每次路径搜索各自受此时限约束/);
+assert.match(config.fields.find(field => field.id === 'timeLimit').hint, /预检规则和耗时限制不受搜索预算影响/);
+assert.match(config.fields.find(field => field.id === 'maxExpansions').hint, /之后发起的Hybrid A\*路径搜索/);
+const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
+assert.match(html, /线程数下次建图生效；搜索预算在之后的路径搜索中生效/);
+assert.doesNotMatch(html, /更改路径搜索预算会清除当前路径并触发点位预检/);
+const performanceArgs = config.cliArguments({ processingThreads: 16, timeLimit: 12.5, maxExpansions: 250000 });
+assert.equal(performanceArgs[performanceArgs.indexOf('--threads') + 1], '16');
+assert.equal(performanceArgs[performanceArgs.indexOf('--time-limit') + 1], '12.5');
+assert.equal(performanceArgs[performanceArgs.indexOf('--max-expansions') + 1], '250000');
 assert.equal(defaults.normalizeMaxCells, 4);
 assert.equal(defaults.completionMaxSpan, 1);
-for (const bad of [{ processingThreads: 65 }, { processingThreads: -1 }, { postNoiseRadius: 0 },
+for (const bad of [{ processingThreads: 65 }, { processingThreads: -1 }, { timeLimit: .09 },
+  { timeLimit: 120.1 }, { maxExpansions: 999 }, { maxExpansions: 5000001 }, { postNoiseRadius: 0 },
   { normalizeMaxCells: 5 }, { normalizeMaxPoints: 13 }, { ghostMaxDepth: .19 }, { completionMaxCells: 10 }]) {
   assert.throws(() => config.normalize(bad), '新增参数不得越过已确认审核边界');
 }
@@ -46,7 +65,8 @@ for (const field of config.fields) {
   const original = { ...defaults, groundBackend: field.backends?.[0] || 'local' };
   const changed = { ...original, [field.option]: field.type === 'boolean' ? !field.default
     : field.type === 'select' ? 'csf' : field.default + (field.default === field.max ? -1 : 1) * (field.step ?? (field.integer ? 1 : .01)) };
-  assert.notEqual(mapSignature(original), mapSignature(changed), `参数变化未使地图签名失效：${field.id}`);
+  if (field.affectsMap === false) assert.equal(mapSignature(original), mapSignature(changed), `性能参数不得使地图签名失效：${field.id}`);
+  else assert.notEqual(mapSignature(original), mapSignature(changed), `参数变化未使地图签名失效：${field.id}`);
   const actualArgs = service.buildArguments(changed, false, 'test-output', false, changed.groundBackend);
   const expectedArgs = config.cliArguments(changed);
   for (let index = 0; index < expectedArgs.length;) {

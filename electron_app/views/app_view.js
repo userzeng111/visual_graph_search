@@ -14,26 +14,36 @@
       ...pipeline.fields.filter(field => field.type !== 'boolean').map(field => field.id)];
     const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
       ...pipeline.fields.filter(field => field.type === 'boolean').map(field => field.id)];
-    const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
+    const settingDetailIds = [...pipeline.groups.filter(group => group.collapsible !== false)
+      .map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
     let cachedRaster = null;
+    let decodedVtkGeneration = null;
+    let decodedVtkElapsedMs = null;
+    let pendingVtkDecode = null;
 
     function makePipelineControls() {
-      const root = $('pipelineSettings');
-      if (!root) return;
+      if (!$('pipelineSettings')) return;
       const fieldNodes = new Map();
       for (const group of pipeline.groups) {
-        const details = document.createElement('details');
+        const root = group.id === 'performance' ? $('performanceSettings') : $('pipelineSettings');
+        if (!root) continue;
+        const collapsible = group.collapsible !== false;
+        const details = document.createElement(collapsible ? 'details' : 'section');
         details.id = `pipeline-stage-${group.id}`;
         details.className = 'pipeline-stage';
-        const summary = document.createElement('summary');
-        summary.textContent = group.title;
-        details.append(summary);
+        if (collapsible) {
+          const summary = document.createElement('summary');
+          summary.textContent = group.title;
+          details.append(summary);
+        }
         const body = document.createElement('div');
         body.className = 'settings';
-        const description = document.createElement('div');
-        description.className = 'hint stage-description';
-        description.textContent = group.description;
-        body.append(description);
+        if (collapsible && group.description) {
+          const description = document.createElement('div');
+          description.className = 'hint stage-description';
+          description.textContent = group.description;
+          body.append(description);
+        }
         const refinementSections = new Map();
         if (group.id === 'refinement') {
           for (const [id, title] of [['normalization', '4.1 · 近地点归一'], ['ghost_removal', '4.2 · 疑似残影剔除'], ['completion', '4.3 · 封闭小孔补全']]) {
@@ -467,10 +477,11 @@ function validatePipelineForm() {
     classify.error.textContent = firstError;
     classify.wrapper.classList.add('invalid');
   }
-  const status = $('pipelineValidation');
-  if (status) {
+  for (const status of [$('pipelineValidation'), $('performanceValidation')]) {
+    if (!status) continue;
     status.dataset.state = firstError ? 'error' : 'ready';
-    status.textContent = firstError || '参数格式有效；改动建图参数后需重新构建';
+    status.textContent = firstError || (status.id === 'performanceValidation'
+      ? '参数格式有效' : '参数格式有效；质量参数修改后需重建地图，性能参数按提示在下次任务生效');
   }
   updateRefinementEffective();
   return firstError;
@@ -481,7 +492,7 @@ const stageLabels = {
   noise: '分离前孤立点去噪', ground: '地面分离', post_noise: '非地面二次去噪',
   classification: '网格初始分类', normalization: '4.1 近地点归一',
   ghost_removal: '4.2 疑似残影剔除', completion: '4.3 封闭小孔补全',
-  costmap: '代价网格合计（含审核）', plan: '车辆规划',
+  costmap: '代价网格合计（含审核）', export: '导出与文件写入', plan: '车辆规划',
 };
 function initializePipelineProgress() {
   const list = $('pipelineProgress');
@@ -660,7 +671,7 @@ function activatePanel(name) {
   if (handlers.scheduleSettingsSave) handlers.scheduleSettingsSave();
 }
 function activateSidePanel(name) {
-  const panelName = name === 'pipeline' ? 'pipeline' : 'waypoints';
+  const panelName = ['pipeline', 'performance'].includes(name) ? name : 'waypoints';
   document.querySelectorAll('[data-side-panel]').forEach(button => {
     const active = button.dataset.sidePanel === panelName;
     button.classList.toggle('active', active);
@@ -669,7 +680,7 @@ function activateSidePanel(name) {
   document.querySelectorAll('.side-panel').forEach(panel => {
     panel.hidden = panel.id !== `side-${panelName}`;
   });
-  if (panelName === 'pipeline') validatePipelineForm();
+  if (panelName !== 'waypoints') validatePipelineForm();
 }
 function log(message) {
   $('log').textContent += message + '\n';
@@ -726,6 +737,9 @@ function renderWaypointChecks(checks, roles) {
 function clearVtkImage() {
   if (typeof cvDbg.removeAttribute === 'function') cvDbg.removeAttribute('src');
   else cvDbg.src = '';
+  decodedVtkGeneration = null;
+  decodedVtkElapsedMs = null;
+  pendingVtkDecode = null;
   $('stageInfo').textContent = '未加载';
   $('stageDescription').textContent = '构建地图或打开原生输出后显示阶段说明。';
 }
@@ -745,6 +759,16 @@ function stageName() {
     ? stage.selectedOptions[0].text : 'VTK';
 }
 
+function stageInfoText(generation, sequence) {
+  const frame = Number.isFinite(sequence) ? ` #${sequence}` : '';
+  const decoded = decodedVtkGeneration === generation && Number.isFinite(decodedVtkElapsedMs)
+    ? ` · 首次图像解码 ${decodedVtkElapsedMs.toFixed(1)} ms` : '';
+  return `${stageName()}：已显示 VTK 帧${frame}${decoded}`;
+}
+
+function vtkDecodeNow() {
+  return typeof window.performance?.now === 'function' ? window.performance.now() : Date.now();
+}
 
 function showVtkFrame(frame) {
   if (!(state.navView || state.nativeView) || !frame || typeof frame.image !== 'string') return;
@@ -760,7 +784,37 @@ function showVtkFrame(frame) {
   cvDbg.src = frame.image;
   $('stageDescription').textContent = typeof frame.description === 'string' && frame.description
     ? frame.description : '当前阶段没有完整说明。';
-  $('stageInfo').textContent = `${stageName()}：已显示 VTK 帧${Number.isFinite(sequence) ? ` #${sequence}` : ''}`;
+  const frameGeneration = Number.isSafeInteger(generation) ? generation : state.vtkFrameGeneration;
+  const frameSequence = Number.isFinite(sequence) ? sequence : state.vtkFrameSequence;
+  if (decodedVtkGeneration !== frameGeneration) {
+    decodedVtkGeneration = null;
+    decodedVtkElapsedMs = null;
+  }
+  if (pendingVtkDecode && (pendingVtkDecode.generation !== frameGeneration ||
+      pendingVtkDecode.sequence !== frameSequence)) pendingVtkDecode = null;
+  $('stageInfo').textContent = stageInfoText(frameGeneration, frameSequence);
+  if (decodedVtkGeneration !== frameGeneration && !pendingVtkDecode && typeof cvDbg.decode === 'function') {
+    const attempt = { generation: frameGeneration, sequence: frameSequence, stage: stageName(), startedAt: vtkDecodeNow() };
+    pendingVtkDecode = attempt;
+    try {
+      Promise.resolve(cvDbg.decode()).then(() => {
+        if (pendingVtkDecode !== attempt) return;
+        if (state.vtkFrameGeneration !== attempt.generation || state.vtkFrameSequence !== attempt.sequence ||
+            stageName() !== attempt.stage) {
+          pendingVtkDecode = null;
+          return;
+        }
+        decodedVtkGeneration = attempt.generation;
+        decodedVtkElapsedMs = Math.max(0, vtkDecodeNow() - attempt.startedAt);
+        pendingVtkDecode = null;
+        $('stageInfo').textContent = stageInfoText(attempt.generation, state.vtkFrameSequence);
+      }).catch(() => {
+        if (pendingVtkDecode === attempt) pendingVtkDecode = null;
+      });
+    } catch (_) {
+      if (pendingVtkDecode === attempt) pendingVtkDecode = null;
+    }
+  }
 }
 
 

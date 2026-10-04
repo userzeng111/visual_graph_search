@@ -101,7 +101,7 @@ function rendererContext(picked) {
     'groundBackend', 'gridClusterTolerance', 'gridMinClusterPoints', 'csfResolution', 'csfThreshold', 'csfRigidness', 'csfIterations', 'csfSlopeSmoothing',
     'radius', 'margin', 'planner', 'reverse', 'smooth', 'vtkTop', 'vtkReset', 'btnNavFit', 'planHint', 'logPanel', 'waypointStatus', 'showCompletion',
     'settingsStatus', 'btnDefaults', 'mapSettings', 'backendSettings', 'backendSettingsSummary', 'backendResult', 'vehicleSettings', 'inspectSettings', 'tab-nav', 'tab-dbg', 'panel-nav', 'panel-dbg',
-    'mapAlgorithm', 'pipelineSettings', 'pipelineRunStatus', 'pipelineProgress', 'pipelineValidation', 'side-waypoints-tab', 'side-pipeline-tab', 'side-waypoints', 'side-pipeline',
+    'mapAlgorithm', 'pipelineSettings', 'performanceSettings', 'performanceValidation', 'pipelineRunStatus', 'pipelineProgress', 'pipelineValidation', 'side-waypoints-tab', 'side-pipeline-tab', 'side-performance-tab', 'side-waypoints', 'side-pipeline', 'side-performance',
   ];
   const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg', null)]));
   elements.get('vtkControlsSummary').parentElement = new Element('vtkSettingsSummary');
@@ -156,8 +156,8 @@ function rendererContext(picked) {
       if (selector === '[data-region]') return regions;
       if (selector === '[data-overlay]') return overlays;
       if (selector === '[data-region],[data-overlay]') return [...regions, ...overlays];
-      if (selector === '[data-side-panel]') return [elements.get('side-waypoints-tab'), elements.get('side-pipeline-tab')];
-      if (selector === '.side-panel') return [elements.get('side-waypoints'), elements.get('side-pipeline')];
+      if (selector === '[data-side-panel]') return [elements.get('side-waypoints-tab'), elements.get('side-pipeline-tab'), elements.get('side-performance-tab')];
+      if (selector === '.side-panel') return [elements.get('side-waypoints'), elements.get('side-pipeline'), elements.get('side-performance')];
       if (selector === '[data-pipeline-field]') return [...elements.values()].filter(element => element.dataset.pipelineField);
       return [];
     },
@@ -169,12 +169,13 @@ function rendererContext(picked) {
     createElement(tag) { return new Element('', tag === 'canvas', elements, tag); },
   };
   for (const [id, element] of elements) { element.registry = elements; if (id === 'panel-pipeline') element.hidden = true; }
-  for (const [id, value] of [['side-waypoints-tab', 'waypoints'], ['side-pipeline-tab', 'pipeline']]) {
+  for (const [id, value] of [['side-waypoints-tab', 'waypoints'], ['side-pipeline-tab', 'pipeline'], ['side-performance-tab', 'performance']]) {
     elements.get(id).dataset.sidePanel = value;
   }
   elements.get('side-waypoints-tab').classList.add('active');
   elements.get('side-waypoints').hidden = false;
   elements.get('side-pipeline').hidden = true;
+  elements.get('side-performance').hidden = true;
   const vtk = { commands: [], frames: [] };
   const logSubscribers = [];
   const window = {
@@ -284,6 +285,8 @@ async function testRendererMapSwitch() {
 
 async function testRendererEmbeddedVtk() {
   const { context, elements, vtk } = rendererContext({ value: null });
+  const decodeResolvers = [];
+  elements.get('cvDbg').decode = () => new Promise(resolve => decodeResolvers.push(resolve));
   loadRenderer(context);
   const mapState = {
     navView: {
@@ -316,10 +319,31 @@ async function testRendererEmbeddedVtk() {
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '同一会话仍须拒绝晚到的旧序号帧');
   assert.equal(elements.get('stageDescription').textContent, '新阶段完整说明\n第二行 <仅文本>', '迟到帧不得覆盖当前完整说明');
+  vtk.frames[0]({ image: 'data:image/png;base64,new-session-frame-4', sequence: 4, generation: 2 });
+  assert(elements.get('stageInfo').textContent.includes('VTK 帧 #4'), '同代后续帧应更新当前帧信息');
+  for (const resolve of decodeResolvers.slice(0, 4)) resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(!elements.get('stageInfo').textContent.includes('首次图像解码'), '换帧后失效的旧解码不能锁定指标');
+  decodeResolvers[4]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(elements.get('stageInfo').textContent.includes('首次图像解码'), '后续帧首次成功解码后应补记耗时');
+  vtk.frames[0]({ image: 'data:image/png;base64,new-session-frame-5', sequence: 5, generation: 2 });
+  assert(elements.get('stageInfo').textContent.includes('首次图像解码'), '同代自动更新帧应保留首次解码耗时');
+  vtk.frames[0]({ image: 'data:image/png;base64,next-generation', sequence: 1, generation: 3 });
+  assert(!elements.get('stageInfo').textContent.includes('首次图像解码'), '切换generation应清除上一代解码指标');
+  vtk.frames[0]({ image: 'data:image/png;base64,current-generation', sequence: 2, generation: 4 });
+  decodeResolvers[5]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(elements.get('stageInfo').textContent.includes('VTK 帧 #2') &&
+    !elements.get('stageInfo').textContent.includes('首次图像解码'), '过时generation的异步回调不得覆盖当前帧信息');
+  decodeResolvers[6]();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(elements.get('stageInfo').textContent.includes('首次图像解码'), '当前generation成功解码后应显示耗时');
   const beforeMap = vm.runInContext('__mapState().navView', context);
   elements.get('vtkPointSize').value = '3';
   elements.get('vtkPointSize').oninput();
   await new Promise(resolve => setImmediate(resolve));
+  assert(elements.get('stageInfo').textContent.includes('首次图像解码'), '首次图像解码时间只在图片解码完成后显示');
   assert(vtk.commands.at(-1).endsWith(' 3'), '点大小调节应将像素直径立即传入视图命令');
   assert.equal(elements.get('vtkPointSizeValue').textContent, '3 px');
   assert.strictEqual(vm.runInContext('__mapState().navView', context), beforeMap, '显示调节不得替换地图');
@@ -330,6 +354,7 @@ async function testRendererEmbeddedVtk() {
   assert(vtk.commands.at(-1).startsWith('view ground ') && vtk.commands.at(-1).endsWith(' 3'), '切阶段必须保留像素点径');
   vm.runInContext('clearVtk()', context);
   assert(!elements.get('stageDescription').textContent.includes('新阶段'), '地图清空后不得显示旧阶段说明');
+  assert.equal(elements.get('stageInfo').textContent, '未加载', '地图清空后不得保留解码耗时');
 }
 
 async function testPipelineProgressAndReusePatch() {
@@ -340,7 +365,7 @@ async function testPipelineProgressAndReusePatch() {
     logSubscribers.forEach(callback => callback('@@PIPELINE_STAGE {"stage":"plan","elapsed_ms":2,"skipped":false,"input_count":2,"input_kind":"waypoints","output_count":2,"output_kind":"waypoints","success":1}\n'));
     vtk.frames[0]({ image: 'data:image/png;base64,reused-route', sequence: 4, generation: 1 });
     return {
-      ok: true, reusedMap: true, exportDir: 'C:\\Temp\\reuse',
+      ok: true, reusedMap: true, exportDir: 'C:\\Temp\\reuse', timings: { nativeTotalMs: 18, readExportMs: 3 },
       planResult: { success: true, message: '路径规划成功',
         points: [{ x: 0.2, y: 0.2 }, { x: 0.6, y: 0.6 }], checks: [],
         waypoints: [], failed_segment: -1 },
@@ -350,6 +375,17 @@ async function testPipelineProgressAndReusePatch() {
   for (const id of ['pipeline-stage-preprocess', 'pipeline-stage-ground', 'pipeline-stage-costmap', 'pipeline-stage-refinement']) {
     assert.equal(elements.get(id).open, false, `${id}默认应折叠`);
   }
+  assert.strictEqual(elements.get('processingThreads').parentElement.parentElement.parentElement,
+    elements.get('pipeline-stage-performance'), '线程与规划预算应进入独立的性能设置侧栏');
+  const performanceStage = elements.get('pipeline-stage-performance');
+  assert.equal(performanceStage.children.length, 1, '非折叠性能组不应重复生成标题');
+  assert.equal(performanceStage.children[0].tagName, 'div', '性能组应直接呈现字段而不生成动态标题');
+  assert(!performanceStage.children[0].children.some(node => node.className === 'hint stage-description'),
+    '性能组描述应由侧栏标题下的静态简短说明承载');
+  assert.equal(elements.get('performanceValidation').textContent, '参数格式有效', '性能页有效状态应保持简短');
+  elements.get('side-performance-tab').onclick();
+  assert.equal(elements.get('side-performance').hidden, false, '性能设置侧栏应可独立打开');
+  assert.equal(elements.get('side-pipeline').hidden, true, '打开性能设置时建图流程侧栏应收起');
   const backendPicker = elements.get('groundBackend');
   assert.strictEqual(backendPicker.parentElement.parentElement, elements.get('mapAlgorithm'),
     '建图算法选择器必须独立于隐藏的建图侧栏和折叠参数，放在顶部常驻区');
@@ -359,6 +395,8 @@ async function testPipelineProgressAndReusePatch() {
   assert(elements.get('pipeline-progress-ground').textContent.includes('地面 400 点 · 非地面 250 点'),
     '地面阶段应展示分类数量');
   assert(elements.get('pipelineRunStatus').textContent.includes('处理中：地面分离'), '阶段状态应即时更新');
+  assert.equal(vm.runInContext(`__updatePipelineStage({stage:'export',elapsed_ms:4,skipped:false})`, context),
+    '导出与文件写入', '原生导出阶段应在耗时列表单独显示');
   for (const [field, section] of [['normalizeMaxCells', 'normalization'], ['ghostMaxDepth', 'ghost_removal'], ['completionMaxSpan', 'completion']]) {
     assert.strictEqual(elements.get(field).parentElement.parentElement, elements.get(`refinement-${section}`), '审核参数必须归入独立步骤');
   }
@@ -394,19 +432,32 @@ async function testPipelineProgressAndReusePatch() {
   assert.equal(elements.get('cvDbg').src, 'data:image/png;base64,reused-route', '复用规划期间仍须显示原生推送的路线帧');
   assert(elements.get('statusNav').textContent.includes('规划算法 2 ms'),
     '全量结果缺少耗时时应回退使用 plan 阶段事件耗时');
-  assert(elements.get('statusNav').textContent.includes('二维界面刷新'), '二维刷新耗时应与算法耗时分开显示');
+  assert(elements.get('statusNav').textContent.includes('总等待'), '结果应显示从点击开始的总等待时间');
+  assert(elements.get('statusNav').textContent.includes('原生总耗时 18 ms'), '应显示实际原生过程总耗时');
+  assert(elements.get('statusNav').textContent.includes('导出读取 3 ms'), '应单独显示导出文件读取耗时');
+  assert(elements.get('statusNav').textContent.includes('本次二维绘制'), '应单独显示本次同步二维绘制耗时');
 }
 
 async function testMapDependencyInvalidation() {
   const { context, elements } = rendererContext({ value: null });
   loadRenderer(context);
   const map = {
-    rows: 2, cols: 2, baseRegion: [0, 0, 0, 0], inflated: [0, 0, 0, 0], lethal: [0, 0, 0, 0], path: [],
-    meta: { rows: 2, cols: 2, resolution: .2, origin_x: 0, origin_y: 0, vehicle_height: 1.5,
+    rows: 2, cols: 2, baseRegion: [0, 0, 0, 0], inflated: [0, 0, 0, 0], lethal: [0, 0, 0, 0], path: [{ x: 0, y: 0 }],
+    meta: { rows: 2, cols: 2, resolution: .2, origin_x: 0, origin_y: 0, path_count: 1, vehicle_height: 1.5,
       headroom: .5, ground_z: [0, 0, 0, 0], ceiling_z: [null, null, null, null], cost: [0, 0, 0, 0] },
   };
   vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
   const clearStale = () => vm.runInContext('mapNeedsRebuild=false', context);
+  const originalMap = vm.runInContext('__mapState().navView', context);
+  elements.get('processingThreads').value = '16';
+  elements.get('processingThreads').listeners.get('input')();
+  assert.strictEqual(vm.runInContext('__mapState().navView', context), originalMap, '线程修改应保留已有地图');
+  assert.equal(vm.runInContext('mapNeedsRebuild', context), false, '线程修改不得使地图过期');
+  assert.equal(originalMap.path.length, 1, '线程修改不得清理当前路线');
+  elements.get('timeLimit').value = '12';
+  elements.get('timeLimit').listeners.get('input')();
+  assert.equal(vm.runInContext('mapNeedsRebuild', context), false, '规划预算修改不得使地图过期');
+  assert.equal(originalMap.path.length, 0, '规划预算修改应清理旧路线并触发后续预检');
   elements.get('roi').value = '0,0,1,1';
   elements.get('roi').listeners.get('input')();
   assert(vm.runInContext('mapNeedsRebuild', context), 'ROI变化必须立即标记已建地图过期');

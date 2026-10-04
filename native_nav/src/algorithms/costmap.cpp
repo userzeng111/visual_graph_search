@@ -1,4 +1,5 @@
 #include "pcdnav/algorithms/costmap.hpp"
+#include "pcdnav/parallel.hpp"
 #include "detail/cloud_geometry.hpp"
 #include "detail/ground_support.hpp"
 #include <algorithm>
@@ -671,7 +672,9 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
            distance <= options.obstacle_ground_radius;
   };
 
-  enum class ObstacleBand { outside, residual, pending, low, body, high };
+  // 首遍分类结果按原点序缓存，第二遍复用以避免重复查询歧义保护参考面。
+  enum class ObstacleBand : std::uint8_t { outside, residual, pending, low, body, high };
+  constexpr std::uint8_t obstacleReferenceValid = 0x80U;
   struct PendingObservation {
     PointT point;
     // 必须按该格实际地面来源在点位重新求高程，不能拿格心或墙体参考代替。
@@ -683,6 +686,8 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
   pending_by_cell.reserve(std::min<std::size_t>(count / 32U + 1U, 1048576U));
   std::vector<double> reference_distance(count,
                                          std::numeric_limits<double>::infinity());
+  std::vector<std::uint8_t> obstacle_classification;
+  if (ground.obstacles) obstacle_classification.reserve(ground.obstacles->size());
   for (std::size_t id = 0; id < count; ++id) {
     if (std::isfinite(map.ground_z[id])) reference_distance[id] = 0.0;
   }
@@ -736,6 +741,10 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       double distance = std::numeric_limits<double>::infinity();
       bool reference_valid = false;
       const ObstacleBand band = classifyObstacle(point, id, reference, distance, reference_valid);
+      obstacle_classification.push_back(
+          static_cast<std::uint8_t>(
+              static_cast<std::uint8_t>(band) |
+              (reference_valid ? obstacleReferenceValid : std::uint8_t{0})));
       if (band == ObstacleBand::outside) continue;
       if (std::isfinite(reference) &&
           distance < reference_distance[static_cast<std::size_t>(id)]) {
@@ -770,16 +779,20 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
   }
 
   if (ground.obstacles) {
+    std::size_t obstacle_index = 0;
     for (const auto& point : ground.obstacles->points) {
-      int id = -1;
-      double reference = missingHeight;
-      double distance = std::numeric_limits<double>::infinity();
-      bool reference_valid = false;
-      const ObstacleBand band = classifyObstacle(point, id, reference, distance, reference_valid);
+      const std::uint8_t cached = obstacle_classification[obstacle_index++];
+      const ObstacleBand band = static_cast<ObstacleBand>(cached & 0x07U);
       if (band == ObstacleBand::outside || band == ObstacleBand::residual ||
           band == ObstacleBand::pending) {
         continue;
       }
+      int row = 0;
+      int col = 0;
+      map.worldToCell(point.x, point.y, row, col);
+      if (!map.inBounds(row, col)) continue;
+      const int id = map.index(row, col);
+      const bool reference_valid = (cached & obstacleReferenceValid) != 0;
       const std::size_t index = static_cast<std::size_t>(id);
       const bool accepted =
           (band == ObstacleBand::low && low[index] >= minimum_points) ||
@@ -1126,7 +1139,12 @@ Costmap CostmapAdapter::convert(const CloudPtr& cloud, const GroundResult& groun
       Clock::now() - classification_partition_started).count();
 
   const auto final_classification_started = Clock::now();
-  for (std::size_t id = 0; id < count; ++id) {
+#ifdef _OPENMP
+  const int thread_count = processingThreadCount(options.processing_threads);
+#pragma omp parallel for schedule(static) num_threads(thread_count) if(thread_count > 1 && count >= 1024)
+#endif
+  for (std::int64_t raw_id = 0; raw_id < static_cast<std::int64_t>(count); ++raw_id) {
+    const std::size_t id = static_cast<std::size_t>(raw_id);
     const std::uint8_t layers = map.layer_mask[id];
     const bool known_ground = std::isfinite(map.ground_z[id]);
     const bool pending = (layers & layerBit(7)) != 0;

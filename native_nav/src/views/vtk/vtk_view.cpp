@@ -1,5 +1,6 @@
-#include "pcdnav/core.hpp"
-#include "pcdnav/native_output.hpp"
+#include "pcdnav/model/embedded_view.hpp"
+#include "pcdnav/model/scene.hpp"
+#include "pcdnav/views/vtk_view.hpp"
 
 #include <vtkActor.h>
 #include <vtkAxesActor.h>
@@ -26,23 +27,37 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <functional>
 #include <iomanip>
-#include <iostream>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
+#include <utility>
 
 namespace pcdnav {
+namespace views {
 namespace {
 
 constexpr size_t kMaxCloudPoints = 220000;
 constexpr size_t kMaxMapCells = 120000;
+
+class FinalizeOnExit {
+ public:
+  explicit FinalizeOnExit(vtkRenderWindow* window) noexcept : window_(window) {}
+  ~FinalizeOnExit() {
+    if (window_) window_->Finalize();
+  }
+  FinalizeOnExit(const FinalizeOnExit&) = delete;
+  FinalizeOnExit& operator=(const FinalizeOnExit&) = delete;
+
+ private:
+  vtkRenderWindow* window_;
+};
 
 using Rgb = std::array<unsigned char, 3>;
 
@@ -758,38 +773,10 @@ void saveStageDescription(const std::string& frame_path, const std::string& desc
   if (!output) throw std::runtime_error("VTK阶段说明写入失败");
 }
 
-enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Terrain, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion, PostNoise, PostNoiseRejected, NormalizedGround, RemovedGhost };
-
-struct EmbeddedState {
-  EmbeddedStage stage = EmbeddedStage::Costmap;
-  uint8_t region_mask = 0xff;
-  uint8_t overlay_mask = 27;
-  int width = 1280;
-  int height = 820;
-  int point_size = 1;
-  std::string route_status = "路径状态：尚未规划";
+struct EmbeddedState : EmbeddedViewState {
   std::string stage_description;
-  Bounds focus; // 仅限制显示点云的XY窗口；从不裁切参与计算或导出的原始数据。
+  Bounds focus;  // 仅限制显示点云的XY窗口；从不裁切参与计算或导出的原始数据。
 };
-
-std::string lowObstacleRouteStatus(const PlanResult& plan) {
-  std::string status;
-  if (plan.low_obstacle_used) {
-    status = "路径状态：已条件通行低障；低障优先避让阶段未完成路线";
-  } else if (plan.low_obstacle_relaxed && !plan.path.empty()) {
-    status = "路径状态：条件通行复核成功，最终路线未经过低障";
-  } else if (plan.low_obstacle_relaxed) {
-    status = "路径状态：低障优先避让与条件通行阶段均未找到路线";
-  } else if (!plan.path.empty()) {
-    status = "路径状态：路线已优先避开低障";
-  } else if (plan.success) {
-    status = "路径状态：尚未请求路径";
-  } else {
-    status = "路径状态：未生成路线";
-  }
-  if (!plan.preference_message.empty()) status += "；" + plan.preference_message;
-  return status;
-}
 
 const char* embeddedStageName(EmbeddedStage stage) {
   switch (stage) {
@@ -814,56 +801,10 @@ const char* embeddedStageName(EmbeddedStage stage) {
   return "未知阶段";
 }
 
-bool parseEmbeddedStage(const std::string& text, EmbeddedStage& stage) {
-  static const std::array<std::pair<const char*, EmbeddedStage>, 17> kStages = {{{"raw", EmbeddedStage::Raw},
-      {"filtered", EmbeddedStage::Filtered}, {"rejected", EmbeddedStage::Rejected},
-      {"voxel", EmbeddedStage::Voxel}, {"patches", EmbeddedStage::Patches},
-      {"terrain", EmbeddedStage::Terrain},
-      {"segmentation", EmbeddedStage::Segmentation}, {"relative", EmbeddedStage::Relative},
-      {"post_noise", EmbeddedStage::PostNoise}, {"post_noise_rejected", EmbeddedStage::PostNoiseRejected},
-      {"normalized_ground", EmbeddedStage::NormalizedGround}, {"removed_ghost", EmbeddedStage::RemovedGhost},
-      {"ground", EmbeddedStage::Ground}, {"obstacles", EmbeddedStage::Obstacles},
-      {"costmap", EmbeddedStage::Costmap}, {"top", EmbeddedStage::Top}, {"ground_completion", EmbeddedStage::GroundCompletion}}};
-  for (const auto& item : kStages) {
-    if (text == item.first) {
-      stage = item.second;
-      return true;
-    }
-  }
-  return false;
-}
-
-bool parseEmbeddedInteger(const std::string& text, int minimum, int maximum, int& value) {
-  try {
-    size_t consumed = 0;
-    const long long parsed = std::stoll(text, &consumed, 10);
-    if (consumed != text.size() || parsed < minimum || parsed > maximum) return false;
-    value = static_cast<int>(parsed);
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-bool parseEmbeddedNumber(const std::string& text, double minimum, double maximum, double& value) {
-  try {
-    size_t consumed = 0;
-    const double parsed = std::stod(text, &consumed);
-    if (consumed != text.size() || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) return false;
-    value = parsed;
-    return true;
-  } catch (const std::exception&) {
-    return false;
-  }
-}
-
-void embeddedError(const std::string& message) {
-  std::cout << "@@VTK_ERROR " << message << '\n' << std::flush;
-}
-
 bool isTopStage(EmbeddedStage stage) { return stage == EmbeddedStage::Top || stage == EmbeddedStage::GroundCompletion; }
 bool isCostmapStage(EmbeddedStage stage) {
-  return stage == EmbeddedStage::Costmap || stage == EmbeddedStage::Top;
+  return stage == EmbeddedStage::Costmap || stage == EmbeddedStage::Top ||
+         stage == EmbeddedStage::GroundCompletion;
 }
 
 void setEmbeddedCamera(vtkRenderer* renderer, const Bounds& bounds, bool top_view) {
@@ -945,9 +886,10 @@ std::string embeddedOverlayDescription(const std::string& title, EmbeddedStage s
       text << (stage == EmbeddedStage::PostNoise
           ? "\n青蓝=非地面保留点，红=二次去噪剔除点"
           : "\n暗绿=原地面背景，红=二次去噪剔除点");
-      text << "；邻域只含非地面，地面不参与计数";
+      text << "；半径邻居只含非地面，小簇另核查实测地面包围证据";
       text << "\n全图：去噪前 " << ground.obstacles_before_noise->size()
-           << "，保留 " << ground.obstacles->size() << "，剔除 " << ground.post_noise_rejected->size();
+           << "，保留 " << ground.obstacles->size() << "，剔除 " << ground.post_noise_rejected->size()
+           << "（含证据审核小簇 " << ground.fragment_rejected->size() << " 点）";
     }
     if (stage == EmbeddedStage::NormalizedGround || stage == EmbeddedStage::RemovedGhost) {
       text << (stage == EmbeddedStage::NormalizedGround
@@ -1004,7 +946,8 @@ void addEmbeddedOverlay(vtkRenderer* renderer, EmbeddedStage stage, int height) 
 Bounds buildEmbeddedScene(vtkRenderer* renderer, EmbeddedState& state,
                           const DebugStages& stages, const GroundResult& ground,
                           const Costmap& costmap, const std::vector<PathPoint>& path,
-                          const Vehicle& vehicle, const std::string& title, bool reset_camera) {
+                          const Vehicle& vehicle, const std::string& title, bool reset_camera,
+                          const ViewLogCallback& on_log) {
   renderer->RemoveAllViewProps();
   Bounds bounds;
   std::array<size_t, 8> counts{};
@@ -1146,8 +1089,12 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, EmbeddedState& state,
   if (display_focus) {
     focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
         (focus.min_x + focus.max_x) * .5, (focus.min_y + focus.max_y) * .5, focus.max_y - focus.min_y);
-    std::cout << "[VTK ROI] " << embeddedStageName(state.stage) << "：窗口内显示点云 " << cloud_points
+    if (on_log) {
+      std::ostringstream message;
+      message << "[VTK ROI] " << embeddedStageName(state.stage) << "：窗口内显示点云 " << cloud_points
               << "，地面 " << highlight_points << "，剔除/非地面 " << rejected_points << '\n';
+      on_log(message.str());
+    }
   } else if (reset_camera) setEmbeddedCamera(renderer, bounds, top_view);
   else renderer->ResetCameraClippingRange();
   return bounds;
@@ -1206,178 +1153,6 @@ void panEmbeddedCamera(vtkRenderer* renderer, const EmbeddedState& state, double
   camera->SetPosition(position);
   camera->SetFocalPoint(focal);
   renderer->ResetCameraClippingRange();
-}
-
-using EmbeddedRebuild = std::function<Bounds(bool reset_camera)>;
-using EmbeddedRender = std::function<bool()>;
-using EmbeddedStageSupport = std::function<bool(EmbeddedStage, std::string& error)>;
-
-enum class EmbeddedCommandResult { NotHandled, Handled, Close };
-
-// 导航视图与原生输出视图共用的纯交互命令。规划命令由导航视图单独处理，
-// 原生输出永远不会进入规划分支。
-EmbeddedCommandResult handleEmbeddedViewCommand(
-    const std::string& command, std::istringstream& input, vtkRenderer* renderer,
-    vtkRenderWindow* window, EmbeddedState& state, Bounds& bounds,
-    const EmbeddedRebuild& rebuild, const EmbeddedRender& render,
-    const EmbeddedStageSupport& stage_supported) {
-  if (command == "view") {
-    std::string stage_name;
-    std::string region_mask_text;
-    std::string overlay_mask_text;
-    std::string width_text;
-    std::string height_text;
-    std::string point_size_text;
-    std::string extra;
-    EmbeddedStage stage;
-    int region_mask = 0;
-    int overlay_mask = 0;
-    int width = 0;
-    int height = 0;
-    int point_size = 1;
-    bool valid = static_cast<bool>(input >> stage_name >> region_mask_text >> overlay_mask_text >> width_text >> height_text);
-    bool point_size_valid = true;
-    if (valid && (input >> point_size_text)) {
-      point_size_valid = parseEmbeddedInteger(point_size_text, 1, 20, point_size);
-    }
-    if (!point_size_valid) {
-      embeddedError("点大小必须是1到20之间的整数像素值");
-      return EmbeddedCommandResult::Handled;
-    }
-    if (input >> extra) {
-      embeddedError("view 命令参数过多");
-      return EmbeddedCommandResult::Handled;
-    }
-    if (!valid || !parseEmbeddedStage(stage_name, stage) ||
-        !parseEmbeddedInteger(region_mask_text, 0, 255, region_mask) ||
-        !parseEmbeddedInteger(overlay_mask_text, 0, 63, overlay_mask) ||
-        !parseEmbeddedInteger(width_text, 320, 1920, width) ||
-        !parseEmbeddedInteger(height_text, 240, 1080, height)) {
-      embeddedError("view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]");
-      return EmbeddedCommandResult::Handled;
-    }
-    std::string error;
-    if (!stage_supported(stage, error)) {
-      embeddedError(error.empty() ? "当前视图不支持该阶段" : error);
-      return EmbeddedCommandResult::Handled;
-    }
-    const bool stage_changed = state.stage != stage;
-    state.stage = stage;
-    state.region_mask = static_cast<uint8_t>(region_mask);
-    state.overlay_mask = static_cast<uint8_t>(overlay_mask);
-    state.width = width;
-    state.height = height;
-    state.point_size = point_size;
-    window->SetSize(state.width, state.height);
-    bounds = rebuild(stage_changed);
-    render();
-    return EmbeddedCommandResult::Handled;
-  }
-  if (command == "focus") {
-    std::string x_text;
-    std::string y_text;
-    std::string height_text;
-    std::string extra;
-    double x = 0.0;
-    double y = 0.0;
-    double world_height = 0.0;
-    if (!(input >> x_text >> y_text >> height_text) || (input >> extra) ||
-        !parseEmbeddedNumber(x_text, -1000000.0, 1000000.0, x) ||
-        !parseEmbeddedNumber(y_text, -1000000.0, 1000000.0, y) ||
-        !parseEmbeddedNumber(height_text, 1e-3, 1000000.0, world_height)) {
-      embeddedError("focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000");
-      return EmbeddedCommandResult::Handled;
-    }
-    state.focus = bounds;
-    // 图层全隐藏时仍允许按用户给出的 XY 建立相机；导航视图沿用旧的零高程兜底，
-    // 原生视图只调整相机，绝不借此绘制虚构的地面或代价地图。
-    if (!state.focus.valid()) state.focus.min_z = state.focus.max_z = 0.0;
-    const double half_width = world_height * .5 * state.width / state.height;
-    state.focus.min_x = x - half_width;
-    state.focus.max_x = x + half_width;
-    state.focus.min_y = y - world_height * .5;
-    state.focus.max_y = y + world_height * .5;
-    bounds = rebuild(false);
-    render();
-    return EmbeddedCommandResult::Handled;
-  }
-  const auto restore_full_clouds = [&]() {
-    if (!state.focus.valid()) return;
-    state.focus = Bounds{};
-    // 恢复全量演员而保留当前相机，防止交互离开局部窗口后出现空白。
-    bounds = rebuild(false);
-  };
-  if (command == "drag") {
-    std::string mode;
-    std::string dx_text;
-    std::string dy_text;
-    std::string extra;
-    double dx = 0.0;
-    double dy = 0.0;
-    if (!(input >> mode >> dx_text >> dy_text) || (input >> extra) ||
-        !parseEmbeddedNumber(dx_text, -1000.0, 1000.0, dx) ||
-        !parseEmbeddedNumber(dy_text, -1000.0, 1000.0, dy)) {
-      embeddedError("drag 格式应为：drag rotate|pan|zoom dx dy，数值范围为 -1000 到 1000");
-      return EmbeddedCommandResult::Handled;
-    }
-    if (mode != "rotate" && mode != "pan" && mode != "zoom") {
-      embeddedError("drag 模式只能是 rotate、pan 或 zoom");
-      return EmbeddedCommandResult::Handled;
-    }
-    restore_full_clouds();
-    if (mode == "rotate") rotateEmbeddedCamera(renderer, dx, dy);
-    else if (mode == "pan") panEmbeddedCamera(renderer, state, dx, dy);
-    else zoomEmbeddedCamera(renderer, std::exp(-dy * .01));
-    render();
-    return EmbeddedCommandResult::Handled;
-  }
-  if (command == "wheel") {
-    std::string delta_text;
-    std::string extra;
-    double delta = 0.0;
-    if (!(input >> delta_text) || (input >> extra) ||
-        !parseEmbeddedNumber(delta_text, -1000.0, 1000.0, delta)) {
-      embeddedError("wheel 格式应为：wheel deltaY，范围为 -1000 到 1000");
-      return EmbeddedCommandResult::Handled;
-    }
-    restore_full_clouds();
-    zoomEmbeddedCamera(renderer, std::exp(-delta * .0015));
-    render();
-    return EmbeddedCommandResult::Handled;
-  }
-  if (command == "reset") {
-    std::string extra;
-    if (input >> extra) {
-      embeddedError("reset 不接受参数");
-      return EmbeddedCommandResult::Handled;
-    }
-    restore_full_clouds();
-    setEmbeddedCamera(renderer, bounds, isTopStage(state.stage));
-    render();
-    return EmbeddedCommandResult::Handled;
-  }
-  if (command == "close") {
-    std::string extra;
-    if (input >> extra) {
-      embeddedError("close 不接受参数");
-      return EmbeddedCommandResult::Handled;
-    }
-    return EmbeddedCommandResult::Close;
-  }
-  return EmbeddedCommandResult::NotHandled;
-}
-
-bool nativeStageSupported(const NativeOutput& output, EmbeddedStage stage, std::string& error) {
-  if (stage == EmbeddedStage::Raw || stage == EmbeddedStage::Terrain) return true;
-  if (output.backend_id == "csf" &&
-      (stage == EmbeddedStage::Segmentation || stage == EmbeddedStage::Ground ||
-       stage == EmbeddedStage::Obstacles)) return true;
-  if (output.backend_id == "grid_map") {
-    error = "grid_map 原生输出只支持 raw 和 terrain 阶段；它没有上游逐点分割结果";
-  } else {
-    error = "原生输出只支持 raw、terrain，CSF 另支持 segmentation、ground、obstacles";
-  }
-  return false;
 }
 
 const char* nativeEmbeddedStageName(EmbeddedStage stage) {
@@ -1446,7 +1221,7 @@ bool addCloudBounds(const CloudPtr& cloud, Bounds& bounds, const Bounds* display
 
 Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, EmbeddedState& state,
                                 const NativeOutput& output, const std::string& title,
-                                bool reset_camera) {
+                                bool reset_camera, const ViewLogCallback& on_log) {
   renderer->RemoveAllViewProps();
   Bounds bounds;
   size_t input_points = 0;
@@ -1516,9 +1291,13 @@ Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, EmbeddedState& state,
                         (focus.min_x + focus.max_x) * .5,
                         (focus.min_y + focus.max_y) * .5,
                         focus.max_y - focus.min_y);
-    std::cout << "[VTK ROI] 原生 " << nativeEmbeddedStageName(state.stage)
+    if (on_log) {
+      std::ostringstream message;
+      message << "[VTK ROI] 原生 " << nativeEmbeddedStageName(state.stage)
               << "：输入 " << input_points << "，模型 " << model_points
               << "，地面 " << ground_points << "，非地面 " << obstacle_points << '\n';
+      on_log(message.str());
+    }
   } else if (reset_camera) {
     setEmbeddedCamera(renderer, bounds, false);
   } else {
@@ -1530,7 +1309,7 @@ Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, EmbeddedState& state,
 }  // namespace
 
 void showVtk(const VtkScene& scene, const std::string& title, const std::string& screenshot,
-             bool interactive) {
+             bool interactive, const ViewLogCallback& on_log) {
   vtkNew<vtkRenderer> renderer;
   renderer->SetBackground(0.035, 0.045, 0.070);
   renderer->SetBackground2(0.10, 0.12, 0.17);
@@ -1570,6 +1349,7 @@ void showVtk(const VtkScene& scene, const std::string& title, const std::string&
   addTitle(renderer, patch_stage ? "3 粗候选与连续局部地面" : title, 820);
 
   vtkNew<vtkRenderWindow> window;
+  FinalizeOnExit finalize(window.GetPointer());
   window->AddRenderer(renderer);
   window->SetWindowName(title.c_str());
   window->SetSize(1280, 820);
@@ -1592,238 +1372,141 @@ void showVtk(const VtkScene& scene, const std::string& title, const std::string&
     interactor->Initialize();
     window->Render();
     savePng(window, screenshot);
-    std::cout << "[VTK] " << title << " — 左键旋转，中键平移，滚轮缩放，R重置；关闭窗口继续…\n";
+    if (on_log) on_log("[VTK] " + title + " — 左键旋转，中键平移，滚轮缩放，R重置；关闭窗口继续…\n");
     interactor->Start();
   } else {
     window->Render();
     savePng(window, screenshot);
-    window->Finalize();
   }
 }
 
-void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, const Costmap& costmap,
-                     const std::vector<PathPoint>& initial_path, const PlanResult& initial_plan,
-                     const PipelineOptions& options,
-                     const PlannerOptions& initial_planner,
-                     const std::string& title, const std::string& frame_path) {
-  if (frame_path.empty()) throw std::runtime_error("内嵌VTK缺少帧图像路径");
-  auto path = initial_path;
-  auto vehicle = options.vehicle;
-  vtkNew<vtkRenderer> renderer;
-  renderer->SetBackground(.035, .045, .070);
-  renderer->SetBackground2(.10, .12, .17);
-  renderer->GradientBackgroundOn();
-  vtkNew<vtkRenderWindow> window;
-  window->AddRenderer(renderer);
-  window->SetOffScreenRendering(1);
+namespace {
 
+EmbeddedState stateFromRequest(const EmbeddedViewState& requested, const Bounds& previous_bounds) {
   EmbeddedState state;
-  state.route_status = lowObstacleRouteStatus(initial_plan);
-  window->SetSize(state.width, state.height);
-  Bounds bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle,
-                                     title, true);
+  static_cast<EmbeddedViewState&>(state) = requested;
+  if (requested.focus_enabled) {
+    state.focus = previous_bounds;
+    if (!state.focus.valid()) state.focus.min_z = state.focus.max_z = 0.0;
+    const double half_height = requested.focus_height * .5;
+    const double half_width = half_height * requested.width / requested.height;
+    state.focus.min_x = requested.focus_x - half_width;
+    state.focus.max_x = requested.focus_x + half_width;
+    state.focus.min_y = requested.focus_y - half_height;
+    state.focus.max_y = requested.focus_y + half_height;
+  }
+  return state;
+}
+
+void applyCameraAction(vtkRenderer* renderer, const EmbeddedState& state, const Bounds& bounds) {
+  switch (state.camera_action) {
+    case EmbeddedCameraAction::None:
+      break;
+    case EmbeddedCameraAction::Rotate:
+      rotateEmbeddedCamera(renderer, state.camera_dx, state.camera_dy);
+      break;
+    case EmbeddedCameraAction::Pan:
+      panEmbeddedCamera(renderer, state, state.camera_dx, state.camera_dy);
+      break;
+    case EmbeddedCameraAction::Zoom:
+      zoomEmbeddedCamera(renderer, std::exp(-state.camera_dy * .01));
+      break;
+    case EmbeddedCameraAction::Wheel:
+      zoomEmbeddedCamera(renderer, std::exp(-state.camera_dy * .0015));
+      break;
+    case EmbeddedCameraAction::Reset:
+      setEmbeddedCamera(renderer, bounds, isTopStage(state.stage));
+      break;
+  }
+}
+
+}  // namespace
+
+struct EmbeddedVtkView::Impl {
+  vtkNew<vtkRenderer> renderer;
+  vtkNew<vtkRenderWindow> window;
+  FinalizeOnExit finalize;
+  std::string frame_path;
+  ViewLogCallback on_log;
+  EmbeddedState state;
+  Bounds bounds;
   std::uint64_t frame_number = 0;
-  const auto render_frame = [&]() {
+  bool initialized = false;
+
+  Impl(std::string path, ViewLogCallback log)
+      : finalize(window.GetPointer()), frame_path(std::move(path)), on_log(std::move(log)) {
+    if (frame_path.empty()) throw std::invalid_argument("内嵌VTK缺少帧图像路径");
+    renderer->SetBackground(.035, .045, .070);
+    renderer->SetBackground2(.10, .12, .17);
+    renderer->GradientBackgroundOn();
+    window->AddRenderer(renderer);
+    window->SetOffScreenRendering(1);
+  }
+
+  std::uint64_t saveFrame(const std::string& description, int width, int height) {
     try {
-      saveStageDescription(frame_path, state.stage_description);
-      window->SetSize(state.width, state.height);
+      saveStageDescription(frame_path, description);
+      window->SetSize(width, height);
       window->Render();
       savePng(window, frame_path);
-      std::cout << "@@VTK_FRAME " << ++frame_number << '\n' << std::flush;
-      return true;
+      return ++frame_number;
     } catch (const std::exception& error) {
-      embeddedError(std::string("渲染帧失败：") + error.what());
-      return false;
+      throw EmbeddedViewFrameWriteError(error.what());
     }
-  };
-  if (!render_frame()) {
-    window->Finalize();
-    return;
   }
-  const auto restore_full_clouds = [&]() {
-    if (!state.focus.valid()) return;
-    state.focus = Bounds{};
-    // 保留当前相机；平移、旋转、缩放恢复全图演员，避免离开局部窗口后只见空白。
-    bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
-  };
+};
 
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    std::istringstream input(line);
-    std::string command;
-    if (!(input >> command)) {
-      embeddedError("命令为空");
-      continue;
-    }
-    if (command == "check" || command == "plan") {
-      // 同一地图会话仅调整规划参数，车高和净空仍取建图时的固定值。
-      std::string id_text;
-      std::uint64_t id = 0;
-      const auto fail = [&](const std::string& message) {
-        PlanResult result;result.message = message;
-        std::cout << "@@NAV_RESULT " << id << " {\"ok\":false,"
-                  << planResultJson(result).substr(1) << '\n' << std::flush;
-      };
-      if (!(input >> id_text) || id_text.empty() ||
-          id_text.find_first_not_of("0123456789") != std::string::npos) {
-        fail("导航请求编号必须为正整数");continue;
-      }
-      try { id = std::stoull(id_text); } catch (const std::exception&) { id = 0; }
-      if (id == 0 || id > 9007199254740991ULL) {
-        id = 0;fail("导航请求编号超出有效范围");continue;
-      }
-      auto requested_vehicle = options.vehicle;
-      auto planner = initial_planner;
-      const auto read_number = [&](double minimum, double maximum, double& value) {
-        std::string text;
-        return static_cast<bool>(input >> text) && parseEmbeddedNumber(text, minimum, maximum, value);
-      };
-      std::string reverse_text, smooth_text, count_text;
-      int count = 0;
-      if (!read_number(0, 100, requested_vehicle.length) || requested_vehicle.length <= 0 ||
-          !read_number(0, 100, requested_vehicle.width) || requested_vehicle.width <= 0 ||
-          !read_number(0, 10, requested_vehicle.safety_margin) ||
-          !read_number(0, 1000, requested_vehicle.min_turn_radius) || requested_vehicle.min_turn_radius <= 0 ||
-          !(input >> planner.planner >> reverse_text >> smooth_text >> count_text) ||
-          (planner.planner != "hybrid" && planner.planner != "grid") ||
-          (reverse_text != "0" && reverse_text != "1") ||
-          (smooth_text != "0" && smooth_text != "1") ||
-          !parseEmbeddedInteger(count_text, command == "check" ? 1 : 2, 256, count)) {
-        fail("导航格式应为 check|plan 编号 长 宽 安全余量 转弯半径 hybrid|grid 倒车0|1 平滑0|1 点数 X Y yaw|auto…");
-        continue;
-      }
-      planner.allow_reverse = reverse_text == "1";
-      planner.smooth = smooth_text == "1";
-      std::vector<PathPoint> waypoints;
-      for (int i = 0; i < count; ++i) {
-        PathPoint point;std::string yaw_text;
-        if (!read_number(-1000000, 1000000, point.x) ||
-            !read_number(-1000000, 1000000, point.y) || !(input >> yaw_text)) break;
-        if (yaw_text == "auto") point.yaw = missingHeight;
-        else if (!parseEmbeddedNumber(yaw_text, -1000000, 1000000, point.yaw)) break;
-        waypoints.push_back(point);
-      }
-      std::string extra;
-      if (waypoints.size() != static_cast<size_t>(count) || (input >> extra)) {
-        fail("路径点数量或坐标无效；坐标、航向必须为有限数值，未指定航向应填写 auto");continue;
-      }
-      if (options.enable_inflation &&
-          (requested_vehicle.length != options.vehicle.length ||
-           requested_vehicle.width != options.vehicle.width ||
-           requested_vehicle.safety_margin != options.vehicle.safety_margin)) {
-        fail("已启用地图膨胀，修改车长、车宽或安全余量后需要重新构建代价地图");continue;
-      }
-      try {
-        const auto started = std::chrono::steady_clock::now();
-        if (command == "check") {
-          const auto checks = checkWaypoints(costmap, requested_vehicle, waypoints, planner);
-          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"checks\":"
-                    << waypointChecksJson(checks) << "}\n" << std::flush;
-        } else {
-          const auto result = planWaypoints(costmap, requested_vehicle, waypoints, planner);
-          const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-              std::chrono::steady_clock::now() - started).count();
-          std::string error;
-          if (!exportPlanForUi(result, std::filesystem::u8path(frame_path).parent_path().u8string(), error)) {
-            fail(error);continue;
-          }
-          // 先返回规划结果，Electron 可以立即更新路线；后续 VTK 刷帧属于视图更新，不再改变规划成败。
-          std::cout << "@@NAV_RESULT " << id << " {\"ok\":true,\"elapsed_ms\":" << elapsed << ','
-                    << planResultJson(result).substr(1) << '\n' << std::flush;
-          path = result.path;
-          vehicle = requested_vehicle;
-          state.route_status = lowObstacleRouteStatus(result);
-          try {
-            bounds = buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title, false);
-            render_frame();
-          } catch (const std::exception& view_error) {
-            embeddedError(std::string("规划结果已返回，但刷新内嵌视图失败：") + view_error.what());
-          }
-        }
-      } catch (const std::exception& error) { fail(std::string("导航请求失败：") + error.what()); }
-      continue;
-    }
-    const auto common = handleEmbeddedViewCommand(
-        command, input, renderer, window, state, bounds,
-        [&](bool reset_camera) {
-          return buildEmbeddedScene(renderer, state, stages, ground, costmap, path, vehicle, title,
-                                    reset_camera);
-        },
-        render_frame,
-        [](EmbeddedStage, std::string&) { return true; });
-    if (common == EmbeddedCommandResult::Close) break;
-    if (common == EmbeddedCommandResult::Handled) continue;
-    embeddedError("未知命令，仅支持 check、plan、view、focus、drag、wheel、reset、close");
+EmbeddedVtkView::EmbeddedVtkView(std::string frame_path, ViewLogCallback on_log)
+    : impl_(std::make_unique<Impl>(std::move(frame_path), std::move(on_log))) {}
+
+EmbeddedVtkView::~EmbeddedVtkView() = default;
+EmbeddedVtkView::EmbeddedVtkView(EmbeddedVtkView&&) noexcept = default;
+EmbeddedVtkView& EmbeddedVtkView::operator=(EmbeddedVtkView&&) noexcept = default;
+
+std::uint64_t EmbeddedVtkView::renderNavigation(const EmbeddedNavigationScene& scene) {
+  if (!impl_) throw std::logic_error("VTK视图已移动，不能继续绘制");
+  EmbeddedState state = stateFromRequest(scene.state, impl_->bounds);
+  impl_->window->SetSize(state.width, state.height);
+  const bool restore_full_scene = impl_->state.focus.valid() && !state.focus.valid();
+  if (!impl_->initialized || scene.state.rebuild_scene || restore_full_scene) {
+    impl_->bounds = buildEmbeddedScene(impl_->renderer, state, scene.stages, scene.ground,
+        scene.costmap, scene.path, scene.vehicle, scene.title, scene.state.reset_camera,
+        impl_->on_log);
+  } else {
+    state.stage_description = impl_->state.stage_description;
   }
-  window->Finalize();
+  applyCameraAction(impl_->renderer, state, impl_->bounds);
+  impl_->state = std::move(state);
+  impl_->initialized = true;
+  return impl_->saveFrame(impl_->state.stage_description, impl_->state.width, impl_->state.height);
 }
 
-void showEmbeddedNativeVtk(const NativeOutput& output, const std::string& title,
-                           const std::string& frame_path) {
-  if (frame_path.empty()) throw std::runtime_error("原生内嵌VTK缺少帧图像路径");
-  if (!output.raw || output.raw->empty()) throw std::runtime_error("原生输出缺少完整输入点云");
-  if (output.backend_id != "grid_map" && output.backend_id != "csf") {
+std::uint64_t EmbeddedVtkView::renderNative(const EmbeddedNativeScene& scene) {
+  if (!impl_) throw std::logic_error("VTK视图已移动，不能继续绘制");
+  if (!scene.output.raw || scene.output.raw->empty()) {
+    throw std::runtime_error("原生输出缺少完整输入点云");
+  }
+  if (scene.output.backend_id != "grid_map" && scene.output.backend_id != "csf") {
     throw std::runtime_error("原生内嵌VTK只支持 grid_map 或 csf 输出");
   }
 
-  vtkNew<vtkRenderer> renderer;
-  renderer->SetBackground(.035, .045, .070);
-  renderer->SetBackground2(.10, .12, .17);
-  renderer->GradientBackgroundOn();
-  vtkNew<vtkRenderWindow> window;
-  window->AddRenderer(renderer);
-  window->SetOffScreenRendering(1);
-
-  EmbeddedState state;
-  // 原生入口首先展示上游模型，避免把完整输入点云误当作已经完成的导航地图。
-  state.stage = EmbeddedStage::Terrain;
-  window->SetSize(state.width, state.height);
-  Bounds bounds = buildEmbeddedNativeScene(renderer, state, output, title, true);
-  if (!bounds.valid()) {
-    window->Finalize();
+  EmbeddedState state = stateFromRequest(scene.state, impl_->bounds);
+  impl_->window->SetSize(state.width, state.height);
+  const bool restore_full_scene = impl_->state.focus.valid() && !state.focus.valid();
+  if (!impl_->initialized || scene.state.rebuild_scene || restore_full_scene) {
+    impl_->bounds = buildEmbeddedNativeScene(impl_->renderer, state, scene.output, scene.title,
+                                              scene.state.reset_camera, impl_->on_log);
+  } else {
+    state.stage_description = impl_->state.stage_description;
+  }
+  applyCameraAction(impl_->renderer, state, impl_->bounds);
+  if (!impl_->bounds.valid()) {
     throw std::runtime_error("原生输出没有有限坐标的完整输入点云");
   }
-  std::uint64_t frame_number = 0;
-  const auto render_frame = [&]() {
-    try {
-      saveStageDescription(frame_path, state.stage_description);
-      window->SetSize(state.width, state.height);
-      window->Render();
-      savePng(window, frame_path);
-      std::cout << "@@VTK_FRAME " << ++frame_number << '\n' << std::flush;
-      return true;
-    } catch (const std::exception& error) {
-      embeddedError(std::string("渲染原生帧失败：") + error.what());
-      return false;
-    }
-  };
-  if (!render_frame()) {
-    window->Finalize();
-    return;
-  }
-
-  std::string line;
-  while (std::getline(std::cin, line)) {
-    std::istringstream input(line);
-    std::string command;
-    if (!(input >> command)) {
-      embeddedError("命令为空");
-      continue;
-    }
-    const auto common = handleEmbeddedViewCommand(
-        command, input, renderer, window, state, bounds,
-        [&](bool reset_camera) {
-          return buildEmbeddedNativeScene(renderer, state, output, title, reset_camera);
-        },
-        render_frame,
-        [&](EmbeddedStage stage, std::string& error) {
-          return nativeStageSupported(output, stage, error);
-        });
-    if (common == EmbeddedCommandResult::Close) break;
-    if (common == EmbeddedCommandResult::Handled) continue;
-    embeddedError("原生输出仅支持 view、focus、drag、wheel、reset、close；不支持代价地图、车辆检查或路径规划");
-  }
-  window->Finalize();
+  impl_->state = std::move(state);
+  impl_->initialized = true;
+  return impl_->saveFrame(impl_->state.stage_description, impl_->state.width, impl_->state.height);
 }
 
+}  // namespace views
 }  // namespace pcdnav

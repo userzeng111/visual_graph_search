@@ -1,4 +1,5 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/algorithms/ground.hpp"
+#include "pcdnav/backends/ground.hpp"
 #include "pcdnav/parallel.hpp"
 
 #include <algorithm>

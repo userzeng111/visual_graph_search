@@ -13,8 +13,23 @@ set(Boost_DIR "${BOOST_ROOT}/lib/cmake/Boost-1.78.0" CACHE PATH "BoostConfig 目
 set(Boost_NO_SYSTEM_PATHS ON CACHE BOOL "")
 set(VTK_DIR "${PCL_ROOT}/3rdParty/VTK/lib/cmake/vtk-9.1" CACHE PATH "VTK 配置目录")
 
-find_package(PCL 1.12 REQUIRED COMPONENTS common io filters search segmentation)
-find_package(VTK REQUIRED)
+# PCL 1.12的segmentation经features/2d可选寻找VTK；算法不使用该可选功能。
+# 仅在算法组件发现期间关闭它，随后恢复，文件IO和项目视图按各自需要发现依赖。
+set(_pcdnav_previous_disable_vtk "${CMAKE_DISABLE_FIND_PACKAGE_VTK}")
+set(CMAKE_DISABLE_FIND_PACKAGE_VTK TRUE)
+find_package(PCL 1.12 REQUIRED COMPONENTS common filters search segmentation)
+if(_pcdnav_previous_disable_vtk STREQUAL "")
+    unset(CMAKE_DISABLE_FIND_PACKAGE_VTK)
+else()
+    set(CMAKE_DISABLE_FIND_PACKAGE_VTK "${_pcdnav_previous_disable_vtk}")
+endif()
+unset(_pcdnav_previous_disable_vtk)
+if(PCDNAV_BUILD_APPLICATION)
+    find_package(PCL 1.12 REQUIRED COMPONENTS io)
+    if(PCDNAV_ENABLE_VTK)
+        find_package(VTK REQUIRED)
+    endif()
+endif()
 
 add_library(pcdnav_build_options INTERFACE)
 target_compile_features(pcdnav_build_options INTERFACE cxx_std_17)

@@ -10,6 +10,8 @@ assert.equal(defaults.noiseFilterEnabled, true);
 assert.equal(defaults.groundCompletion, true);
 assert.equal(defaults.inflate, false);
 assert.equal(defaults.postNoiseEnabled, true);
+assert.equal(defaults.fragmentFilterEnabled, true);
+assert(config.cliArguments({ fragmentFilterEnabled: false }).includes('--no-fragment-filter'));
 assert.equal(defaults.processingThreads, 0);
 assert.equal(defaults.normalizeMaxCells, 4);
 assert.equal(defaults.completionMaxSpan, 1);

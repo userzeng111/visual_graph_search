@@ -15,6 +15,9 @@ if (focus && (focusParts.some(v => !v) || focus.length !== 3 || !focus.every(Num
 }
 const output = path.resolve(outputDir);
 const root = path.resolve(__dirname, '..');
+const cli = process.env.PCDNAV_CLI
+  ? path.resolve(process.env.PCDNAV_CLI)
+  : path.join(root, 'build/bin/Release/pcdnav_cli.exe');
 const pcl = process.env.PCDNAV_PCL_ROOT || 'D:/DevTools/PCL 1.12.1';
 const env = { ...process.env };
 const pathKeys = Object.keys(env).filter(key => key.toLowerCase() === 'path');
@@ -22,7 +25,7 @@ const inherited = pathKeys.map(key => env[key]).filter(Boolean).join(path.delimi
 pathKeys.forEach(key => delete env[key]);
 env.PATH = [pcl+'/bin',pcl+'/3rdParty/VTK/bin',pcl+'/3rdParty/Boost/bin',
   pcl+'/3rdParty/OpenNI2/Redist',inherited].join(path.delimiter);
-const child = spawn(path.join(root,'build/bin/Release/pcdnav_cli.exe'), [
+const child = spawn(cli, [
   '--pcd',path.resolve(pcd),...(process.argv.includes('--full') ? [] : ['--roi','70.59,104.61,94.59,128.61']),
   '--costmap-only','--embedded-view','--export-dir',output,
   ...(process.argv.includes('--no-ground-completion') ? ['--no-ground-completion'] : []),

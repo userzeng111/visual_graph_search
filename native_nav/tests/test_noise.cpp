@@ -1,4 +1,4 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/algorithms/point_cloud.hpp"
 
 #include <pcl/filters/radius_outlier_removal.h>
 
@@ -245,6 +245,136 @@ void testDisabledAndInvalidConfiguration() {
     invalid_threads_rejected = true;
   }
   require(invalid_threads_rejected, "空点云路径未校验线程数");
+
+  options.post_noise_radius = .35;
+  options.ghost_max_depth = .19;
+  rejected = false;
+  try { filterNonGroundPoints(ground, options); }
+  catch (const std::invalid_argument&) { rejected = true; }
+  require(rejected, "小簇审核在单独调用时放宽了0.18米深度上限");
+}
+
+void testSupportedNegativeFragments() {
+  const auto fixture = [] {
+    GroundResult result;
+    for (int x = -8; x <= 8; ++x) for (int y = -8; y <= 8; ++y)
+      add(result.ground, x * .05F, y * .05F, 0.0F);
+    LocalPlane patch;patch.x=-.4;patch.y=-.4;patch.size=6.;patch.plane.valid=true;
+    result.patches.push_back(patch);
+    const auto cluster = [&](float x, float z, float relative, int count) {
+      for (int i = 0; i < count; ++i) {
+        const float px = x + (i % 3) * .015F, py = (i / 3) * .015F;
+        add(result.obstacles, px, py, z);
+        add(result.relative, px, py, relative);
+      }
+    };
+    cluster(0.0F, -.15F, -.15F, 4); // 旧半径保留，原完整残影审核可批准。
+    cluster(2.0F, .15F, .15F, 4); // 少量真实正高度低障仍须保留。
+    cluster(4.0F, -.1F, -.1F, 4); // 没有实际地面包围，仍须保守占据。
+    return result;
+  };
+  PipelineOptions options;
+  auto disabled = fixture();
+  options.enable_fragment_filter = false;
+  filterNonGroundPoints(disabled, options);
+  require(disabled.obstacles->size() == 12 && disabled.fragment_rejected->empty(),
+          "关闭小簇审核时没有保留原半径滤波行为");
+  auto serial = fixture(), parallel = fixture();
+  serial.relative->is_dense = false;
+  const auto original_ground = serial.ground;
+  options.enable_fragment_filter = true;
+  options.processing_threads = 1;
+  filterNonGroundPoints(serial, options);
+  options.processing_threads = 4;
+  filterNonGroundPoints(parallel, options);
+  require(serial.fragment_rejected->size() == 4 && serial.obstacles->size() == 8,
+          "有实际地面包围的负残差小簇未移出计算输入");
+  require(serial.ground == original_ground && serial.ground->size() == 289,
+          "小簇审核修改了实际地面观测");
+  require(serial.obstacles->size() + serial.post_noise_rejected->size() ==
+              serial.obstacles_before_noise->size(), "小簇审核破坏后滤点数守恒");
+  require(serial.relative->size() == serial.obstacles->size(),
+          "小簇审核后的相对高度未对齐");
+  require(!serial.relative->is_dense, "小簇审核丢失相对高度云的非dense标记");
+  requireSamePoints(serial.obstacles, parallel.obstacles, "小簇审核串并行保留点不同：");
+  requireSamePoints(serial.fragment_rejected, parallel.fragment_rejected, "小簇审核串并行剔除点不同：");
+
+  auto bridge = fixture();
+  bridge.obstacles->clear(); bridge.relative->clear();
+  const auto bridgePoint = [&](float x, float z) {
+    add(bridge.obstacles, x, 0.0F, z);
+    add(bridge.relative, x, 0.0F, z);
+  };
+  for (int i = 0; i < 4; ++i) bridgePoint(-.18F + i * .01F, -.1F);
+  bridgePoint(.185F, -.04F); // 两侧各一个3D邻居；仅此连接点会被原半径滤波拒绝。
+  for (int i = 0; i < 10; ++i) bridgePoint(.50F + i * .1F, .1F);
+  require(std::hypot(bridge.obstacles->points[3].x - bridge.obstacles->points[4].x,
+                     bridge.obstacles->points[3].z - bridge.obstacles->points[4].z) < options.post_noise_radius &&
+              std::hypot(bridge.obstacles->points[4].x - bridge.obstacles->points[5].x,
+                         bridge.obstacles->points[4].z - bridge.obstacles->points[5].z) < options.post_noise_radius,
+          "桥点回归构型没有实际连接候选与正实体");
+  filterNonGroundPoints(bridge, options);
+  require(bridge.obstacles->size() == 14 && bridge.post_noise_rejected->size() == 1 &&
+              bridge.fragment_rejected->empty(),
+          "半径剔除的桥点导致实体尾部被当成独立小簇删除");
+
+  for (int mode = 0; mode < 5; ++mode) {
+    auto guarded = fixture();
+    // 只留下首个候选，用不同证据否决它。
+    guarded.obstacles->resize(4); guarded.relative->resize(4);
+    if (mode == 0) {
+      add(guarded.obstacles, .08F, 0.0F, .1F);
+      add(guarded.relative, .08F, 0.0F, .1F); // 连到真实正高度实体。
+    } else if (mode == 1) {
+      for (int i = 4; i < 13; ++i) {
+        add(guarded.obstacles, (i % 3) * .015F, (i / 3) * .015F, -.1F);
+        add(guarded.relative, (i % 3) * .015F, (i / 3) * .015F, -.1F);
+      }
+    } else if (mode == 2) {
+      add(guarded.ground, -.05F, -.05F, -.1F); // 真实凹陷/跨层证据。
+    } else if (mode == 3) {
+      guarded.ground->clear();
+      for (int x = 1; x <= 8; ++x) for (int y = 1; y <= 8; ++y)
+        add(guarded.ground, x * .05F, y * .05F, 0.0F); // 道路边缘，未包围。
+    } else {
+      for (auto& point : guarded.obstacles->points) point.z = .05F;
+      // 分离时误参照较高面；实测地面不支持该负残差解释。
+    }
+    const std::size_t before = guarded.obstacles->size();
+    filterNonGroundPoints(guarded, options);
+    require(guarded.obstacles->size() == before && guarded.fragment_rejected->empty(),
+            "小簇审核误删实体、大簇、跨层地面或未包围边缘");
+  }
+  auto chain = fixture();
+  chain.obstacles->clear(); chain.relative->clear();
+  for (int group = 0; group < 8; ++group) for (int i = 0; i < 4; ++i) {
+    const float x = group * .075F + i * .004F;
+    add(chain.obstacles, x, 0.0F, -.1F);
+    add(chain.relative, x, 0.0F, -.1F);
+  }
+  options.post_noise_radius = .08;
+  filterNonGroundPoints(chain, options);
+  require(chain.obstacles->size() == 32 && chain.fragment_rejected->empty(),
+          "局部邻居不超限的长链被截成小簇删除");
+  auto slope = fixture();
+  slope.obstacles->resize(4); slope.relative->resize(4);
+  for (auto& point : slope.ground->points) point.z = .35F * point.x;
+  options.post_noise_radius = .35;
+  filterNonGroundPoints(slope, options);
+  require(slope.obstacles->size() == 4 && slope.fragment_rejected->empty(),
+          "实际坡面与参考高程有分歧时仍删除了候选小簇");
+
+  auto sparse = fixture();
+  sparse.ground->clear();sparse.obstacles->clear();sparse.relative->clear();
+  for (float x : {-.04F,-.03F,.03F,.04F}) for (float y : {-.04F,-.03F,.03F,.04F})
+    add(sparse.ground,.1F+x,.1F+y,0.F);
+  for (float x : {.1F,.115F}) for (float y : {.1F,.115F}) {
+    add(sparse.obstacles,x,y,-.1F);add(sparse.relative,x,y,-.1F);
+  }
+  options.ground.support_radius=.12;
+  filterNonGroundPoints(sparse, options);
+  require(sparse.obstacles->size()==4 && sparse.fragment_rejected->empty(),
+          "仅局部四象限有点就绕过原可靠道路邻格门禁删除浅凹候选");
 }
 
 }  // namespace
@@ -256,6 +386,7 @@ int main() {
     testRadiusBoundaryAndRandomCloud();
     testPostGroundFilteringAndRelativeAlignment();
     testDisabledAndInvalidConfiguration();
+    testSupportedNegativeFragments();
     std::cout << "孤立点去噪测试通过\n";
     return 0;
   } catch (const std::exception& error) {

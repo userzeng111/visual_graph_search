@@ -1,4 +1,6 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/backends/ground.hpp"
+#include "pcdnav/algorithms/ground.hpp"
+#include "pcdnav/algorithms/point_cloud.hpp"
 #include "pcdnav/parallel.hpp"
 
 #include <CSF.h>

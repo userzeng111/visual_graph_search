@@ -30,7 +30,8 @@ target_compile_definitions(pcdnav_grid_map PRIVATE
     EIGEN_FUNCTORS_PLUGIN="grid_map_core/eigen_plugins/FunctorsPlugin.hpp"
     EIGEN_DENSEBASE_PLUGIN="grid_map_core/eigen_plugins/DenseBasePlugin.hpp"
 )
-target_link_libraries(pcdnav_grid_map PUBLIC pcdnav_build_options ${PCL_LIBRARIES})
+target_link_libraries(pcdnav_grid_map PUBLIC pcdnav_build_options pcl_common pcl_filters pcl_search pcl_segmentation pcl_io
+    PRIVATE FLANN::FLANN)
 
 set(PCDNAV_CSF_SOURCES
     csf/src/c2cdist.cpp

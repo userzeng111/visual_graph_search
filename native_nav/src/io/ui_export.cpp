@@ -1,5 +1,6 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/io/ui_export.hpp"
 #include "pcdnav/parallel.hpp"
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <cstdint>
@@ -219,6 +220,9 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     f=output(dir/"meta.json");
     f<<"{\"schema_version\":2,\"rows\":"<<cm.rows<<",\"cols\":"<<cm.cols<<",\"resolution\":"<<cm.resolution
      <<",\"origin_x\":"<<cm.origin_x<<",\"origin_y\":"<<cm.origin_y<<",\"path_count\":"<<plan.path.size()
+     <<",\"source_grid\":{\"enabled\":"<<(cm.source_grid?"true":"false")
+     <<",\"origin_x\":"<<cm.source_origin_x<<",\"origin_y\":"<<cm.source_origin_y
+     <<",\"col_offset\":"<<cm.source_col_offset<<",\"row_offset\":"<<cm.source_row_offset<<'}'
      <<",\"path_length\":"<<length<<",\"ground_points\":"<<ground.ground->size()<<",\"obstacle_points\":"<<ground.obstacles->size()
      <<",\"filtered_points\":"<<(stages.filtered?stages.filtered->size():0)<<",\"rejected_points\":"<<(stages.rejected?stages.rejected->size():0)
      <<",\"noise_radius\":"<<options.noise_radius<<",\"noise_min_neighbors\":"<<options.noise_min_neighbors
@@ -275,6 +279,7 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
       <<",\"minCoverageRatio\":"<<options.ground.min_coverage_ratio
       <<",\"groundClusterTolerance\":"<<options.ground.cluster_tolerance
       <<",\"localSurfaceGrowthEnabled\":"<<(options.ground.enable_surface_growth?"true":"false")
+      <<",\"fragmentFilterEnabled\":"<<(options.enable_fragment_filter?"true":"false")
       <<",\"gridClusterTolerance\":"<<options.grid_cluster_tolerance
       <<",\"gridMinClusterPoints\":"<<options.grid_min_cluster_points
       <<",\"csfResolution\":"<<options.csf_resolution
@@ -297,6 +302,9 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
      <<",\"high_layer_points\":"<<cloudSize(cm.high_points)<<",\"unclassified_layer_points\":"<<cloudSize(cm.unclassified_points)
      <<",\"non_ground_before_noise_points\":"<<cloudSize(ground.obstacles_before_noise)
      <<",\"post_noise_rejected_points\":"<<cloudSize(ground.post_noise_rejected)
+     <<",\"fragment_candidate_attempts\":"<<ground.fragment_candidate_attempts
+     <<",\"fragment_rejected_points\":"<<cloudSize(ground.fragment_rejected)
+     <<",\"fragment_rejection_reason\":"<<quoted("完整负残差小簇，无半径拒点连接证据，地面支撑一致且原残影完整审核已通过")
      <<",\"ground_separation_ms\":"<<ground.separation_ms<<",\"post_noise_ms\":"<<ground.post_noise_ms
      <<",\"processing_threads\":"<<processingThreadCount(options.processing_threads)
      <<",\"normalized_ground_points\":"<<cloudSize(cm.normalized_ground_points)
@@ -374,6 +382,7 @@ bool exportForUi(const Costmap& cm,const PlanResult& plan,const GroundResult& gr
     xyz(stages.obstacles,dir/"stage_obstacles.xyz");xyz(stages.relative,dir/"stage_relative.xyz");
     xyz(ground.obstacles_before_noise,dir/"stage_obstacles_before_noise.xyz");
     xyz(ground.post_noise_rejected,dir/"stage_post_noise_rejected.xyz");
+    xyz(ground.fragment_rejected,dir/"stage_fragment_rejected.xyz");
     auto audit=output(dir/"refinement_stages.json");audit<<'[';
     for(size_t i=0;i<cm.refinement_stages.size();++i) {
       const auto& record=cm.refinement_stages[i];if(i) audit<<',';

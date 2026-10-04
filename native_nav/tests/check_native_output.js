@@ -13,6 +13,9 @@ const focus = (focusArg || '103.9509773,200.7821655,24').split(',').map(Number);
 assert(focus.length === 3 && focus.every(Number.isFinite) && focus[2] > 0, '相机范围无效');
 fs.mkdirSync(output,{recursive:true});
 const env = {...process.env};
+const cli = process.env.PCDNAV_CLI
+  ? path.resolve(process.env.PCDNAV_CLI)
+  : path.resolve(__dirname,'../build/bin/Release/pcdnav_cli.exe');
 const keys = Object.keys(env).filter(key => key.toLowerCase() === 'path');
 const inherited = keys.map(key => env[key]).filter(Boolean).join(path.delimiter);
 keys.forEach(key => delete env[key]);
@@ -26,7 +29,7 @@ for (const stage of stages) {
   actions.push(['reset',null]);
 }
 actions.push(['drag rotate 75 35','rotate'],['drag pan 50 20','pan'],['wheel -180','zoom']);
-const child = spawn(path.resolve(__dirname,'../build/bin/Release/pcdnav_cli.exe'),[
+const child = spawn(cli,[
   '--pcd',pcd,'--native-output','--ground-backend',backend,'--embedded-view','--export-dir',output,
 ],{env,windowsHide:true});
 let log='',buffer='',ready=false,step=-1,phase='initial',failure,baseline,meta;

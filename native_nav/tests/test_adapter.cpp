@@ -1,4 +1,6 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/algorithms/costmap.hpp"
+#include "pcdnav/algorithms/planning.hpp"
+#include "pcdnav/backends/ground.hpp"
 
 #include <iostream>
 #include <stdexcept>
@@ -100,6 +102,290 @@ void checkAdapter() {
   require(rejected,"坐标不一致的外部模型未被拒绝");
 }
 
+void setBoundaryOptions(PipelineOptions& options) {
+  options.resolution=.5;
+  options.ground.voxel_xy=1.0;
+  options.ground.support_radius=.5;
+  options.enable_ground_normalization=false;
+  options.enable_ground_ghost_removal=false;
+  options.enable_ground_completion=false;
+}
+
+void addBoundaryGround(const CloudPtr& cloud,GroundResult& ground) {
+  for(double x : {2.1,2.5,2.9}) for(double y : {3.1,3.5,3.9}) {
+    const double z=height(x,y);
+    add(cloud,x,y,z);add(ground.ground,x,y,z);
+  }
+}
+
+void checkRejectedPointsDoNotExpandLocalBounds() {
+  PipelineOptions options;setBoundaryOptions(options);
+  GroundResult ground;ground.backend_id="local";
+  LocalPlane patch;patch.x=2.0;patch.y=3.0;patch.size=1.0;
+  patch.plane.a=.1;patch.plane.b=.05;patch.plane.valid=true;
+  ground.patches.push_back(patch);
+  CloudPtr cloud(new CloudT);
+  addBoundaryGround(cloud,ground);
+  const std::vector<std::pair<double,double>> rejected_xy={
+      {-10.,-20.},{40.,50.}};
+  for(const auto& xy : rejected_xy) {
+    add(cloud,xy.first,xy.second,100.);
+    add(ground.obstacles_before_noise,xy.first,xy.second,100.);
+    add(ground.post_noise_rejected,xy.first,xy.second,100.);
+  }
+  const double obstacle_x=3.2,obstacle_y=3.5;
+  const double obstacle_z=height(obstacle_x,obstacle_y)+.6;
+  add(cloud,obstacle_x,obstacle_y,obstacle_z);
+  add(ground.obstacles,obstacle_x,obstacle_y,obstacle_z);
+  add(ground.obstacles_before_noise,obstacle_x,obstacle_y,obstacle_z);
+  PointT relative(static_cast<float>(obstacle_x),static_cast<float>(obstacle_y),.6f);
+  ground.relative->push_back(relative);
+
+  const auto map=CostmapAdapter::convert(cloud,ground,options);
+  GroundResult before=ground;before.post_noise_rejected=CloudPtr(new CloudT);
+  const auto reference=CostmapAdapter::convert(cloud,before,options);
+  const double shift_x=(map.origin_x-reference.origin_x)/options.resolution;
+  const double shift_y=(map.origin_y-reference.origin_y)/options.resolution;
+  require(std::fabs(shift_x-std::round(shift_x))<1e-6 &&
+          std::fabs(shift_y-std::round(shift_y))<1e-6,
+          "边界裁切改变了源栅格相位");
+  require(map.rows<100 && map.cols<100 && std::fabs(map.origin_x-1.5)<1e-5 &&
+          std::fabs(map.origin_y-2.5)<1e-5,
+          "局部代价地图仍沿用原始点云的边缘范围");
+  const int ground_id=cell(map,2.5,3.5);
+  require(std::isfinite(map.ground_z[ground_id]) && map.ground_patch[ground_id]==0,
+          "源点云边界变化后局部坡面来源索引错位");
+
+  GroundResult empty_ground;
+  CloudPtr rejected_only(new CloudT);
+  add(rejected_only,-10.,-20.,100.);add(rejected_only,40.,50.,100.);
+  empty_ground.obstacles_before_noise=CloudPtr(new CloudT(*rejected_only));
+  empty_ground.post_noise_rejected=CloudPtr(new CloudT(*rejected_only));
+  const auto empty=CostmapAdapter::convert(rejected_only,empty_ground,options);
+  require(empty.rows==1 && empty.cols==1 && empty.region.size()==1 &&
+          empty.region[0]==5 && empty.lethal[0],
+          "分类后没有有效点时，已剔除原始点扩成了未知地图");
+}
+
+void checkRejectedPointsKeepExternalTerrainCoordinates() {
+  PipelineOptions options;setBoundaryOptions(options);
+  GroundResult ground;ground.backend_id="csf";
+  ground.terrain=std::make_shared<TerrainRaster>();
+  auto& terrain=*ground.terrain;
+  terrain.rows=101;terrain.cols=101;terrain.resolution=.5;
+  terrain.origin_x=-20.5;terrain.origin_y=-40.5;
+  terrain.height.resize(static_cast<std::size_t>(terrain.rows)*terrain.cols);
+  terrain.observed.assign(terrain.height.size(),1);
+  for(int row=0;row<terrain.rows;++row) for(int col=0;col<terrain.cols;++col) {
+    const double x=terrain.origin_x+(col+.5)*terrain.resolution;
+    const double y=terrain.origin_y+(row+.5)*terrain.resolution;
+    terrain.height[static_cast<std::size_t>(row)*terrain.cols+col]=height(x,y);
+  }
+  CloudPtr cloud(new CloudT);
+  addBoundaryGround(cloud,ground);
+  for(const auto& point : std::vector<std::pair<double,double>>{{-20.,-40.},{29.5,9.5}}) {
+    add(cloud,point.first,point.second,100.);
+    add(ground.obstacles_before_noise,point.first,point.second,100.);
+    add(ground.post_noise_rejected,point.first,point.second,100.);
+  }
+  const auto map=CostmapAdapter::convert(cloud,ground,options);
+  require(map.rows==4 && map.cols==4 && terrain.rows>map.rows && terrain.cols>map.cols &&
+          std::fabs((map.origin_x-terrain.origin_x)/options.resolution-
+                    std::round((map.origin_x-terrain.origin_x)/options.resolution))<1e-6 &&
+          std::fabs((map.origin_y-terrain.origin_y)/options.resolution-
+                    std::round((map.origin_y-terrain.origin_y)/options.resolution))<1e-6,
+          "外部地形源格未与缩小后的代价地图分离");
+  const int output=cell(map,2.5,3.5);
+  const int source_col=static_cast<int>(std::floor((2.5-terrain.origin_x)/terrain.resolution));
+  const int source_row=static_cast<int>(std::floor((3.5-terrain.origin_y)/terrain.resolution));
+  const int source=source_row*terrain.cols+source_col;
+  require(map.ground_model_cell[output]==source && source>=static_cast<int>(map.region.size()) &&
+          map.ground_evidence[output]==1,
+          "裁小地图后外部模型来源没有按原terrain坐标记录");
+  double x=0.,y=0.;map.cellToWorld(output/map.cols,output%map.cols,x,y);
+  require(std::fabs(map.ground_z[output]-height(x,y))<1e-5,
+          "裁小地图后外部坡面没有沿原terrain坐标采样");
+}
+
+void checkCropPreservesPoseAndLayers() {
+  PipelineOptions options;options.resolution=.2;options.ground.support_radius=.35;
+  options.enable_ground_normalization=false;options.enable_ground_ghost_removal=false;
+  options.enable_ground_completion=false;
+  GroundResult ground;ground.backend_id="csf";
+  ground.terrain=std::make_shared<TerrainRaster>();
+  auto& terrain=*ground.terrain;
+  const double noise_x=static_cast<float>(-5.11),noise_y=static_cast<float>(-5.08);
+  terrain.resolution=options.resolution;
+  terrain.origin_x=noise_x-options.resolution;terrain.origin_y=noise_y-options.resolution;
+  terrain.cols=static_cast<int>(std::ceil((8.-terrain.origin_x)/options.resolution))+1;
+  terrain.rows=static_cast<int>(std::ceil((8.-terrain.origin_y)/options.resolution))+1;
+  terrain.height.assign(static_cast<std::size_t>(terrain.rows)*terrain.cols,0.);
+  terrain.observed.assign(terrain.height.size(),1);
+  CloudPtr cloud(new CloudT);
+  for(int x=0;x<=80;++x) for(int y=0;y<=80;++y) {
+    add(cloud,x*.1,y*.1,0.);add(ground.ground,x*.1,y*.1,0.);
+  }
+  add(cloud,4.,4.65,1.);add(ground.obstacles,4.,4.65,1.);
+  add(ground.relative,4.,4.65,1.);
+  add(cloud,noise_x,noise_y,20.);add(ground.post_noise_rejected,noise_x,noise_y,20.);
+  GroundResult before=ground;before.post_noise_rejected=CloudPtr(new CloudT);
+  const auto original=CostmapAdapter::convert(cloud,before,options);
+  const auto cropped=CostmapAdapter::convert(cloud,ground,options);
+  require(cropped.rows<original.rows && cropped.cols<original.cols,
+          "保持源栅格相位后没有裁去拒点扩展的外圈");
+  const PathPoint pose{2.69,3.83,0.,0.};
+  require(!isPoseFree(original,options.vehicle,pose) &&
+          isPoseFree(cropped,options.vehicle,pose)==isPoseFree(original,options.vehicle,pose),
+          "仅裁边就改变了同一实体旁的整车可行判定");
+  for(int row=0;row<cropped.rows;++row) for(int col=0;col<cropped.cols;++col) {
+    double x=0.,y=0.;cropped.cellToWorld(row,col,x,y);
+    double old_x=0.,old_y=0.;original.cellToWorld(row+cropped.source_row_offset,
+        col+cropped.source_col_offset,old_x,old_y);
+    require(x==old_x && y==old_y,"裁边格心没有保持源网格的精确运算顺序");
+    const int source=cell(original,x,y),target=cropped.index(row,col);
+    require(cropped.layer_mask[target]==original.layer_mask[source] &&
+            cropped.lethal[target]==original.lethal[source] &&
+            cropped.ground_model_cell[target]==original.ground_model_cell[source] &&
+            cropped.ground_evidence[target]==original.ground_evidence[source],
+            "整格裁边改变了保留格的实体层或地面来源");
+    require((std::isnan(cropped.ground_z[target]) && std::isnan(original.ground_z[source])) ||
+            std::fabs(cropped.ground_z[target]-original.ground_z[source])<1e-9,
+            "整格裁边改变了保留格的实测高程");
+    require((cropped.ceiling_z[target]==original.ceiling_z[source]) ||
+            ((std::isnan(cropped.ceiling_z[target]) && std::isnan(original.ceiling_z[source])) ||
+             std::fabs(cropped.ceiling_z[target]-original.ceiling_z[source])<1e-9),
+            "整格裁边改变了保留格的顶部净空");
+  }
+}
+
+struct ReferenceScene {
+  CloudPtr source{new CloudT};
+  GroundResult ground;
+};
+
+LocalPlane referencePatch(double x,double y,double z) {
+  LocalPlane patch;
+  patch.x=x;patch.y=y;patch.size=1.05;patch.points=20;patch.inliers=20;
+  patch.plane.c=z;patch.plane.valid=true;patch.plane.inlier_ratio=1.0;patch.plane.rms=0.0;
+  return patch;
+}
+
+ReferenceScene makeReferenceScene(int roads,double target_z,bool body_guard) {
+  ReferenceScene scene;
+  scene.ground.patches={referencePatch(0,0,0),referencePatch(0,1.05,0),
+                        referencePatch(1.05,0,-.5),referencePatch(1.05,1.05,-.5)};
+  const auto addGround=[&](float x,float y,float z) {
+    add(scene.ground.ground,x,y,z);add(scene.source,x,y,z);
+  };
+  addGround(0,0,0);
+  for(int row=4;row<=6;++row) for(int col=5;col<=7;++col) {
+    const float y=static_cast<float>(-.2+(row+.5)*.2);
+    const float x=static_cast<float>(-.2+(col+.5)*.2);
+    const bool b_cell=row==4&&(col==6||col==7);
+    if(roads==2) {
+      if(b_cell) addGround(x,y,-.5F);
+      continue;
+    }
+    if(roads==0&&b_cell) {
+      addGround(x,y,-.5F);
+      continue;
+    }
+    addGround(col==5?.9F:1.02F,y,0.0F);
+  }
+  addGround(2.5F,2.5F,0);
+  add(scene.ground.obstacles,1.06,.82,target_z);
+  add(scene.source,1.06,.82,target_z);
+  scene.ground.relative->push_back(PointT(1.06F,.82F,static_cast<float>(target_z+.5)));
+  if(body_guard) {
+    add(scene.ground.obstacles,1.04,.82,.50);
+    add(scene.source,1.04,.82,.50);
+    scene.ground.relative->push_back(PointT(1.04F,.82F,.50F));
+  }
+  return scene;
+}
+
+Costmap convertReferenceScene(int roads,double target_z,bool normalization,bool ghost,
+                              bool body_guard=false,bool terrain_limits=false) {
+  ReferenceScene scene=makeReferenceScene(roads,target_z,body_guard);
+  PipelineOptions options;
+  options.resolution=.2;options.obstacle_ground_radius=.5;options.min_points_per_cell=1;
+  options.ground.voxel_xy=1.05;options.ground.classification_threshold=.06;
+  options.ground.inlier_threshold=.12;options.ground.max_step=.20;
+  options.ground.support_radius=.35;options.enable_ground_completion=false;
+  options.enable_terrain_limits=terrain_limits;options.enable_inflation=false;
+  options.enable_ground_normalization=normalization;
+  options.enable_ground_ghost_removal=ghost;
+  options.normalize_min_neighbors=5;options.ghost_min_neighbors=4;
+  options.ghost_mean_neighbors=5;
+  return CostmapAdapter::convert(scene.source,scene.ground,options);
+}
+
+bool containsPoint(const CloudPtr& cloud,double x,double y,double z) {
+  for(const auto& point:cloud->points) {
+    if(std::fabs(point.x-x)<1e-5 && std::fabs(point.y-y)<1e-5 &&
+       std::fabs(point.z-z)<1e-5) return true;
+  }
+  return false;
+}
+
+void checkAmbiguousRoadReferencesStayPending() {
+  for(double target_z : {-.04,-.08}) {
+    for(const auto& mode : std::vector<std::pair<bool,bool>>{{false,false},{true,false},
+                                                              {false,true},{true,true}}) {
+      const Costmap map=convertReferenceScene(0,target_z,mode.first,mode.second);
+      const int id=cell(map,1.06,.82);
+      require(map.unclassified[id]!=0 && map.occupied[id]!=0 && map.lethal[id]!=0 &&
+                  (map.layer_mask[id]&128)!=0 && (map.layer_mask[id]&32)==0 &&
+                  map.region[id]==7 && map.unclassified_points->size()==1 &&
+                  containsPoint(map.unclassified_points,1.06,.82,target_z) &&
+                  map.normalized_ground_points->empty() && map.removed_ghost_points->empty(),
+              "双道路参考歧义没有在所有审核开关组合下保留为致命待定实体");
+    }
+  }
+
+  const Costmap a_residual=convertReferenceScene(1,-.04,true,true);
+  const int a_residual_id=cell(a_residual,1.06,.82);
+  require(a_residual.unclassified_points->empty() && a_residual.normalized_ground_points->empty() &&
+              a_residual.removed_ghost_points->empty() && a_residual.region[a_residual_id]==0 &&
+              a_residual.lethal[a_residual_id]==0,
+          "仅A道路支持时的浅负残差没有按真实局部面识别");
+
+  const Costmap a_near_ground=convertReferenceScene(1,-.08,true,true);
+  const int a_near_ground_id=cell(a_near_ground,1.06,.82);
+  require(a_near_ground.normalized_ground_points->size()==1 &&
+              containsPoint(a_near_ground.normalized_ground_points,1.06,.82,-.08) &&
+              a_near_ground.unclassified_points->empty() &&
+              a_near_ground.removed_ghost_points->empty() &&
+              a_near_ground.region[a_near_ground_id]==0 && !a_near_ground.lethal[a_near_ground_id],
+          "仅A道路支持时的合法近地归一被双道路保护误伤");
+
+  for(double target_z : {-.04,-.08}) {
+    const Costmap b_body=convertReferenceScene(2,target_z,true,true);
+    const int id=cell(b_body,1.06,.82);
+    require((b_body.layer_mask[id]&2)!=0 && b_body.lethal[id]!=0 &&
+                b_body.body_points->size()==1 && b_body.unclassified_points->empty() &&
+                b_body.normalized_ground_points->empty() && b_body.removed_ghost_points->empty(),
+            "仅B道路支持时的车体高度实体没有保留为障碍");
+  }
+
+  const Costmap body_guard=convertReferenceScene(0,-.04,true,true,true);
+  const int body_id=cell(body_guard,1.06,.82);
+  require(body_guard.unclassified[body_id]!=0 && body_guard.lethal[body_id]!=0 &&
+              (body_guard.layer_mask[body_id]&2)!=0 && (body_guard.layer_mask[body_id]&128)!=0 &&
+              body_guard.unclassified_points->size()==1 &&
+              body_guard.normalized_ground_points->empty() && body_guard.removed_ghost_points->empty(),
+          "同格车体实体未阻止歧义近地观测被移除");
+
+  const Costmap terrain_guard=convertReferenceScene(0,-.04,true,true,false,true);
+  const int terrain_id=cell(terrain_guard,1.06,.82);
+  require(terrain_guard.unclassified[terrain_id]!=0 && terrain_guard.lethal[terrain_id]!=0 &&
+              (terrain_guard.layer_mask[terrain_id]&64)!=0 &&
+              (terrain_guard.layer_mask[terrain_id]&128)!=0 &&
+              terrain_guard.normalized_ground_points->empty() &&
+              terrain_guard.removed_ghost_points->empty(),
+          "地形超限门禁未保护双道路歧义待定实体");
+}
+
 void checkNativeBackends() {
   const auto slope=[](double x,double y) {return 2.+.24*(x-11.03)+.06*(y+2.07);};
   CloudPtr cloud(new CloudT);
@@ -148,6 +434,14 @@ void checkNativeBackends() {
 }
 
 int main() {
-  try { checkAdapter();checkNativeBackends();std::cout<<"统一代价地图转换验证通过\n";return 0; }
+  try {
+    checkAdapter();
+    checkRejectedPointsDoNotExpandLocalBounds();
+    checkRejectedPointsKeepExternalTerrainCoordinates();
+    checkCropPreservesPoseAndLayers();
+    checkAmbiguousRoadReferencesStayPending();
+    checkNativeBackends();
+    std::cout<<"统一代价地图转换验证通过\n";return 0;
+  }
   catch(const std::exception& error) { std::cerr<<error.what()<<'\n';return 1; }
 }

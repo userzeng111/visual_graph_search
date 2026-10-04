@@ -47,7 +47,8 @@ for(const mapName of ['park','garden']) {
     assert.equal(meta.terrain_limits_enabled,false);
     for(const key of ['ground_z','ground_patch','ground_model_cell','ground_evidence']) assert.equal(meta[key].length,count,key+'尺寸错误');
     assert.equal(layers.length,count);
-    if(observed) {assert.equal(observed.length,count);assert.equal(modelHeight.length,count*8);}
+    const terrainCount=meta.terrain_geometry ? meta.terrain_geometry.rows*meta.terrain_geometry.cols : count;
+    if(observed) {assert.equal(observed.length,terrainCount);assert.equal(modelHeight.length,terrainCount*8);}
     const layerCounts=Array(8).fill(0),evidenceCounts=Array(4).fill(0);
     let multiHeight=0,knownGround=0;
     const inferred=new Set(completion.filter(item=>item.kind===2).map(item=>item.index));
@@ -64,7 +65,7 @@ for(const mapName of ['park','garden']) {
         assert.equal(meta.ground_patch[i],-1,'外部模型伪装为RANSAC块');
         const source=meta.ground_model_cell[i];
         if(evidence===1 || evidence===2) {
-          assert(source>=0 && source<count && observed[source], '模型地面缺少实测源格');
+          assert(source>=0 && source<terrainCount && observed[source], '模型地面缺少实测源格');
           assert(Number.isFinite(modelHeight.readDoubleLE(source*8)), '模型地面来源高程无效');
         }
       }

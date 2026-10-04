@@ -34,6 +34,7 @@
     { id: 'csfIterations', option: 'csfIterations', flag: '--csf-iterations', group: 'ground', label: 'CSF 迭代次数', default: 500, min: 1, max: 100000, integer: true, backends: ['csf'] },
     { id: 'csfSlopeSmoothing', option: 'csfSlopeSmoothing', falseFlag: '--csf-no-slope-smoothing', type: 'boolean', group: 'ground', label: 'CSF 坡面后处理', default: true, backends: ['csf'] },
     { id: 'postNoiseEnabled', option: 'postNoiseEnabled', falseFlag: '--no-post-noise', type: 'boolean', group: 'ground', label: '分离后非地面孤立点去噪', default: true, hint: '只在非地面点中查找邻居；地面保留。VTK可对照保留点与剔除点。' },
+    { id: 'fragmentFilterEnabled', option: 'fragmentFilterEnabled', falseFlag: '--no-fragment-filter', type: 'boolean', group: 'ground', label: '负残差小簇证据去噪', default: true, enabledBy: 'postNoiseEnabled', hint: '需实测地面包围、参考一致且原完整残影审核已通过。关闭残影审核或分类容差达到残影深度上限时不批准；保留实体及证据不足点。' },
     { id: 'postNoiseRadius', option: 'postNoiseRadius', flag: '--post-noise-radius', group: 'ground', label: '分离后去噪半径', unit: 'm', default: .35, min: .001, step: .05, enabledBy: 'postNoiseEnabled' },
     { id: 'postNoiseNeighbors', option: 'postNoiseNeighbors', flag: '--post-noise-min-neighbors', group: 'ground', label: '分离后最少同类邻居', default: 3, min: 1, max: 10000000, integer: true, enabledBy: 'postNoiseEnabled', hint: '不计自身；不足时仅剔除该非地面点，不将其标为地面。' },
     { id: 'res', option: 'resolution', flag: '--resolution', group: 'costmap', label: '代价栅格分辨率', unit: 'm', default: .2, min: .001, step: .05 },

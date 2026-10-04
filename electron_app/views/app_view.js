@@ -516,7 +516,7 @@ function updatePipelineStage(record) {
     : stage === 'costmap' && Number.isFinite(record.free_cells)
       ? `可行 ${Number(record.free_cells).toLocaleString()} · 未知 ${Number(record.unknown_cells || 0).toLocaleString()} · 占据 ${Number(record.occupied_cells || 0).toLocaleString()} 格`
       : stage === 'plan' && typeof record.success === 'number' ? record.success ? '成功' : '失败' : '';
-  if (stage === 'post_noise') detail = `剔除 ${Number(record.rejected_points || 0).toLocaleString()} 点；地面保持不变`;
+  if (stage === 'post_noise') detail = `剔除 ${Number(record.rejected_points || 0).toLocaleString()} 点（含证据审核小簇 ${Number(record.fragment_rejected_points || 0).toLocaleString()} 点）；地面保持不变`;
   if (['normalization', 'ghost_removal', 'completion'].includes(stage)) {
     const reasons = { rejected_size: '规模超限', rejected_support: '无可靠同层支撑', rejected_height: '高度不符',
       rejected_neighbours: '可靠邻居不足', rejected_neighbors: '可靠邻居不足', rejected_boundary: '边界/道路不符',

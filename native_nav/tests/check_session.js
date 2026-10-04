@@ -8,6 +8,9 @@ const [pcd, directory, ...buildArgs] = process.argv.slice(2);
 if (!pcd || !directory) throw new Error('参数：node check_session.js lio_garden_GlobalMap.pcd 输出目录 [建图CLI参数...]');
 const output = path.resolve(directory);
 fs.mkdirSync(output, { recursive: true });
+const cli = process.env.PCDNAV_CLI
+  ? path.resolve(process.env.PCDNAV_CLI)
+  : path.resolve(__dirname, '../build/bin/Release/pcdnav_cli.exe');
 const pcl = process.env.PCDNAV_PCL_ROOT || 'D:/DevTools/PCL 1.12.1';
 const env = { ...process.env };
 const pathKeys = Object.keys(env).filter(key => key.toLowerCase() === 'path');
@@ -15,7 +18,7 @@ const inherited = pathKeys.map(key => env[key]).filter(Boolean).join(path.delimi
 pathKeys.forEach(key => delete env[key]);
 env.PATH = [pcl + '/bin', pcl + '/3rdParty/VTK/bin', pcl + '/3rdParty/Boost/bin',
   pcl + '/3rdParty/OpenNI2/Redist', inherited].join(path.delimiter);
-const child = spawn(path.resolve(__dirname, '../build/bin/Release/pcdnav_cli.exe'), [
+const child = spawn(cli, [
   '--pcd', path.resolve(pcd), ...buildArgs, '--auto-goals', '--embedded-view', '--export-dir', output,
 ], { env, windowsHide: true });
 let log = '', buffer = '', frameCount = 0, ready = false, navReady = false;

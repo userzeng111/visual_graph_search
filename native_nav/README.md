@@ -30,9 +30,35 @@ node native_nav/tests/check_session.js PCD/maps/lio_garden_GlobalMap.pcd native_
 
 主窗口普通手动点位通过嵌入式 C++ 会话预检和规划，修改车高/顶部余量或建图参数才重建；开启膨胀时车长、车宽和安全余量变化也需重建。复用规划只返回路径与预检结果，界面保留地图和二维底图。未指定朝向允许离散方向检查，显式朝向不变；候选位姿可放置不代表整段可达。`path.json` 保存路径和逐点检查，`ceiling_known.raw` 区分未知、开放和有限顶部；原始地图导出在同会话规划中不重写。
 
-各定制后端经`preparePointCloud`共用ROI、体素和前处理去噪，后续使用共同`CostmapAdapter`；没有跨构建中间点云缓存。主窗口按前处理、地面提取、网格分类、审核补全四阶段显示49项共享配置（含后端专用字段）；参数及显示选项自动保存。地面分离后默认只对非地面点再做孤立点去噪，VTK可逐阶段对照分离前、保留和剔除点。地面审核与补全再分成近地归一、疑似残影剔除、封闭小孔补全三组，各组开关和阈值独立显示、校验及导出统计。局部块拟合和邻域查询支持OpenMP；CSF布料模拟保持串行，无OpenMP时退回串行。原生算法输出仍绕过项目定制流程。参数范围、CLI 调用和实测限制见[分离后去噪与审核阶段配置](docs/20260930-分离后去噪与审核阶段配置.md)。
+各定制后端经`preparePointCloud`共用ROI、体素和前处理去噪，后续使用共同`CostmapAdapter`；没有跨构建中间点云缓存。主窗口按前处理、地面提取、网格分类、审核补全四阶段显示50项共享配置（含后端专用字段）；参数及显示选项自动保存。地面分离后默认只对非地面点再做孤立点去噪，VTK可逐阶段对照分离前、保留和剔除点。地面审核与补全再分成近地归一、疑似残影剔除、封闭小孔补全三组，各组开关和阈值独立显示、校验及导出统计。局部块拟合和邻域查询支持OpenMP；CSF布料模拟保持串行，无OpenMP时退回串行。原生算法输出仍绕过项目定制流程。参数范围、CLI 调用和实测限制见[分离后去噪与审核阶段配置](docs/20260930-分离后去噪与审核阶段配置.md)。
 
 低障默认先避让，必要时才检查条件通行；新增 `non_low_ceiling_z` 与 `non_low_ceiling_known.raw` 保留独立净空证据，原分类和 `lethal` 不改。`path.json` 增加端点条件与路线实际低障通行标记，主窗口和内嵌VTK同步显示。C++及真实地图回归通过，用户已认可，已与MVC重构共同归档；策略、类职责及复现命令见[低障优先避让与条件通行](docs/20260928-低障优先避让与条件通行.md)。
+
+## C++职责与目录
+
+`apps/pcdnav_cli.cpp`只装配输入输出、控制器与视图。公共模型位于`include/pcdnav/model/`；算法接口位于`algorithms/`，对应实现按前处理、局部地面、代价地图、碰撞/搜索/航点规划放在`src/algorithms/`。
+
+| 目录 | 职责 |
+|---|---|
+| `src/controllers/` | 流水线与内嵌导航会话；配置和可变状态属于调用/实例。 |
+| `src/views/vtk/` | 场景、相机和帧输出，RAII管理VTK窗口；通过同步回调消费模型。 |
+| `src/backends/` | 自有grid_map/CSF适配与原生计算；上游实现仍在`third_party/`。 |
+| `src/io/` | PCD、命令行/内嵌协议、导航与原生结果导出。 |
+
+`pcdnav_algorithms`、`pcdnav_adapters`、`pcdnav_controllers`与`pcdnav_vtk_view`分别承载这些依赖。算法不包含控制器/视图，视图不调用规划。旧`pcdnav/core.hpp`及`pcdnav_core`保留兼容入口，新代码使用各职责头文件与目标。
+
+独立本地算法配置：
+
+```powershell
+cmake -S native_nav -B native_nav/build-algorithms -G "Visual Studio 17 2022" -A x64 -DPCDNAV_BUILD_APPLICATION=OFF
+cmake --build native_nav/build-algorithms --config Release -j 4
+# 在已设置PCL/Boost运行库PATH的终端中运行
+ctest --test-dir native_nav/build-algorithms -C Release --output-on-failure
+```
+
+该配置不构建CLI、第三方后端或文件IO。完整应用可用`-DPCDNAV_ENABLE_VTK=OFF`关闭项目视图，但PCL文件IO仍可能带入其自身VTK依赖；这两个配置的用途不同。正常Electron启动和默认构建命令保持不变。
+
+C++分层重构已于2026-10-05通过用户验收并归档；目录边界、生命周期、兼容入口与验证见[C++核心分层与资源管理重构](docs/20261004-C++核心分层与资源管理重构.md)。
 
 ## 开源算法原生输出
 

@@ -1,4 +1,7 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/algorithms/costmap.hpp"
+#include "pcdnav/algorithms/ground.hpp"
+#include "pcdnav/algorithms/point_cloud.hpp"
+#include "pcdnav/controllers/point_cloud_pipeline.hpp"
 
 #include <algorithm>
 #include <array>

@@ -1,4 +1,4 @@
-#include "pcdnav/core.hpp"
+#include "pcdnav/algorithms/planning.hpp"
 
 #include <cmath>
 #include <iostream>

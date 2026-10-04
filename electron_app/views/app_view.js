@@ -14,7 +14,7 @@
       ...pipeline.fields.filter(field => field.type !== 'boolean').map(field => field.id)];
     const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
       ...pipeline.fields.filter(field => field.type === 'boolean').map(field => field.id)];
-    const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel'];
+    const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
     let cachedRaster = null;
 
     function makePipelineControls() {
@@ -676,8 +676,15 @@ function log(message) {
   $('log').scrollTop = $('log').scrollHeight;
 }
 
+function updateVtkControlsSummary() {
+  const summary = $('vtkControlsSummary');
+  summary.textContent = `｜${stageName()}｜点径 ${Number($('vtkPointSize').value)} px`;
+  summary.parentElement.title = `阶段与显示设置${summary.textContent}`;
+}
+
 function updateVtkPointSize() {
   $('vtkPointSizeValue').textContent = `${Number($('vtkPointSize').value)} px`;
+  updateVtkControlsSummary();
 }
 
 function applySettings(settings) {
@@ -728,6 +735,7 @@ function updateNativeStageControls() {
   const allowed = state.nativeView?.stages;
   for (const option of stage.options) option.disabled = !!allowed && !allowed.includes(option.value);
   if (allowed && !allowed.includes(stage.value)) stage.value = allowed[0] || 'raw';
+  updateVtkControlsSummary();
 }
 
 
@@ -771,6 +779,7 @@ function showVtkFrame(frame) {
       if (element) element.addEventListener(event, handler, options);
     }
     function start() {
+      updateVtkControlsSummary();
       fitCanvas(cvNav);
       document.querySelectorAll('.tab').forEach(tab => { tab.onclick = () => activatePanel(tab.dataset.panel); });
       document.querySelectorAll('[data-side-panel]').forEach(button => {
@@ -793,7 +802,7 @@ function showVtkFrame(frame) {
       cvNav, cvDbg, readForm, start, drawNav, drawDebug, resizeAll, fitCanvas,
       computeTransform, worldToPix, cssToWorldNav, regionMask, overlayMask, visibleRegion,
       updatePlanHint, log, lowObstacleCellStatus, lowObstaclePlanStatus,
-      applySettings, updateVtkPointSize, renderWaypointChecks, clearVtkImage,
+      applySettings, updateVtkPointSize, updateVtkControlsSummary, renderWaypointChecks, clearVtkImage,
       updateGroundBackendControls, updateNativeOutputAvailability, updateNativeLayerControls,
       backendParameterSummary, updateBackendResult, updateNativeResult, settingsStatus, activatePanel,
       updateNativeStageControls, stageName, showVtkFrame,

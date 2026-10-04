@@ -33,7 +33,8 @@ const groups = { values,
     ...Object.fromEntries(pipeline.fields.filter(field => field.persistent && field.type === 'boolean')
       .map(field => [field.id, [field.label, boolean]])) },
   details: { ...Object.fromEntries(pipeline.groups.map(group => [`pipeline-stage-${group.id}`, [group.title, boolean]])),
-    vehicleSettings: ['车辆参数栏', boolean], inspectSettings: ['车高检查栏', boolean], logPanel: ['日志栏', boolean] },
+    vehicleSettings: ['车辆参数栏', boolean], inspectSettings: ['车高检查栏', boolean], logPanel: ['日志栏', boolean],
+    vtkSettings: ['VTK阶段与显示设置栏', boolean] },
 };
 
 function sanitizeSettings(input, previous = {}) {

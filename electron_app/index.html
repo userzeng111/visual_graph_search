@@ -95,6 +95,9 @@
     #vtkPointSize { width:110px; margin:0; padding:0; }
     #vtkPointSizeValue { min-width:3em; font-variant-numeric:tabular-nums; }
     #stageDescription { margin:0; padding:8px 12px; font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:22vh; min-height:2.8em; flex:0 0 auto; background:#10151d; }
+    #vtkSettings { margin:0; border:0; border-bottom:1px solid #2a3342; border-radius:0; flex-shrink:0; background:#161b24; }
+    #vtkSettings > summary { padding:6px 12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    #vtkControlsSummary { color:#9ab; }
     .vtk-help { margin:0; border:0; border-bottom:1px solid #2a3342; border-radius:0; flex-shrink:0; }
     .vtk-help summary { padding:6px 12px; }
     .vtk-help .hint { padding:0 12px 8px; max-height:16vh; overflow:auto; }
@@ -197,6 +200,8 @@
       </div>
     </div>
     <div class="panel" id="panel-dbg">
+      <details id="vtkSettings">
+        <summary>阶段与显示设置<span id="vtkControlsSummary"></span></summary>
       <div class="toolbar">
         <span>阶段</span>
         <select id="stageSel">
@@ -244,6 +249,7 @@
       </div>
       <details class="vtk-help"><summary>操作与显示说明</summary><div class="hint">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维保留真实高度；关闭致命层可查看同格高空。补全证据：原地面绿、近地点回收青、无点推断黄；推断净空不代表本格观测。显隐和点大小不改变计算结果。</div></details>
       <div id="stageDescription" role="note" aria-label="当前阶段完整说明">构建地图或打开原生输出后显示阶段说明。</div>
+      </details>
       <img id="cvDbg" alt="内嵌 VTK 视图" draggable="false" />
     </div>
     <div class="statusbar" id="statusNav" role="status">就绪 · 请选择 PCD 文件</div>

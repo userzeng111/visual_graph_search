@@ -27,7 +27,7 @@ try {
     checks: { ...Object.fromEntries(pipeline.fields.filter(field => field.type === 'boolean')
       .map(field => [field.id, !field.default])),
       reverse: true, smooth: false, showCompletion: false, csfSlopeSmoothing: false },
-    details: { mapSettings: true, backendSettings: true, vehicleSettings: false, inspectSettings: true, logPanel: false },
+    details: { mapSettings: true, backendSettings: true, vehicleSettings: false, inspectSettings: true, logPanel: false, vtkSettings: true },
     regionMask: 0, overlayMask: 0, panel: 'dbg', pcd: '不应保存.pcd', via: ['3,4'],
   };
   const saved = writeSettings(file, sample);
@@ -37,6 +37,12 @@ try {
     const section = field.type === 'boolean' ? 'checks' : 'values';
     assert.equal(loaded.settings[section][field.id], sample[section][field.id], `建图参数未持久化：${field.id}`);
   }
+  assert.equal(loaded.settings.details.vtkSettings, true, 'VTK展开状态必须保存并恢复');
+  const folded = writeSettings(file, { details: { vtkSettings: false } }, loaded.settings);
+  assert.equal(readSettings(file).settings.details.vtkSettings, false, 'VTK收起状态必须保存并恢复');
+  const badFold = writeSettings(file, { details: { vtkSettings: 'false' } }, folded.settings);
+  assert.equal(badFold.settings.details.vtkSettings, false, '非法折叠状态不能覆盖上次有效值');
+  assert(badFold.warning.includes('VTK阶段与显示设置栏'));
   assert.equal(loaded.settings.values.vtkPointSize, '3', '点径像素值应随显示设置恢复');
   assert(!Object.hasOwn(loaded.settings.values, 'vtkPointScale'), '旧倍率字段不能被误当作像素点径保存');
   for (const value of ['1', '20']) {

@@ -19,7 +19,7 @@ first.state.pcd = 'D:/maps/first.pcd';
 first.setFormSnapshot({
   values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3', vtkPointScale: '2.5' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
-  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
+  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, vtkSettings: false },
 });
 first.setWaypoints({ start: '1,2', goal: '3,4', via: '2,3\n', inspect: '5,6' });
 
@@ -49,7 +49,7 @@ assert.equal(automatic.goal, undefined);
 assert.deepEqual(JSON.parse(JSON.stringify(first.settingsSnapshot())), {
   values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
-  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
+  regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, vtkSettings: false },
 });
 assert.equal(first.settingsSnapshot().values.roi, undefined, 'ROI 不应进入持久化设置');
 

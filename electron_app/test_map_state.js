@@ -94,7 +94,7 @@ class Element {
 
 function rendererContext(picked) {
   const ids = [
-    'cvNav', 'cvDbg', 'log', 'stageSel', 'stageInfo', 'stageDescription', 'vtkPointSize', 'vtkPointSizeValue', 'pcd', 'mapName', 'start',
+    'cvNav', 'cvDbg', 'log', 'stageSel', 'stageInfo', 'stageDescription', 'vtkSettings', 'vtkControlsSummary', 'vtkPointSize', 'vtkPointSizeValue', 'pcd', 'mapName', 'start',
     'goal', 'via', 'inspect', 'roi', 'statusNav', 'pickMode', 'btnPick', 'btnRun',
     'btnBuild', 'btnNativeOutput', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
@@ -104,6 +104,7 @@ function rendererContext(picked) {
     'mapAlgorithm', 'pipelineSettings', 'pipelineRunStatus', 'pipelineProgress', 'pipelineValidation', 'side-waypoints-tab', 'side-pipeline-tab', 'side-waypoints', 'side-pipeline',
   ];
   const elements = new Map(ids.map((id) => [id, new Element(id, id === 'cvNav' || id === 'cvDbg', null)]));
+  elements.get('vtkControlsSummary').parentElement = new Element('vtkSettingsSummary');
   const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
   for (const match of html.matchAll(/<input\b[^>]*\bid="([^"]+)"[^>]*\bvalue="([^"]*)"/g)) {
     if (elements.has(match[1])) elements.get(match[1]).value = match[2];
@@ -973,7 +974,7 @@ async function testSettingsPersistence() {
       groundBackend: 'csf', csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
       noiseRadius: '.7', noiseNeighbors: '7', groundMinNormalZ: '.9', stageSel: 'terrain', vtkPointSize: '3', vtkPointScale: '4', start: '不应恢复的坐标' },
     checks: { reverse: true, smooth: false, showCompletion: false, noiseFilterEnabled: false, csfSlopeSmoothing: false },
-    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, 'pipeline-stage-ground': false, vehicleSettings: true, logPanel: false },
+    regionMask: 0, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, 'pipeline-stage-ground': false, vehicleSettings: true, logPanel: false, vtkSettings: true },
   };
   context.window.pcdnav.getSettings = () => new Promise(resolve => { finishRead = resolve; });
   context.window.pcdnav.saveSettings = async (snapshot, closeAfterSave) => {
@@ -994,6 +995,8 @@ async function testSettingsPersistence() {
   assert.equal(elements.get('veh').value, loaded.values.veh, '必须恢复车辆完整参数');
   assert.equal(elements.get('vtkPointSize').value, '3', '恢复点径像素设置');
   assert.equal(elements.get('vtkPointSizeValue').textContent, '3 px', '恢复值同步显示');
+  assert.equal(elements.get('vtkSettings').open, true, '恢复VTK控制区展开状态');
+  assert(elements.get('vtkControlsSummary').textContent.includes('点径 3 px'), '恢复后摘要同步点径');
   assert.equal(elements.get('margin').value, '0', '有效零值不能被默认安全余量覆盖');
   assert.equal(elements.get('smooth').checked, false, '关闭状态不能被HTML默认勾选覆盖');
   assert.equal(elements.get('groundBackend').value, 'csf', '必须恢复地面后端');
@@ -1036,9 +1039,12 @@ async function testSettingsPersistence() {
   elements.get('tab-nav').onclick();
   elements.get('inspectSettings').open = true;
   elements.get('inspectSettings').listeners.get('toggle')();
+  elements.get('vtkSettings').open = false;
+  elements.get('vtkSettings').listeners.get('toggle')();
   await flushTimers();
   assert.equal(saved.at(-1).snapshot.values.stageSel, 'top', '顶视按钮直接赋值的阶段也须保存');
   assert.equal(saved.at(-1).snapshot.panel, 'nav', '页面切换必须保存');
+  assert.equal(saved.at(-1).snapshot.details.vtkSettings, false, '收起VTK控制区触发自动保存');
   assert(saved.at(-1).snapshot.details.inspectSettings, '检查折叠面板状态必须保存');
   assert.equal(saved.at(-1).snapshot.values.groundBackend, 'csf', '后端必须进入配置白名单');
   assert.equal(saved.at(-1).snapshot.values.csfThreshold, '.1', '后端参数必须进入配置白名单');
@@ -1053,6 +1059,7 @@ async function testSettingsPersistence() {
   loadRenderer(reopened.context);
   await vm.runInContext('settingsInitialized', reopened.context);
   assert.equal(reopened.elements.get('veh').value, elements.get('veh').value, '新窗口必须恢复前一个窗口实际保存的车辆参数');
+  assert.equal(reopened.elements.get('vtkSettings').open, false, '新窗口恢复VTK收起状态');
   assert.equal(reopened.elements.get('vtkPointSize').value, '3', '点径像素必须跨窗口持久化');
   assert.equal(reopened.elements.get('stageSel').value, 'top', '新窗口必须恢复保存的显示设置');
   assert.equal(reopened.elements.get('groundBackend').value, 'csf', '新窗口必须恢复后端选择');
@@ -1066,6 +1073,7 @@ async function testSettingsPersistence() {
   await vm.runInContext('settingsInitialized', legacy.context);
   assert.equal(legacy.elements.get('vtkPointSize').value, '1', '旧倍率配置不得换算，必须保留1像素默认值');
   assert.equal(legacy.elements.get('vtkPointSizeValue').textContent, '1 px', '忽略旧倍率后标签须显示1像素');
+  assert.equal(legacy.elements.get('vtkSettings').open, false, '缺少新字段的旧配置首次默认收起');
   assert.equal(legacy.elements.get('radius').value, '6', '忽略旧倍率时仍须恢复其他有效设置');
 
   failure = true;

@@ -22,7 +22,7 @@ const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'vtkP
   ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
 const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
   ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
-const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel'];
+const settingDetailIds = [...pipeline.groups.map(group => `pipeline-stage-${group.id}`), 'vehicleSettings', 'inspectSettings', 'logPanel', 'vtkSettings'];
 
 function collectSettings() {
   model.setFormSnapshot(view.readForm());
@@ -495,6 +495,7 @@ function flushVtk() {
 }
 
 function requestVtkView() {
+  view.updateVtkControlsSummary();
   if (!hasVtkSession()) {
     if (!state.stages) $('stageInfo').textContent = '未加载';
     return;

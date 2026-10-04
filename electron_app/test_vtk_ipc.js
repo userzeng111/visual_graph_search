@@ -58,9 +58,10 @@ function writeNativeExport(exportDir, backend) {
 }
 
 class MockChild extends EventEmitter {
-  constructor(exportDir) {
+  constructor(exportDir, stageDescription) {
     super();
     this.exportDir = exportDir;
+    this.stageDescription = stageDescription;
     this.stdout = new PassThrough();
     this.stderr = new PassThrough();
     this.killed = false;
@@ -106,6 +107,9 @@ class MockChild extends EventEmitter {
 
   frame(sequence) {
     fs.writeFileSync(path.join(this.exportDir, 'vtk_frame.png'), Buffer.from(`帧${sequence}`));
+    if (this.stageDescription !== undefined) {
+      fs.writeFileSync(path.join(this.exportDir, 'vtk_stage.txt'), this.stageDescription, 'utf8');
+    }
     this.stdout.write(`@@VTK_FRAME ${sequence}\n`);
   }
 
@@ -173,8 +177,11 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     const backend = argv[argv.indexOf('--ground-backend') + 1];
     if (nativeOutput) writeNativeExport(exportDir, backend);
     else writeExport(exportDir, includeLayerMask, normalHigh);
+    if (configuration.stageDescription !== undefined) {
+      fs.writeFileSync(path.join(exportDir, 'vtk_stage.txt'), configuration.stageDescription, 'utf8');
+    }
     if (missingInitialFrame) fs.rmSync(path.join(exportDir, 'vtk_frame.png'));
-    const child = new MockChild(exportDir);
+    const child = new MockChild(exportDir, configuration.stageDescription);
     child.argv = argv;
     child.env = options.env;
     children.push(child);
@@ -253,7 +260,7 @@ async function run() {
     assert.equal(getSettings({ sender: sender(), senderFrame: {} }).ok, false, '其他窗口不得读取配置');
     assert.equal(getSettings({ ...settingsEvent, senderFrame: {} }).ok, false, '子框架不得读取配置');
     assert.equal(getSettings(settingsEvent).ok, true);
-    const initialSettings = { values: { veh: '2.5,1.2,1.6,0.4', radius: '4' }, checks: { smooth: true } };
+    const initialSettings = { values: { veh: '2.5,1.2,1.6,0.4', radius: '4', vtkPointSize: '3', vtkPointScale: '4' }, checks: { smooth: true } };
     assert.equal(saveSettings(settingsEvent, initialSettings).ok, true);
     settingsWindow.close();
     assert(!settingsWindow.isDestroyed(), '退出前必须等待最后一次表单快照');
@@ -266,11 +273,17 @@ async function run() {
     await delay(5);
     assert(settingsWindow.isDestroyed(), '落盘成功后应继续关闭');
     assert.equal(String(settingsStore.readSettings(settingsFile).settings.values.radius), '6.5');
+    assert.equal(settingsStore.readSettings(settingsFile).settings.values.vtkPointSize, '3',
+      'VTK 点径必须作为字符串显示设置持久化');
+    assert(!Object.hasOwn(settingsStore.readSettings(settingsFile).settings.values, 'vtkPointScale'),
+      '旧倍率字段不得继续写入新配置');
     const reopened = makeHarness(false, true, false, process.env, null, { userData: profile });
     const reopenedWindow = reopened.startWindow();
     const reopenedEvent = mainEvent(reopened);
     assert.equal(String(reopened.handlers.get('settings-get')(reopenedEvent).settings.values.radius), '6.5',
       '同一隔离目录重启后必须读回最终配置');
+    assert.equal(reopened.handlers.get('settings-get')(reopenedEvent).settings.values.vtkPointSize, '3',
+      '同一隔离目录重启后必须读回点径设置');
     reopenedWindow.close();
     reopenedWindow.webContents.emit('render-process-gone');
     assert(reopenedWindow.isDestroyed(), '最终保存期间渲染进程崩溃不能卡住退出');
@@ -311,7 +324,8 @@ async function run() {
     assert(failureWindow.isDestroyed());
     assert(liveChild.commands.includes('close'), '最终关闭后应清理原生会话');
 
-    const mainHarness = makeHarness();
+    const mainConfiguration = {};
+    const mainHarness = makeHarness(false, true, false, process.env, null, mainConfiguration);
     const { handlers, children, readExport, readNativeExport } = mainHarness;
     const runPipeline = handlers.get('run-pipeline');
     const vtkCommand = handlers.get('vtk-command');
@@ -413,10 +427,22 @@ async function run() {
     assert.ok(children[0].commands.length === 0, '初始帧前不得预发视图命令');
     await waitFor(() => firstSender.events.some((event) =>
       event.channel === 'vtk-frame' && event.payload.sequence === 1), '同一输出块中的初始帧未送达');
+    assert.equal(firstSender.events.find(event => event.channel === 'vtk-frame' && event.payload.sequence === 1)
+      .payload.description, '', '缺少 vtk_stage.txt 的旧版原生输出必须兼容为空说明');
 
     const viewAck = await vtkCommand(mainEvent(mainHarness), 'view costmap 127 63 640 480');
     assert.strictEqual(viewAck.sequence, 2, '首个 view 命令不得误确认启动帧');
     assert.equal(viewAck.generation, 1, '视图确认必须带上当前地图会话编号');
+    for (const size of ['1', '2', '3', '20']) {
+      const sizeAck = await vtkCommand(mainEvent(mainHarness), `view costmap 127 63 640 480 ${size}`);
+      assert.strictEqual(sizeAck.ok, true, `整数像素点径必须接受：${size}`);
+      assert(children[0].commands.includes(`view costmap 127 63 640 480 ${size}`),
+        '整数像素点径应原样规范化后转发');
+    }
+    for (const size of ['0', '0.5', '1.5', '20.1', '21', 'NaN']) {
+      await assert.rejects(vtkCommand(mainEvent(mainHarness), `view costmap 127 63 640 480 ${size}`), /允许范围|整数/,
+        `超范围或非整数点径必须拒绝：${size}`);
+    }
     assert(firstSender.events.filter(event => event.channel === 'vtk-frame')
       .every(event => event.payload.generation === 1), '每张帧都必须关联原生地图会话');
     const allLayerAck = await vtkCommand(mainEvent(mainHarness), 'view costmap 255 63 640 480');
@@ -581,7 +607,10 @@ async function run() {
     await waitFor(() => children[0].commands.includes('drag rotate 2 3'), '拖动命令未写入子进程');
     const secondSender = firstSender;
     const previousEventCount = secondSender.events.length;
+    const fullDescription = '新会话阶段说明：\n完整 UTF-8 中文说明';
+    mainConfiguration.stageDescription = fullDescription;
     const secondPromise = runPipeline(mainEvent(mainHarness), { pcd: 'second.pcd', debugVtk: true });
+    children[0].stageDescription = '旧会话迟到阶段说明';
     children[0].frame(99);
     const second = await secondPromise;
     await assert.rejects(pendingDrag, /已关闭/, '新任务必须拒绝旧视图待确认命令');
@@ -592,9 +621,13 @@ async function run() {
     assert(secondSender.events.slice(previousEventCount).filter(event => event.channel === 'vtk-frame')
       .every(event => event.payload.generation > viewAck.generation),
       '重新建图后即使帧号从头开始，也必须携带新的会话编号');
+    assert(secondSender.events.slice(previousEventCount).some(event =>
+      event.channel === 'vtk-frame' && event.payload.description === fullDescription),
+    'VTK 帧必须携带完整 UTF-8 阶段说明');
     assert.ok(children[0].commands.includes('close'), '新任务必须关闭旧嵌入视图');
     assert.ok(!secondSender.events.some((event) =>
-      event.channel === 'vtk-frame' && event.payload.sequence === 99), '旧进程帧不得覆写新图');
+      event.channel === 'vtk-frame' && (event.payload.sequence === 99 ||
+        event.payload.description === '旧会话迟到阶段说明')), '旧进程帧及说明不得覆写新图');
 
     const highHarness = makeHarness(false, true, true);
     const highRun = await highHarness.handlers.get('run-pipeline')(

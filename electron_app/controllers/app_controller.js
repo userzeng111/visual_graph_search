@@ -18,7 +18,7 @@ const groundBackends = {
 };
 const mapParameterIds = pipeline.fields.filter(field => field.affectsMap && field.type !== 'boolean').map(field => field.id);
 const mapCheckIds = pipeline.fields.filter(field => field.affectsMap && field.type === 'boolean').map(field => field.id);
-const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel',
+const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'vtkPointSize',
   ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
 const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
   ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];
@@ -195,18 +195,45 @@ function showPipelineLog(text) {
   logNode.scrollTop = logNode.scrollHeight;
 }
 
+function reportPipelineFailure(result, fallback) {
+  const returnedLog = typeof result?.log === 'string' ? result.log : '';
+  const message = typeof result?.message === 'string' ? result.message : '';
+  let shown = false;
+  if (returnedLog && !result.logForwarded) {
+    handlePipelineLog(returnedLog);
+    flushPipelineLog();
+    shown = true;
+  }
+  if (message && (!result.logForwarded || !returnedLog.includes(message))) {
+    log(message);
+    shown = true;
+  }
+  if (!shown && !result?.logForwarded) log(fallback);
+}
+
 function handlePipelineLogLine(line) {
   const prefix = '@@PIPELINE_STAGE ';
-  if (!line.startsWith(prefix)) return false;
-  try {
-    const record = JSON.parse(line.slice(prefix.length));
-    if (record.stage === 'plan' && Number.isFinite(record.elapsed_ms)) activePlanningElapsedMs = record.elapsed_ms;
-    const label = view.updatePipelineStage(record);
-    if (label && state.running) $('statusNav').textContent = `处理中：${label} · 详细进度见“建图流程”`;
-  } catch (_) {
-    showPipelineLog('阶段进度记录无效，已跳过显示。\n');
+  if (line.startsWith(prefix)) {
+    try {
+      const record = JSON.parse(line.slice(prefix.length));
+      if (record.stage === 'plan' && Number.isFinite(record.elapsed_ms)) activePlanningElapsedMs = record.elapsed_ms;
+      const label = view.updatePipelineStage(record);
+      if (label && state.running) $('statusNav').textContent = `处理中：${label} · 详细进度见“建图流程”`;
+    } catch (_) {
+      showPipelineLog('阶段进度记录无效，已跳过显示。\n');
+    }
+    return true;
   }
-  return true;
+  const vtkError = /^@@VTK_ERROR(?:\s+(.*))?$/.exec(line);
+  if (vtkError) {
+    showPipelineLog(`[VTK 错误] ${vtkError[1] || '视图操作失败'}\n`);
+    return true;
+  }
+  if (line.startsWith('@@')) {
+    showPipelineLog('原生程序返回未识别的内部消息，已隐藏协议内容。\n');
+    return true;
+  }
+  return false;
 }
 
 function handlePipelineLog(text) {
@@ -223,7 +250,7 @@ function flushPipelineLog() {
   if (!pipelineLogBuffer) return;
   const line = pipelineLogBuffer;
   pipelineLogBuffer = '';
-  if (!handlePipelineLogLine(line)) showPipelineLog(line);
+  if (!handlePipelineLogLine(line)) showPipelineLog(`${line}\n`);
 }
 
 cvNav.addEventListener('click', (ev) => {
@@ -403,7 +430,7 @@ function vtkDimensions() {
 
 function viewCommand() {
   const [width, height] = vtkDimensions();
-  return `view ${$('stageSel').value} ${regionMask()} ${overlayMask()} ${width} ${height}`;
+  return `view ${$('stageSel').value} ${regionMask()} ${overlayMask()} ${width} ${height} ${Number($('vtkPointSize').value)}`;
 }
 
 function showVtkFrame(frame) { view.showVtkFrame(frame); }
@@ -505,6 +532,7 @@ if (bridge && typeof bridge.onVtkFrame === 'function') {
 }
 
 $('stageSel').onchange = drawDebug;
+$('vtkPointSize').oninput = () => { view.updateVtkPointSize(); requestVtkView(); };
 document.querySelectorAll('[data-region],[data-overlay]').forEach((input) => {
   input.addEventListener('change', () => { drawNav(); requestVtkView(); });
 });
@@ -592,7 +620,7 @@ async function run(useAuto = false, costmapOnly = false) {
   try {
     const options = collectPipelineOptions(useAuto, costmapOnly);
     const r = await bridge.runPipeline(options);
-    if (!r.payload && !r.planResult) log(r.log || '未生成结果');
+    if (!r.payload && !r.planResult) reportPipelineFailure(r, '未生成结果');
     if (!r.ok) $('logPanel').open = true;
     const isLightPlan = r.reusedMap === true && r.planResult && state.navView;
     if (isLightPlan) {
@@ -727,7 +755,9 @@ async function runNativeOutput() {
       groundBackend: backend,
     });
     if (!result.ok || !result.nativeOutput || !result.nativeMeta || !Array.isArray(result.nativeStages)) {
-      throw new Error(result.message || result.log || '未生成有效原生算法输出');
+      const error = new Error(result.message || result.log || '未生成有效原生算法输出');
+      error.pipelineResult = result;
+      throw error;
     }
     model.setNativeResult(result.nativeMeta, result.nativeStages);
     updateNativeStageControls();
@@ -741,8 +771,10 @@ async function runNativeOutput() {
   } catch (error) {
     $('logPanel').open = true;
     $('statusNav').textContent = `原生算法输出失败：${error.message || error}`;
-    log(`原生算法输出失败：${error.message || error}`);
+    if (error.pipelineResult) reportPipelineFailure(error.pipelineResult, '原生算法输出失败');
+    else log(`原生算法输出失败：${error.message || error}`);
   } finally {
+    flushPipelineLog();
     model.endTask();
     scheduleVtk();
     button.textContent = label;

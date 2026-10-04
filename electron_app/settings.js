@@ -21,6 +21,7 @@ const values = {
   margin: ['安全余量', value => nonnegative(value) && Number(value) <= 10],
   planner: ['规划器', value => ['hybrid', 'grid'].includes(value)],
   stageSel: ['VTK阶段', value => stages.includes(value)],
+  vtkPointSize: ['VTK点大小', value => numeric(value) && Number.isInteger(Number(value)) && Number(value) >= 1 && Number(value) <= 20],
 };
 for (const field of pipeline.fields) {
   if (field.persistent && field.type !== 'boolean') {

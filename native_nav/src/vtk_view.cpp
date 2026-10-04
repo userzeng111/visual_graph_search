@@ -29,6 +29,7 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -208,7 +209,7 @@ void addCloud(vtkRenderer* renderer, const CloudPtr& cloud, const Rgb& color,
   mapper->SetScalarModeToUsePointData();
   vtkNew<vtkActor> actor;
   actor->SetMapper(mapper);
-  actor->GetProperty()->SetPointSize(point_size);
+  actor->GetProperty()->SetPointSize(static_cast<float>(point_size));
   actor->GetProperty()->SetOpacity(opacity);
   renderer->AddActor(actor);
 }
@@ -346,7 +347,8 @@ void addGroundCompletion(vtkRenderer* renderer, const Costmap& costmap, Bounds& 
 
 void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
                 std::array<size_t, 8>& counts, uint8_t region_mask = 0xff,
-                bool use_base_region = false, const Bounds* display_focus = nullptr) {
+                bool use_base_region = false, const Bounds* display_focus = nullptr,
+                int embedded_point_size = 0) {
   counts.fill(0);
   if (!costmap || costmap->rows <= 0 || costmap->cols <= 0) return;
   const double fallback_z = costmapFallbackHeight(*costmap);
@@ -406,8 +408,9 @@ void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
   const auto add_height_layer = [&](uint8_t region, const CloudPtr& cloud, const Rgb& color) {
     if (!regionVisible(region, region_mask)) return;
     size_t point_count = 0;
-    addCloud(renderer, cloud, color, .98, region == 7U ? 4 : 5,
-             bounds, &point_count, false, display_focus);
+    const int point_size = embedded_point_size == 0
+        ? (region == 7U ? 4 : 5) : embedded_point_size;
+    addCloud(renderer, cloud, color, .98, point_size, bounds, &point_count, false, display_focus);
     counts[region] += point_count;
   };
   // 点云均为原始地图绝对 XYZ，因而同一 XY 的低障、车体高度障碍、高空点和
@@ -417,7 +420,9 @@ void addCostmap(vtkRenderer* renderer, const Costmap* costmap, Bounds& bounds,
   add_height_layer(3, costmap->high_points, regionColor(3));
   // 归一后的零散地面点保留实测XYZ，随地面图层显隐，不重新投影高度。
   if (regionVisible(0, region_mask)) {
-    addCloud(renderer, costmap->normalized_ground_points, regionColor(0), .98, 4, bounds, nullptr, false, display_focus);
+    const int point_size = embedded_point_size == 0 ? 4 : embedded_point_size;
+    addCloud(renderer, costmap->normalized_ground_points, regionColor(0), .98, point_size,
+             bounds, nullptr, false, display_focus);
   }
   // 第 7 位表示实际观测到、但无法可靠估算相对高度的实体，不能与空未知格混淆。
   add_height_layer(7, costmap->unclassified_points, regionColor(7));
@@ -740,6 +745,19 @@ void savePng(vtkRenderWindow* window, const std::string& screenshot) {
   }
 }
 
+void saveStageDescription(const std::string& frame_path, const std::string& description) {
+  const std::filesystem::path export_dir = std::filesystem::u8path(frame_path).parent_path();
+  std::error_code error;
+  if (!export_dir.empty()) std::filesystem::create_directories(export_dir, error);
+  if (error) throw std::runtime_error("无法创建VTK阶段说明目录");
+  const auto description_path = export_dir / std::filesystem::u8path("vtk_stage.txt");
+  std::ofstream output(description_path, std::ios::binary | std::ios::trunc);
+  if (!output) throw std::runtime_error("无法写入VTK阶段说明");
+  output.write(description.data(), static_cast<std::streamsize>(description.size()));
+  output.put('\n');
+  if (!output) throw std::runtime_error("VTK阶段说明写入失败");
+}
+
 enum class EmbeddedStage { Raw, Filtered, Rejected, Voxel, Patches, Terrain, Segmentation, Relative, Ground, Obstacles, Costmap, Top, GroundCompletion, PostNoise, PostNoiseRejected, NormalizedGround, RemovedGhost };
 
 struct EmbeddedState {
@@ -748,7 +766,9 @@ struct EmbeddedState {
   uint8_t overlay_mask = 27;
   int width = 1280;
   int height = 820;
+  int point_size = 1;
   std::string route_status = "路径状态：尚未规划";
+  std::string stage_description;
   Bounds focus; // 仅限制显示点云的XY窗口；从不裁切参与计算或导出的原始数据。
 };
 
@@ -893,10 +913,11 @@ bool focusEmbeddedCamera(vtkRenderer* renderer, const Bounds& bounds,
   return true;
 }
 
-void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, EmbeddedStage stage,
-                        const GroundResult& ground, const Costmap& costmap, const std::vector<PathPoint>& path,
-                        const Vehicle& vehicle, int height, bool relative_z, bool model_overlay,
-                        const std::string& route_status) {
+std::string embeddedOverlayDescription(const std::string& title, EmbeddedStage stage,
+                                       const GroundResult& ground, const Costmap& costmap,
+                                       const std::vector<PathPoint>& path, const Vehicle& vehicle,
+                                       bool relative_z, bool model_overlay,
+                                       const std::string& route_status) {
   std::ostringstream text;
   text << title << " | " << embeddedStageName(stage);
   if (relative_z) {
@@ -964,8 +985,13 @@ void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, Embedde
       }
     }
   }
+  return text.str();
+}
+
+void addEmbeddedOverlay(vtkRenderer* renderer, EmbeddedStage stage, int height) {
+  const std::string title = embeddedStageName(stage);
   vtkNew<vtkTextActor> actor;
-  actor->SetInput(text.str().c_str());
+  actor->SetInput(title.c_str());
   actor->SetDisplayPosition(12, std::max(12, height - 50));
   useChineseFont(actor->GetTextProperty());
   actor->GetTextProperty()->SetFontSize(14);
@@ -975,7 +1001,7 @@ void addEmbeddedOverlay(vtkRenderer* renderer, const std::string& title, Embedde
   renderer->AddActor2D(actor);
 }
 
-Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
+Bounds buildEmbeddedScene(vtkRenderer* renderer, EmbeddedState& state,
                           const DebugStages& stages, const GroundResult& ground,
                           const Costmap& costmap, const std::vector<PathPoint>& path,
                           const Vehicle& vehicle, const std::string& title, bool reset_camera) {
@@ -1002,88 +1028,88 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
 
   if (costmap_stage) {
     if ((state.overlay_mask & 32U) != 0) {
-      addCloud(renderer, stages.raw, {105, 145, 170}, .30, 1, bounds, &cloud_points, true, display_focus);
+      addCloud(renderer, stages.raw, {105, 145, 170}, .30, state.point_size, bounds, &cloud_points, true, display_focus);
     }
     if (top_view) {
       addTopCostmapImage(renderer, costmap, bounds, counts, state.region_mask);
     } else {
-      addCostmap(renderer, &costmap, bounds, counts, state.region_mask, true, display_focus);
+      addCostmap(renderer, &costmap, bounds, counts, state.region_mask, true, display_focus,
+                 state.point_size);
     }
   } else {
     switch (state.stage) {
       case EmbeddedStage::Raw:
-        addCloud(renderer, stages.raw, {105, 145, 170}, .72, 2, bounds, &cloud_points, true, display_focus);
+        addCloud(renderer, stages.raw, {105, 145, 170}, .72, state.point_size, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Filtered:
-        addCloud(renderer, stages.filtered, {70, 185, 230}, .88, 3, bounds, &cloud_points, false, display_focus);
-        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.filtered, {70, 185, 230}, .88, state.point_size, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, state.point_size, bounds, &rejected_points, false, display_focus);
         break;
       case EmbeddedStage::Rejected:
-        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, 4, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.rejected, {238, 76, 66}, .95, state.point_size, bounds, &rejected_points, false, display_focus);
         // 代价地图剔除的疑似残影保留原始XYZ，便于在主窗口复查。
         {
           size_t ghost_points = 0;
-          addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, .95, 5,
-                   bounds, &ghost_points, false, display_focus);
+          addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, .95, state.point_size, bounds, &ghost_points, false, display_focus);
           rejected_points += ghost_points;
         }
         break;
       case EmbeddedStage::Voxel:
-        addCloud(renderer, stages.voxel, {105, 145, 170}, .78, 2, bounds, &cloud_points, true, display_focus);
+        addCloud(renderer, stages.voxel, {105, 145, 170}, .78, state.point_size, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Patches:
         if (ground.backend_id == "local") {
-          addCloud(renderer, stages.candidates, {105, 145, 170}, .65, 2, bounds, &cloud_points, true, display_focus);
+          addCloud(renderer, stages.candidates, {105, 145, 170}, .65, state.point_size, bounds, &cloud_points, true, display_focus);
         } else {
-          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, 3, bounds, &cloud_points, true, display_focus);
+          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, state.point_size, bounds, &cloud_points, true, display_focus);
           if ((state.overlay_mask & 1U) != 0) {
-            addCloud(renderer, stages.ground, {52, 228, 105}, .96, 4, bounds, &highlight_points, false, display_focus);
+            addCloud(renderer, stages.ground, {52, 228, 105}, .96, state.point_size, bounds, &highlight_points, false, display_focus);
           }
         }
         break;
       case EmbeddedStage::Terrain:
         if (ground.backend_id == "local") {
-          addCloud(renderer, stages.candidates, {105, 145, 170}, .60, 2, bounds, &cloud_points, true, display_focus);
+          addCloud(renderer, stages.candidates, {105, 145, 170}, .60, state.point_size, bounds, &cloud_points, true, display_focus);
         } else {
-          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, 3, bounds, &cloud_points, true, display_focus);
+          addCloud(renderer, ground.model_points, {105, 145, 210}, .78, state.point_size, bounds, &cloud_points, true, display_focus);
           if ((state.overlay_mask & 1U) != 0) {
-            addCloud(renderer, stages.ground, {52, 228, 105}, .96, 4, bounds, &highlight_points, false, display_focus);
+            addCloud(renderer, stages.ground, {52, 228, 105}, .96, state.point_size, bounds, &highlight_points, false, display_focus);
           }
         }
         break;
       case EmbeddedStage::Segmentation:
         if ((state.overlay_mask & 1U) != 0) {
-          addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points, false, display_focus);
+          addCloud(renderer, stages.ground, {52, 228, 105}, .95, state.point_size, bounds, &highlight_points, false, display_focus);
         }
         if ((state.overlay_mask & 2U) != 0) {
-          addCloud(renderer, stages.obstacles_before_noise ? stages.obstacles_before_noise : stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
+          addCloud(renderer, stages.obstacles_before_noise ? stages.obstacles_before_noise : stages.obstacles, {238, 76, 66}, .92, state.point_size, bounds, &rejected_points, false, display_focus);
         }
         break;
       case EmbeddedStage::Relative:
-        addCloud(renderer, stages.relative, {105, 145, 170}, .84, 3, bounds, &cloud_points, true, display_focus);
+        addCloud(renderer, stages.relative, {105, 145, 170}, .84, state.point_size, bounds, &cloud_points, true, display_focus);
         break;
       case EmbeddedStage::Ground:
-        addCloud(renderer, stages.ground, {52, 228, 105}, .95, 4, bounds, &highlight_points, false, display_focus);
+        addCloud(renderer, stages.ground, {52, 228, 105}, .95, state.point_size, bounds, &highlight_points, false, display_focus);
         break;
       case EmbeddedStage::Obstacles:
-        addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, 4, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.obstacles, {238, 76, 66}, .92, state.point_size, bounds, &rejected_points, false, display_focus);
         break;
       case EmbeddedStage::PostNoise:
-        addCloud(renderer, stages.obstacles, {70, 185, 230}, .85, 3, bounds, &cloud_points, false, display_focus);
-        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, 5, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.obstacles, {70, 185, 230}, .85, state.point_size, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, state.point_size, bounds, &rejected_points, false, display_focus);
         break;
       case EmbeddedStage::PostNoiseRejected:
-        addCloud(renderer, stages.ground, {45, 105, 65}, .25, 2, bounds, &cloud_points, false, display_focus);
-        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, 5, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.ground, {45, 105, 65}, .25, state.point_size, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, stages.post_noise_rejected, {238, 76, 66}, .98, state.point_size, bounds, &rejected_points, false, display_focus);
         break;
       case EmbeddedStage::NormalizedGround:
       case EmbeddedStage::RemovedGhost:
-        addCloud(renderer, stages.ground, {45, 105, 65}, .3, 2, bounds, &cloud_points, false, display_focus);
-        addCloud(renderer, costmap.unclassified_points, {188, 198, 212}, .7, 3, bounds, &rejected_points, false, display_focus);
+        addCloud(renderer, stages.ground, {45, 105, 65}, .3, state.point_size, bounds, &cloud_points, false, display_focus);
+        addCloud(renderer, costmap.unclassified_points, {188, 198, 212}, .7, state.point_size, bounds, &rejected_points, false, display_focus);
         if (state.stage == EmbeddedStage::NormalizedGround) {
-          addCloud(renderer, costmap.normalized_ground_points, {57, 203, 213}, 1, 6, bounds, &highlight_points, false, display_focus);
+          addCloud(renderer, costmap.normalized_ground_points, {57, 203, 213}, 1, state.point_size, bounds, &highlight_points, false, display_focus);
         } else {
-          addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, 1, 6, bounds, &highlight_points, false, display_focus);
+          addCloud(renderer, costmap.removed_ghost_points, {245, 175, 60}, 1, state.point_size, bounds, &highlight_points, false, display_focus);
         }
         break;
       case EmbeddedStage::GroundCompletion:
@@ -1100,8 +1126,8 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
     } else if (ground.backend_id != "local" && show_patches &&
                state.stage != EmbeddedStage::Patches && !terrain_stage) {
       // 原生模型阶段已由各自的阶段分支显示；此处只把“地面模型”叠加到代价图等其他阶段。
-      addCloud(renderer, ground.model_points, {105, 145, 210}, .58, 2, bounds,
-               &cloud_points, true, display_focus);
+      addCloud(renderer, ground.model_points, {105, 145, 210}, .58, state.point_size,
+                       bounds, &cloud_points, true, display_focus);
     }
   }
   if (!relative_stage && show_path) addPath(renderer, &path, bounds);
@@ -1114,8 +1140,9 @@ Bounds buildEmbeddedScene(vtkRenderer* renderer, const EmbeddedState& state,
   axes->SetShaftTypeToLine();
   axes->AxisLabelsOff();
   renderer->AddActor(axes);
-  addEmbeddedOverlay(renderer, title, state.stage, ground, costmap, path, vehicle, state.height,
-                     relative_stage, show_patches, state.route_status);
+  state.stage_description = embeddedOverlayDescription(title, state.stage, ground, costmap, path,
+      vehicle, relative_stage, show_patches, state.route_status);
+  addEmbeddedOverlay(renderer, state.stage, state.height);
   if (display_focus) {
     focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
         (focus.min_x + focus.max_x) * .5, (focus.min_y + focus.max_y) * .5, focus.max_y - focus.min_y);
@@ -1200,19 +1227,33 @@ EmbeddedCommandResult handleEmbeddedViewCommand(
     std::string overlay_mask_text;
     std::string width_text;
     std::string height_text;
+    std::string point_size_text;
     std::string extra;
     EmbeddedStage stage;
     int region_mask = 0;
     int overlay_mask = 0;
     int width = 0;
     int height = 0;
-    if (!(input >> stage_name >> region_mask_text >> overlay_mask_text >> width_text >> height_text) ||
-        (input >> extra) || !parseEmbeddedStage(stage_name, stage) ||
+    int point_size = 1;
+    bool valid = static_cast<bool>(input >> stage_name >> region_mask_text >> overlay_mask_text >> width_text >> height_text);
+    bool point_size_valid = true;
+    if (valid && (input >> point_size_text)) {
+      point_size_valid = parseEmbeddedInteger(point_size_text, 1, 20, point_size);
+    }
+    if (!point_size_valid) {
+      embeddedError("点大小必须是1到20之间的整数像素值");
+      return EmbeddedCommandResult::Handled;
+    }
+    if (input >> extra) {
+      embeddedError("view 命令参数过多");
+      return EmbeddedCommandResult::Handled;
+    }
+    if (!valid || !parseEmbeddedStage(stage_name, stage) ||
         !parseEmbeddedInteger(region_mask_text, 0, 255, region_mask) ||
         !parseEmbeddedInteger(overlay_mask_text, 0, 63, overlay_mask) ||
         !parseEmbeddedInteger(width_text, 320, 1920, width) ||
         !parseEmbeddedInteger(height_text, 240, 1080, height)) {
-      embeddedError("view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高");
+      embeddedError("view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]");
       return EmbeddedCommandResult::Handled;
     }
     std::string error;
@@ -1226,6 +1267,7 @@ EmbeddedCommandResult handleEmbeddedViewCommand(
     state.overlay_mask = static_cast<uint8_t>(overlay_mask);
     state.width = width;
     state.height = height;
+    state.point_size = point_size;
     window->SetSize(state.width, state.height);
     bounds = rebuild(stage_changed);
     render();
@@ -1349,9 +1391,9 @@ const char* nativeEmbeddedStageName(EmbeddedStage stage) {
   }
 }
 
-void addEmbeddedNativeOverlay(vtkRenderer* renderer, const NativeOutput& output,
-                              const std::string& title, EmbeddedStage stage, int height,
-                              bool model_visible) {
+std::string embeddedNativeOverlayDescription(const NativeOutput& output,
+                                             const std::string& title,
+                                             EmbeddedStage stage, bool model_visible) {
   std::ostringstream text;
   text << title << " | 原生输出 | " << nativeEmbeddedStageName(stage)
        << "\n后端：" << output.backend_label << "（" << output.backend_id;
@@ -1373,9 +1415,14 @@ void addEmbeddedNativeOverlay(vtkRenderer* renderer, const NativeOutput& output,
     text << "\n红=CSF 上游原生非地面索引";
   }
   text << "\n此视图不构建代价地图，不能进行车辆检查或路径规划";
+  return text.str();
+}
+
+void addEmbeddedNativeOverlay(vtkRenderer* renderer, EmbeddedStage stage, int height) {
+  const std::string title = nativeEmbeddedStageName(stage);
   vtkNew<vtkTextActor> actor;
-  actor->SetInput(text.str().c_str());
-  actor->SetDisplayPosition(12, std::max(12, height - 104));
+  actor->SetInput(title.c_str());
+  actor->SetDisplayPosition(12, std::max(12, height - 50));
   useChineseFont(actor->GetTextProperty());
   actor->GetTextProperty()->SetFontSize(14);
   actor->GetTextProperty()->SetColor(.95, .97, 1.0);
@@ -1397,7 +1444,7 @@ bool addCloudBounds(const CloudPtr& cloud, Bounds& bounds, const Bounds* display
   return added;
 }
 
-Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, const EmbeddedState& state,
+Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, EmbeddedState& state,
                                 const NativeOutput& output, const std::string& title,
                                 bool reset_camera) {
   renderer->RemoveAllViewProps();
@@ -1416,12 +1463,14 @@ Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, const EmbeddedState& stat
   const Bounds* display_focus = focus.valid() ? &focus : nullptr;
   switch (state.stage) {
     case EmbeddedStage::Raw:
-      addCloud(renderer, output.raw, {105, 145, 170}, .72, 2, bounds, &input_points, true,
+      addCloud(renderer, output.raw, {105, 145, 170}, .72, state.point_size,
+               bounds, &input_points, true,
                display_focus);
       break;
     case EmbeddedStage::Terrain:
       // 原生模型必须完整保留有效格心/布料节点，不能由全图显示抽样伪造模型缺失。
-      addCloud(renderer, output.model, {105, 145, 210}, .82, 3, bounds, &model_points, true,
+      addCloud(renderer, output.model, {105, 145, 210}, .82, state.point_size,
+               bounds, &model_points, true,
                display_focus, std::numeric_limits<size_t>::max());
       // grid_map 的原生 elevation 可以全部为 NaN。此时只借原始输入建立相机范围，
       // 不向场景添加原始点，避免把无高程模型伪装成地面模型。
@@ -1429,20 +1478,24 @@ Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, const EmbeddedState& stat
       break;
     case EmbeddedStage::Segmentation:
       if ((state.overlay_mask & 1U) != 0) {
-        addCloud(renderer, output.ground, {52, 228, 105}, .95, 4, bounds, &ground_points, false,
+        addCloud(renderer, output.ground, {52, 228, 105}, .95, state.point_size,
+                 bounds, &ground_points, false,
                  display_focus);
       }
       if ((state.overlay_mask & 2U) != 0) {
-        addCloud(renderer, output.obstacles, {238, 76, 66}, .92, 4, bounds, &obstacle_points, false,
+        addCloud(renderer, output.obstacles, {238, 76, 66}, .92, state.point_size,
+                 bounds, &obstacle_points, false,
                  display_focus);
       }
       break;
     case EmbeddedStage::Ground:
-      addCloud(renderer, output.ground, {52, 228, 105}, .95, 4, bounds, &ground_points, false,
+      addCloud(renderer, output.ground, {52, 228, 105}, .95, state.point_size,
+               bounds, &ground_points, false,
                display_focus);
       break;
     case EmbeddedStage::Obstacles:
-      addCloud(renderer, output.obstacles, {238, 76, 66}, .92, 4, bounds, &obstacle_points, false,
+      addCloud(renderer, output.obstacles, {238, 76, 66}, .92, state.point_size,
+               bounds, &obstacle_points, false,
                display_focus);
       break;
     default:
@@ -1455,7 +1508,9 @@ Bounds buildEmbeddedNativeScene(vtkRenderer* renderer, const EmbeddedState& stat
   axes->SetShaftTypeToLine();
   axes->AxisLabelsOff();
   renderer->AddActor(axes);
-  addEmbeddedNativeOverlay(renderer, output, title, state.stage, state.height, model_points != 0);
+  state.stage_description = embeddedNativeOverlayDescription(output, title, state.stage,
+                                                              model_points != 0);
+  addEmbeddedNativeOverlay(renderer, state.stage, state.height);
   if (display_focus) {
     focusEmbeddedCamera(renderer, bounds.valid() ? bounds : focus,
                         (focus.min_x + focus.max_x) * .5,
@@ -1570,6 +1625,7 @@ void showEmbeddedVtk(const DebugStages& stages, const GroundResult& ground, cons
   std::uint64_t frame_number = 0;
   const auto render_frame = [&]() {
     try {
+      saveStageDescription(frame_path, state.stage_description);
       window->SetSize(state.width, state.height);
       window->Render();
       savePng(window, frame_path);
@@ -1730,6 +1786,7 @@ void showEmbeddedNativeVtk(const NativeOutput& output, const std::string& title,
   std::uint64_t frame_number = 0;
   const auto render_frame = [&]() {
     try {
+      saveStageDescription(frame_path, state.stage_description);
       window->SetSize(state.width, state.height);
       window->Render();
       savePng(window, frame_path);

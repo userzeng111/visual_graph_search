@@ -12,6 +12,8 @@
 
 Electron已按MVC拆分：`models/`管理状态和参数，`views/`负责表单、二维画布及VTK帧展示，`controllers/`协调用户操作；`renderer.js`仅装配入口。原生任务由`services/pcd_navigation_service.js`统一调用，不依赖Electron或DOM，C++算法保持独立。MVC与独立服务已通过自动回归和用户实测。可运行`node electron_app/check_service.js`直接验证无界面的建图与规划；结构、调用方式及回归见[Electron MVC与算法解耦](native_nav/docs/20260928-ElectronMVC与算法解耦.md)。
 
+Electron日志换行/错误详情与完整阶段说明已修复；内嵌VTK点大小已按用户反馈改为统一的1–20 px整数点径，1就是1像素，默认1，自动保存。旧倍率配置首次回到1 px，其他参数保留。6组Node、7项C++、实际像素测量及真实界面验证通过，新Release已同步；重启并重新建图即可使用；本轮界面修复已通过用户验收并归档。见[像素点径验证](native_nav/docs/20261004-VTK统一像素点径修正与验证.md)与[日志和阶段说明验证](native_nav/docs/20261004-Electron日志与VTK显示修复验证.md)。
+
 日常使用可双击根目录 `start_pcd_nav.cmd`，或执行下面命令。普通启动复用已有Release程序；没有可执行文件时自动构建。修改C++后先关闭主窗口，再使用 `-Build` 重新编译并启动。
 
 ```powershell

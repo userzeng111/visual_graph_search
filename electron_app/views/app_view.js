@@ -10,7 +10,7 @@
     const cvDbg = $('cvDbg');
     const handlers = {};
     const groundBackends = { local: '自实现局部平面', grid_map: 'grid_map 高程', csf: 'CSF 地面分离' };
-    const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'roi',
+    const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'vtkPointSize', 'roi',
       ...pipeline.fields.filter(field => field.type !== 'boolean').map(field => field.id)];
     const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
       ...pipeline.fields.filter(field => field.type === 'boolean').map(field => field.id)];
@@ -672,8 +672,12 @@ function activateSidePanel(name) {
   if (panelName === 'pipeline') validatePipelineForm();
 }
 function log(message) {
-  $('log').textContent += message + '\\n';
+  $('log').textContent += message + '\n';
   $('log').scrollTop = $('log').scrollHeight;
+}
+
+function updateVtkPointSize() {
+  $('vtkPointSizeValue').textContent = `${Number($('vtkPointSize').value)} px`;
 }
 
 function applySettings(settings) {
@@ -686,6 +690,7 @@ function applySettings(settings) {
   if (Number.isInteger(settings.overlayMask)) {
     document.querySelectorAll('[data-overlay]').forEach(input => { input.checked = !!(settings.overlayMask & Number(input.dataset.overlay)); });
   }
+  updateVtkPointSize();
   if (settings.panel === 'nav' || settings.panel === 'dbg') activatePanel(settings.panel);
   updateGroundBackendControls();
   validatePipelineForm();
@@ -715,6 +720,7 @@ function clearVtkImage() {
   if (typeof cvDbg.removeAttribute === 'function') cvDbg.removeAttribute('src');
   else cvDbg.src = '';
   $('stageInfo').textContent = '未加载';
+  $('stageDescription').textContent = '构建地图或打开原生输出后显示阶段说明。';
 }
 function updateNativeStageControls() {
   const stage = $('stageSel');
@@ -744,6 +750,8 @@ function showVtkFrame(frame) {
   if (Number.isFinite(sequence) && sequence < state.vtkFrameSequence) return;
   if (Number.isFinite(sequence)) state.vtkFrameSequence = sequence;
   cvDbg.src = frame.image;
+  $('stageDescription').textContent = typeof frame.description === 'string' && frame.description
+    ? frame.description : '当前阶段没有完整说明。';
   $('stageInfo').textContent = `${stageName()}：已显示 VTK 帧${Number.isFinite(sequence) ? ` #${sequence}` : ''}`;
 }
 
@@ -785,7 +793,7 @@ function showVtkFrame(frame) {
       cvNav, cvDbg, readForm, start, drawNav, drawDebug, resizeAll, fitCanvas,
       computeTransform, worldToPix, cssToWorldNav, regionMask, overlayMask, visibleRegion,
       updatePlanHint, log, lowObstacleCellStatus, lowObstaclePlanStatus,
-      applySettings, renderWaypointChecks, clearVtkImage,
+      applySettings, updateVtkPointSize, renderWaypointChecks, clearVtkImage,
       updateGroundBackendControls, updateNativeOutputAvailability, updateNativeLayerControls,
       backendParameterSummary, updateBackendResult, updateNativeResult, settingsStatus, activatePanel,
       updateNativeStageControls, stageName, showVtkFrame,

@@ -114,9 +114,16 @@ class PcdNavigationService {
              viewer.pendingFrameSequence !== null) {
         const sequence = viewer.pendingFrameSequence;
         viewer.pendingFrameSequence = null;
-        let png;
+        let png, description;
         try {
-          png = await fs.promises.readFile(path.join(viewer.exportDir, 'vtk_frame.png'));
+          [png, description] = await Promise.all([
+            fs.promises.readFile(path.join(viewer.exportDir, 'vtk_frame.png')),
+            fs.promises.readFile(path.join(viewer.exportDir, 'vtk_stage.txt'), 'utf8').catch(error => {
+              // 兼容尚未提供独立阶段说明的原生程序。
+              if (error.code === 'ENOENT') return '';
+              throw error;
+            }),
+          ]);
         } catch (error) {
           this.emitLog(viewer, `[VTK 帧读取失败] ${error.message}\n`);
           if (!viewer.initialFrameReady) this.rejectInitialFrame(viewer, '无法读取嵌入式 VTK 初始帧');
@@ -131,6 +138,7 @@ class PcdNavigationService {
           viewer.onFrame({
             image: `data:image/png;base64,${png.toString('base64')}`,
             sequence,
+            description,
             generation: viewer.generation,
           });
         } catch (_) { /* 页面可能正在关闭。 */ }
@@ -278,7 +286,13 @@ class PcdNavigationService {
     return env;
   }
 
-  async runPipeline(options, { sessionKey = 'service', onLog = () => {}, onFrame = () => {} } = {}) {
+  async runPipeline(options, { sessionKey = 'service', onLog, onFrame = () => {} } = {}) {
+    let logForwarded = false;
+    const forwardLog = (text) => {
+      if (!text || typeof onLog !== 'function') return;
+      logForwarded = true;
+      try { onLog(text); } catch (_) { /* 页面可能正在关闭。 */ }
+    };
     if (this.running) return { ok: false, log: '已有任务正在运行，请先完成当前任务。' };
     if (!options || typeof options !== 'object') return { ok: false, log: '运行参数无效' };
     const nativeOutput = options.nativeOutput === true;
@@ -301,14 +315,14 @@ class PcdNavigationService {
       this.running = true;
       try {
         const args = navigationArguments(options, 'plan');
-        this.emitLog({ onLog }, '复用已构建代价地图，正在检查车辆位姿并规划路径…\n');
+        this.emitLog({ onLog: forwardLog }, '复用已构建代价地图，正在检查车辆位姿并规划路径…\n');
         const result = await this.queueNavigation(current, 'plan', args);
         if (!result.ok) throw new Error(result.message || '原生规划请求失败');
-        this.emitLog({ onLog }, `${result.message}；规划耗时 ${result.elapsed_ms ?? '未知'} ms（未重建地图）\n`);
-        return { ok: !!result.success, reusedMap: true, planResult: result, exportDir: current.exportDir };
+        this.emitLog({ onLog: forwardLog }, `${result.message}；规划耗时 ${result.elapsed_ms ?? '未知'} ms（未重建地图）\n`);
+        return { ok: !!result.success, reusedMap: true, planResult: result, exportDir: current.exportDir, logForwarded };
       } catch (error) {
-        this.emitLog({ onLog }, `规划失败：${error.message}\n`);
-        return { ok: false, log: error.message, reusedMap: true };
+        this.emitLog({ onLog: forwardLog }, `规划失败：${error.message}\n`);
+        return { ok: false, log: error.message, reusedMap: true, logForwarded };
       } finally { this.running = false; }
     }
     if (!fs.existsSync(this.executable)) return { ok: false, log: `CLI 不存在: ${this.executable}` };
@@ -334,7 +348,7 @@ class PcdNavigationService {
         const viewer = {
           child,
           sessionKey: String(sessionKey),
-          onLog,
+          onLog: forwardLog,
           onFrame,
           exportDir,
           generation: ++this.viewerGeneration,
@@ -366,11 +380,28 @@ class PcdNavigationService {
         const settle = (result) => {
           if (settled) return;
           settled = true;
-          resolve(result);
+          resolve({ ...result, logForwarded });
         };
         const appendLog = (text) => {
           log += text;
           this.emitLog(viewer, text);
+        };
+        let stdoutRemainder = '';
+        let stderrRemainder = '';
+        const flushStdoutRemainder = () => {
+          if (!stdoutRemainder) return;
+          const line = stdoutRemainder;
+          stdoutRemainder = '';
+          handleOutputLine(line);
+        };
+        const flushStderrRemainder = () => {
+          if (!stderrRemainder) return;
+          appendLog(`${stderrRemainder}\n`);
+          stderrRemainder = '';
+        };
+        const flushOutputRemainders = () => {
+          flushStdoutRemainder();
+          flushStderrRemainder();
         };
         const activateEmbeddedViewer = () => {
           if (!this.isActiveViewer(viewer) || viewer.ready) return;
@@ -413,6 +444,10 @@ class PcdNavigationService {
           }
         };
         const handleOutputLine = (line) => {
+          if (line.startsWith('@@PIPELINE_STAGE ')) {
+            appendLog(`${line}\n`);
+            return;
+          }
           if (line === '@@NAV_READY 1') {
             if (viewer.nativeOutput) appendLog('[协议错误] 原生算法输出不应启用车辆规划\n');
             else viewer.navSupported = true;
@@ -448,31 +483,45 @@ class PcdNavigationService {
             else activateEmbeddedViewer();
             return;
           }
+          const vtkError = /^@@VTK_ERROR(?:\s+(.*))?$/.exec(line);
+          if (vtkError) {
+            const message = vtkError[1] || '视图操作失败';
+            appendLog(`[VTK 错误] ${message}\n`);
+            this.rejectFrameAck(viewer, message);
+            return;
+          }
           const frame = /^@@VTK_FRAME\s+(\d+)$/.exec(line);
           if (frame) {
             this.queueFrame(viewer, Number(frame[1]));
             return;
           }
+          if (line.startsWith('@@')) {
+            appendLog('[原生协议错误] 收到未识别的内部消息，已隐藏协议内容。\n');
+            return;
+          }
           appendLog(`${line}\n`);
         };
-        let stdoutRemainder = '';
         child.stdout.setEncoding('utf8');
         child.stdout.on('data', (chunk) => {
           const lines = (stdoutRemainder + chunk).split(/\r?\n/);
           stdoutRemainder = lines.pop();
           for (const line of lines) handleOutputLine(line);
         });
-        child.stdout.on('end', () => {
-          if (stdoutRemainder) handleOutputLine(stdoutRemainder);
-        });
+        child.stdout.on('end', flushStdoutRemainder);
         child.stderr.setEncoding('utf8');
-        child.stderr.on('data', appendLog);
+        child.stderr.on('data', (chunk) => {
+          const lines = (stderrRemainder + chunk).split(/\r?\n/);
+          stderrRemainder = lines.pop();
+          for (const line of lines) appendLog(`${line}\n`);
+        });
+        child.stderr.on('end', flushStderrRemainder);
         child.on('error', (error) => {
           appendLog(`[启动失败] ${error}\n`);
           if (embeddedView) this.closeViewer(viewer);
           settle({ ok: false, log, exportDir, payload: null, stages: null });
         });
         child.on('close', (code, signal) => {
+          flushOutputRemainders();
           if (!viewer.closed && code !== 0) {
             const exit = code == null ? `信号 ${signal || '未知'}` : `${code}（0x${(code >>> 0).toString(16).toUpperCase()}）`;
             const reason = (code >>> 0) === 0xC0000135 ? '：缺少依赖 DLL，请检查 PCL/OpenNI2 运行库路径' : '';

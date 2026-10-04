@@ -28,7 +28,8 @@
     .toolbar { padding:8px 12px; background:#141920; font-size:12px; color:#b0bfd0; display:flex; gap:8px; align-items:center; flex-wrap:wrap; flex-shrink:0; }
     canvas { flex:1; width:100%; height:0; background:#0d1014; display:block; }
     #cvNav { cursor:crosshair; min-height:0; touch-action:none; }
-    #cvDbg { flex:1; min-height:0; height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
+    #panel-dbg { overflow:auto; }
+    #cvDbg { flex:1; min-height:120px; height:0; width:100%; background:#0d1014; display:block; object-fit:contain; touch-action:none; user-select:none; }
     #cvDbg:not([src]) { visibility:hidden; }
     h1 { font-size:15px; margin:0 0 8px; }
     h2 { font-size:13px; margin:0 0 10px; color:#e8eef5; }
@@ -89,11 +90,19 @@
     .row > div, .row > button { flex:1; min-width:0; }
     .toolbar button { width:auto; margin:0; padding:5px 8px; }
     #stageSel { width:auto; max-width:100%; margin:0; }
+    #stageInfo { min-width:0; overflow-wrap:anywhere; }
+    .vtk-point-size { display:flex; align-items:center; gap:6px; white-space:nowrap; }
+    #vtkPointSize { width:110px; margin:0; padding:0; }
+    #vtkPointSizeValue { min-width:3em; font-variant-numeric:tabular-nums; }
+    #stageDescription { margin:0; padding:8px 12px; font-size:12px; line-height:1.5; white-space:pre-wrap; overflow-wrap:anywhere; overflow:auto; max-height:22vh; min-height:2.8em; flex:0 0 auto; background:#10151d; }
+    .vtk-help { margin:0; border:0; border-bottom:1px solid #2a3342; border-radius:0; flex-shrink:0; }
+    .vtk-help summary { padding:6px 12px; }
+    .vtk-help .hint { padding:0 12px 8px; max-height:16vh; overflow:auto; }
     .vtk-layers { padding:6px 12px; background:#161b24; border-bottom:1px solid #2a3342; display:flex; flex-wrap:wrap; gap:6px 10px; flex-shrink:0; }
     .vtk-layers label { display:flex; gap:4px; align-items:center; white-space:nowrap; }
     .vtk-layers label[hidden] { display:none; }
     .vtk-layers input { width:auto; margin:0; }
-    @media (max-width:1050px) { .side { width:300px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
+    @media (max-width:1050px) { #stageDescription { max-height:76px; } #log { height:90px; } .side { width:300px; } .app-header { padding:8px 12px; } .actions button { padding:9px 12px; } }
   </style>
 </head>
 <body>
@@ -211,7 +220,11 @@
         </select>
         <button id="vtkTop">顶视</button>
         <button id="vtkReset">重置视角</button>
-        <span id="stageInfo">未加载</span>
+        <label class="vtk-point-size" for="vtkPointSize">点大小
+          <input id="vtkPointSize" type="range" min="1" max="20" step="1" value="1" title="点径单位为像素：1为最小点，各阶段统一，仅改变显示" />
+          <output id="vtkPointSizeValue" for="vtkPointSize">1 px</output>
+        </label>
+        <span id="stageInfo" role="status">未加载</span>
       </div>
       <div class="vtk-layers" aria-label="VTK 图层">
         <label><input type="checkbox" data-region="0" checked />空闲</label>
@@ -229,7 +242,8 @@
         <label><input type="checkbox" data-overlay="16" checked />车体</label>
         <label><input type="checkbox" data-overlay="32" />原始点云</label>
       </div>
-      <div class="toolbar">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维保留真实高度；关闭致命层可查看同格高空。补全证据：原地面绿、近地点回收青、无点推断黄；推断净空不代表本格观测。显隐不改变计算结果。</div>
+      <details class="vtk-help"><summary>操作与显示说明</summary><div class="hint">左键旋转；中键或 Shift+左键平移；右键拖动或滚轮缩放。三维保留真实高度；关闭致命层可查看同格高空。补全证据：原地面绿、近地点回收青、无点推断黄；推断净空不代表本格观测。显隐和点大小不改变计算结果。</div></details>
+      <div id="stageDescription" role="note" aria-label="当前阶段完整说明">构建地图或打开原生输出后显示阶段说明。</div>
       <img id="cvDbg" alt="内嵌 VTK 视图" draggable="false" />
     </div>
     <div class="statusbar" id="statusNav" role="status">就绪 · 请选择 PCD 文件</div>

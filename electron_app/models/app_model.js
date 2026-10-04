@@ -2,7 +2,7 @@
   const api = globalThis.PcdNavMVC || (globalThis.PcdNavMVC = {});
   const pipeline = globalThis.PcdNavPipeline;
   if (!pipeline) throw new Error('缺少共享建图参数定义');
-  const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel',
+  const settingValueIds = ['veh', 'radius', 'margin', 'planner', 'stageSel', 'vtkPointSize',
     ...pipeline.fields.filter(field => field.persistent && field.type !== 'boolean').map(field => field.id)];
   const settingCheckIds = ['reverse', 'smooth', 'showCompletion',
     ...pipeline.fields.filter(field => field.persistent && field.type === 'boolean').map(field => field.id)];

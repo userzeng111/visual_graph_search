@@ -241,12 +241,13 @@ function validateVtkCommand(command) {
   const stages = new Set(['raw', 'voxel', 'filtered', 'rejected', 'patches', 'terrain',
     'segmentation', 'post_noise', 'post_noise_rejected', 'normalized_ground', 'removed_ghost',
     'relative', 'ground', 'ground_completion', 'obstacles', 'costmap', 'top']);
-  if (parts[0] === 'view' && parts.length === 6 && stages.has(parts[1])) {
+  if (parts[0] === 'view' && [6, 7].includes(parts.length) && stages.has(parts[1])) {
     const regionMask = boundedNumber(parts[2], '区域掩码', 0, 255, true);
     const overlayMask = boundedNumber(parts[3], '覆盖层掩码', 0, 63, true);
     const width = boundedNumber(parts[4], '视图宽度', 320, 1920, true);
     const height = boundedNumber(parts[5], '视图高度', 240, 1080, true);
-    return `view ${parts[1]} ${regionMask} ${overlayMask} ${width} ${height}`;
+    const pointSize = parts.length === 7 ? ` ${boundedNumber(parts[6], '点大小（像素）', 1, 20, true)}` : '';
+    return `view ${parts[1]} ${regionMask} ${overlayMask} ${width} ${height}${pointSize}`;
   }
   if (parts[0] === 'focus' && parts.length === 4) {
     const x = boundedNumber(parts[1], '焦点 X', -1000000, 1000000);

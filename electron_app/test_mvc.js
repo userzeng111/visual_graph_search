@@ -7,6 +7,7 @@ const vm = require('vm');
 
 const root = __dirname;
 const pipeline = require('./pipeline_config');
+const { mapSignature } = require('./services/pipeline_data');
 const modelSource = fs.readFileSync(path.join(root, 'models', 'app_model.js'), 'utf8');
 const modelContext = vm.createContext({ PcdNavPipeline: pipeline });
 vm.runInContext(modelSource, modelContext, { filename: 'models/app_model.js' });
@@ -16,7 +17,7 @@ const first = modelContext.PcdNavMVC.createModel();
 const second = modelContext.PcdNavMVC.createModel();
 first.state.pcd = 'D:/maps/first.pcd';
 first.setFormSnapshot({
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', roi: '0,0,1,1', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3', vtkPointScale: '2.5' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
   regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
 });
@@ -37,13 +38,16 @@ assert.equal(request.csfSlopeSmoothing, false);
 assert.equal(request.voxel, 0, '数值零必须保留并转换为数字');
 assert.equal(request.supportRadius, 0, '合法的零支撑半径必须保留');
 assert.equal(request.roi, '0,0,1,1', 'ROI 应参与本次地图构建请求');
+assert.equal(request.vtkPointSize, undefined, 'VTK 点大小只影响模型显示，不得进入建图请求');
+assert.equal(mapSignature(request), mapSignature({ ...request, vtkPointSize: '20' }),
+  'VTK 点大小变化不得污染地图签名或触发重建');
 
 const automatic = first.pipelineOptions(true, false);
 assert.equal(automatic.autoGoals, true);
 assert.equal(automatic.start, undefined);
 assert.equal(automatic.goal, undefined);
 assert.deepEqual(JSON.parse(JSON.stringify(first.settingsSnapshot())), {
-  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid' },
+  values: { veh: '2,1,1.5,0.4', groundBackend: 'csf', res: '0.2', voxel: '0', supportRadius: '0', radius: '4', margin: '0.2', planner: 'hybrid', vtkPointSize: '3' },
   checks: { reverse: true, smooth: false, csfSlopeSmoothing: false },
   regionMask: 31, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true },
 });

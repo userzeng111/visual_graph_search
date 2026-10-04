@@ -94,7 +94,7 @@ class Element {
 
 function rendererContext(picked) {
   const ids = [
-    'cvNav', 'cvDbg', 'log', 'stageSel', 'stageInfo', 'pcd', 'mapName', 'start',
+    'cvNav', 'cvDbg', 'log', 'stageSel', 'stageInfo', 'stageDescription', 'vtkPointSize', 'vtkPointSizeValue', 'pcd', 'mapName', 'start',
     'goal', 'via', 'inspect', 'roi', 'statusNav', 'pickMode', 'btnPick', 'btnRun',
     'btnBuild', 'btnNativeOutput', 'btnAuto', 'btnVtk', 'btnViaUndo', 'btnViaClear', 'btnSave', 'res',
     'voxel', 'veh', 'groundVoxel', 'groundInlier', 'groundClassify', 'noiseRadius', 'noiseNeighbors', 'supportRadius', 'obstacleGroundRadius', 'maxStep',
@@ -295,7 +295,7 @@ async function testRendererEmbeddedVtk() {
   vm.runInContext(`__setMapState(${JSON.stringify(mapState)});`, context);
   vm.runInContext('__requestVtk()', context);
   await new Promise((resolve) => setImmediate(resolve));
-  assert.strictEqual(vtk.commands[0], 'view costmap 255 27 640 480',
+  assert.strictEqual(vtk.commands[0], 'view costmap 255 27 640 480 1',
                      '默认应请求代价地图、八类区域和默认覆盖层');
   assert.strictEqual(vtk.frames.length, 1, '必须订阅主进程 VTK 帧事件');
   vtk.frames[0]({ image: 'data:image/png;base64,initial', sequence: 1 });
@@ -305,15 +305,30 @@ async function testRendererEmbeddedVtk() {
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,event',
                      '异步 VTK 帧必须更新同一个内嵌图像');
   vtk.frames[0]({ image: 'data:image/png;base64,old-session', sequence: 20, generation: 1 });
-  vtk.frames[0]({ image: 'data:image/png;base64,new-session', sequence: 1, generation: 2 });
+  vtk.frames[0]({ image: 'data:image/png;base64,new-session', sequence: 1, generation: 2, description: '新阶段完整说明\n第二行 <仅文本>' });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '新地图会话序号从1开始时必须接受新帧，不得保留旧地图');
-  vtk.frames[0]({ image: 'data:image/png;base64,late-old', sequence: 21, generation: 1 });
+  vtk.frames[0]({ image: 'data:image/png;base64,late-old', sequence: 21, generation: 1, description: '过期说明' });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '旧地图会话的晚到高序号帧不得覆盖新地图');
   vtk.frames[0]({ image: 'data:image/png;base64,late-new', sequence: 0, generation: 2 });
   assert.strictEqual(elements.get('cvDbg').src, 'data:image/png;base64,new-session',
     '同一会话仍须拒绝晚到的旧序号帧');
+  assert.equal(elements.get('stageDescription').textContent, '新阶段完整说明\n第二行 <仅文本>', '迟到帧不得覆盖当前完整说明');
+  const beforeMap = vm.runInContext('__mapState().navView', context);
+  elements.get('vtkPointSize').value = '3';
+  elements.get('vtkPointSize').oninput();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(vtk.commands.at(-1).endsWith(' 3'), '点大小调节应将像素直径立即传入视图命令');
+  assert.equal(elements.get('vtkPointSizeValue').textContent, '3 px');
+  assert.strictEqual(vm.runInContext('__mapState().navView', context), beforeMap, '显示调节不得替换地图');
+  assert.equal(vm.runInContext('__mapState().mapNeedsRebuild', context), false, '点大小不得触发重建');
+  elements.get('stageSel').value = 'ground';
+  elements.get('stageSel').onchange();
+  await new Promise(resolve => setImmediate(resolve));
+  assert(vtk.commands.at(-1).startsWith('view ground ') && vtk.commands.at(-1).endsWith(' 3'), '切阶段必须保留像素点径');
+  vm.runInContext('clearVtk()', context);
+  assert(!elements.get('stageDescription').textContent.includes('新阶段'), '地图清空后不得显示旧阶段说明');
 }
 
 async function testPipelineProgressAndReusePatch() {
@@ -956,7 +971,7 @@ async function testSettingsPersistence() {
   const loaded = {
     values: { veh: '3,1.4,1.8,0.6', radius: '5', margin: '0', planner: 'grid', res: '0.4', voxel: '0',
       groundBackend: 'csf', csfResolution: '.4', csfThreshold: '.1', csfRigidness: '3', csfIterations: '600',
-      noiseRadius: '.7', noiseNeighbors: '7', groundMinNormalZ: '.9', stageSel: 'terrain', start: '不应恢复的坐标' },
+      noiseRadius: '.7', noiseNeighbors: '7', groundMinNormalZ: '.9', stageSel: 'terrain', vtkPointSize: '3', vtkPointScale: '4', start: '不应恢复的坐标' },
     checks: { reverse: true, smooth: false, showCompletion: false, noiseFilterEnabled: false, csfSlopeSmoothing: false },
     regionMask: 0, overlayMask: 27, panel: 'dbg', details: { 'pipeline-stage-preprocess': true, 'pipeline-stage-ground': false, vehicleSettings: true, logPanel: false },
   };
@@ -977,6 +992,8 @@ async function testSettingsPersistence() {
   assert.equal(saved.length, 1, '关闭刷新只需保存一次现场快照');
   assert.equal(saved[0].closeAfterSave, true, '关闭刷新必须使用保存后关闭语义');
   assert.equal(elements.get('veh').value, loaded.values.veh, '必须恢复车辆完整参数');
+  assert.equal(elements.get('vtkPointSize').value, '3', '恢复点径像素设置');
+  assert.equal(elements.get('vtkPointSizeValue').textContent, '3 px', '恢复值同步显示');
   assert.equal(elements.get('margin').value, '0', '有效零值不能被默认安全余量覆盖');
   assert.equal(elements.get('smooth').checked, false, '关闭状态不能被HTML默认勾选覆盖');
   assert.equal(elements.get('groundBackend').value, 'csf', '必须恢复地面后端');
@@ -1036,8 +1053,20 @@ async function testSettingsPersistence() {
   loadRenderer(reopened.context);
   await vm.runInContext('settingsInitialized', reopened.context);
   assert.equal(reopened.elements.get('veh').value, elements.get('veh').value, '新窗口必须恢复前一个窗口实际保存的车辆参数');
+  assert.equal(reopened.elements.get('vtkPointSize').value, '3', '点径像素必须跨窗口持久化');
   assert.equal(reopened.elements.get('stageSel').value, 'top', '新窗口必须恢复保存的显示设置');
   assert.equal(reopened.elements.get('groundBackend').value, 'csf', '新窗口必须恢复后端选择');
+
+  const legacy = rendererContext({ value: null });
+  legacy.context.window.pcdnav.getSettings = async () => ({ ok: true, settings: {
+    values: { radius: '6', vtkPointScale: '4' }, checks: {},
+  } });
+  legacy.context.window.pcdnav.saveSettings = async snapshot => ({ ok: true, settings: snapshot });
+  loadRenderer(legacy.context);
+  await vm.runInContext('settingsInitialized', legacy.context);
+  assert.equal(legacy.elements.get('vtkPointSize').value, '1', '旧倍率配置不得换算，必须保留1像素默认值');
+  assert.equal(legacy.elements.get('vtkPointSizeValue').textContent, '1 px', '忽略旧倍率后标签须显示1像素');
+  assert.equal(legacy.elements.get('radius').value, '6', '忽略旧倍率时仍须恢复其他有效设置');
 
   failure = true;
   elements.get('radius').value = '6';

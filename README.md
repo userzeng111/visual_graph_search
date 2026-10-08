@@ -12,6 +12,8 @@
 
 主流程为离线PCD前处理、地面分离、非地面二次去噪、分层代价地图、整车预检及路径规划；曲率路线与栅格参考回退在结果中区分。操作和参数见[主程序运行说明](native_nav/docs/主程序运行说明.md)。
 
+面向零基础读者的[native_nav技术原理](docx/native_nav框架与核心算法技术原理.md)详细解释C++框架、三种地面算法、分层地图、整车规划、会话与导出，含Mermaid图和LaTeX公式。
+
 Electron已按MVC拆分：`models/`管理状态和参数，`views/`负责表单、二维画布及VTK帧展示，`controllers/`协调用户操作；`renderer.js`仅装配入口。原生任务由`services/pcd_navigation_service.js`统一调用，不依赖Electron或DOM，C++算法保持独立。MVC与独立服务已通过自动回归和用户实测。可运行`node electron_app/check_service.js`直接验证无界面的建图与规划；结构、调用方式及回归见[Electron MVC与算法解耦](native_nav/docs/20260928-ElectronMVC与算法解耦.md)。
 
 Electron已核实使用包含小簇去噪与参考歧义保护的共用Release核心，五组Node及三后端真实ROI界面建图通过，待用户实测。启动后重新“构建代价地图”即可测试，保存参数保持不变；见[同步验证](native_nav/docs/20261004-Electron同步参考歧义优化与验证.md)。

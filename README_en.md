@@ -4,7 +4,7 @@ A PyGame-based visualization tool for graph search algorithms. Supports 8 global
 
 The UI is in Chinese; window is fixed at 1180×760. For chinese version see [README.md](README.md).
 
-The maintained documentation scope is the Chinese `README.md`, this English `README_en.md`, and the Chinese `docs/寻路算法技术原理.md`. The current repository does not include a Spanish README.
+The maintained documentation for the Python demo is the Chinese `README.md`, this English `README_en.md`, and the Chinese `docx/二维寻路算法技术原理.md`. The current repository does not include a Spanish README.
 
 ![](images/demo.gif)
 

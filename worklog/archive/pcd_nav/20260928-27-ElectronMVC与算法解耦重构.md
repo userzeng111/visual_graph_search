@@ -39,7 +39,7 @@ MVC与独立Node算法服务已实现，4组Node回归、garden无Electron建图
 - 完整park地图的三后端建图、鼠标选点、整车预检、复用地图规划及VTK旋转/平移/缩放通过。重启恢复参数和显示，地图/ROI/点位不恢复。
 - CSF/grid_map完整原生输出各阶段及返回定制ROI地图通过。识图发现原脚本可能在队列尚未完成时截图，已仅修测试等待，确认队列空闲、图像解码完成后再判定；复跑的CSF红绿分类与勾选一致。共保留26张窗口截图。
 - 本轮开始时保存的9份C++源码SHA256全部一致；已有未提交的低障变更继续保留，未借重构调整算法。
-- 本机结果：`native_nav/validation/mvc_20260928/index.html`。正式结构和调用说明：`native_nav/docs/20260928-ElectronMVC与算法解耦.md`；README已补充模块和调用入口。
+- 本机结果：`native_nav/validation/mvc_20260928/index.html`。历史结构验证与调用说明保存在本归档任务记录；当前模块和启动入口见[native_nav README](../../../native_nav/README.md)及[主程序运行说明](../../../native_nav/docs/主程序运行说明.md)。
 
 ## 风险与范围
 

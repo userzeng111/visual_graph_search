@@ -63,10 +63,11 @@ bool renderNavigation(EmbeddedViewState& state, const DebugStages& stages,
                       const std::string& title, const NavigationSceneRenderer& render,
                       std::ostream& output,
                       bool initial = false,
-                      const std::string& failure_prefix = "渲染帧失败：") {
+                      const std::string& failure_prefix = "渲染帧失败：",
+                      std::uint64_t vtk_request_id = 0) {
   try {
     const EmbeddedNavigationScene scene{stages, ground, costmap, path, vehicle, state, title};
-    io::emitVtkFrame(output, render(scene));
+    io::emitVtkFrame(output, render(scene), vtk_request_id);
     state.rebuild_scene = false;
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
@@ -74,24 +75,25 @@ bool renderNavigation(EmbeddedViewState& state, const DebugStages& stages,
   } catch (const EmbeddedViewFrameWriteError& error) {
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
-    io::emitEmbeddedError(output, failure_prefix + error.what());
+    io::emitEmbeddedError(output, failure_prefix + error.what(), vtk_request_id);
     return false;
   } catch (const std::exception& error) {
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
     if (initial) throw;
     state.rebuild_scene = true;
-    io::emitEmbeddedError(output, failure_prefix + error.what());
+    io::emitEmbeddedError(output, failure_prefix + error.what(), vtk_request_id);
     return false;
   }
 }
 
 bool renderNative(EmbeddedViewState& state, const NativeOutput& native_output,
                   const std::string& title, const NativeSceneRenderer& render,
-                  std::ostream& output, bool initial = false) {
+                  std::ostream& output, bool initial = false,
+                  std::uint64_t vtk_request_id = 0) {
   try {
     const EmbeddedNativeScene scene{native_output, state, title};
-    io::emitVtkFrame(output, render(scene));
+    io::emitVtkFrame(output, render(scene), vtk_request_id);
     state.rebuild_scene = false;
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
@@ -99,23 +101,24 @@ bool renderNative(EmbeddedViewState& state, const NativeOutput& native_output,
   } catch (const EmbeddedViewFrameWriteError& error) {
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
-    io::emitEmbeddedError(output, std::string("渲染原生帧失败：") + error.what());
+    io::emitEmbeddedError(output, std::string("渲染原生帧失败：") + error.what(), vtk_request_id);
     return false;
   } catch (const std::exception& error) {
     state.reset_camera = false;
     state.camera_action = EmbeddedCameraAction::None;
     if (initial) throw;
     state.rebuild_scene = true;
-    io::emitEmbeddedError(output, std::string("渲染原生帧失败：") + error.what());
+    io::emitEmbeddedError(output, std::string("渲染原生帧失败：") + error.what(), vtk_request_id);
     return false;
   }
 }
 
 bool parseFocus(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
-                std::ostream& output) {
+                std::ostream& output, std::uint64_t vtk_request_id = 0) {
   if (command.arguments.size() != 3) {
     io::emitEmbeddedError(output,
-        "focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000");
+        "focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000",
+        vtk_request_id);
     return false;
   }
   double x = 0.0;
@@ -125,7 +128,8 @@ bool parseFocus(const io::EmbeddedCommandLine& command, EmbeddedViewState& state
       !io::parseEmbeddedNumber(command.arguments[1], -1000000.0, 1000000.0, y) ||
       !io::parseEmbeddedNumber(command.arguments[2], 1e-3, 1000000.0, height)) {
     io::emitEmbeddedError(output,
-        "focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000");
+        "focus 格式应为：focus X Y 视野高度；坐标范围为 -1000000 到 1000000，高度为 0.001 到 1000000",
+        vtk_request_id);
     return false;
   }
   state.focus_enabled = true;
@@ -140,11 +144,12 @@ bool parseFocus(const io::EmbeddedCommandLine& command, EmbeddedViewState& state
 
 bool parseView(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
                const std::function<bool(EmbeddedStage, std::string&)>& supported,
-               std::ostream& output) {
+               std::ostream& output, std::uint64_t vtk_request_id = 0) {
   const auto& args = command.arguments;
   if (args.size() < 5) {
     io::emitEmbeddedError(output,
-        "view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]");
+        "view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]",
+        vtk_request_id);
     return false;
   }
   EmbeddedStage stage{};
@@ -154,11 +159,11 @@ bool parseView(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
   int height = 0;
   int point_size = 1;
   if (args.size() >= 6 && !io::parseEmbeddedInteger(args[5], 1, 20, point_size)) {
-    io::emitEmbeddedError(output, "点大小必须是1到20之间的整数像素值");
+    io::emitEmbeddedError(output, "点大小必须是1到20之间的整数像素值", vtk_request_id);
     return false;
   }
   if (args.size() > 6) {
-    io::emitEmbeddedError(output, "view 命令参数过多");
+    io::emitEmbeddedError(output, "view 命令参数过多", vtk_request_id);
     return false;
   }
   if (!io::parseEmbeddedStage(args[0], stage) ||
@@ -167,12 +172,13 @@ bool parseView(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
       !io::parseEmbeddedInteger(args[3], 320, 1920, width) ||
       !io::parseEmbeddedInteger(args[4], 240, 1080, height)) {
     io::emitEmbeddedError(output,
-        "view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]");
+        "view 格式应为：view 阶段 0-255区域掩码 0-63叠加掩码 宽 高 [点大小1-20整数像素]",
+        vtk_request_id);
     return false;
   }
   std::string error;
   if (!supported(stage, error)) {
-    io::emitEmbeddedError(output, error.empty() ? "当前视图不支持该阶段" : error);
+    io::emitEmbeddedError(output, error.empty() ? "当前视图不支持该阶段" : error, vtk_request_id);
     return false;
   }
 
@@ -190,11 +196,11 @@ bool parseView(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
 }
 
 bool parseCameraCommand(const io::EmbeddedCommandLine& command, EmbeddedViewState& state,
-                        std::ostream& output) {
+                        std::ostream& output, std::uint64_t vtk_request_id = 0) {
   const auto& args = command.arguments;
   if (command.verb == "reset") {
     if (!args.empty()) {
-      io::emitEmbeddedError(output, "reset 不接受参数");
+      io::emitEmbeddedError(output, "reset 不接受参数", vtk_request_id);
       return false;
     }
     state.focus_enabled = false;
@@ -210,20 +216,21 @@ bool parseCameraCommand(const io::EmbeddedCommandLine& command, EmbeddedViewStat
     if (args.size() != 3 ||
         !io::parseEmbeddedNumber(args.size() > 1 ? args[1] : "", -1000.0, 1000.0, dx) ||
         !io::parseEmbeddedNumber(args.size() > 2 ? args[2] : "", -1000.0, 1000.0, dy)) {
-      io::emitEmbeddedError(output, "drag 格式应为：drag rotate|pan|zoom dx dy，数值范围为 -1000 到 1000");
+      io::emitEmbeddedError(output, "drag 格式应为：drag rotate|pan|zoom dx dy，数值范围为 -1000 到 1000",
+                            vtk_request_id);
       return false;
     }
     if (args[0] == "rotate") state.camera_action = EmbeddedCameraAction::Rotate;
     else if (args[0] == "pan") state.camera_action = EmbeddedCameraAction::Pan;
     else if (args[0] == "zoom") state.camera_action = EmbeddedCameraAction::Zoom;
     else {
-      io::emitEmbeddedError(output, "drag 模式只能是 rotate、pan 或 zoom");
+      io::emitEmbeddedError(output, "drag 模式只能是 rotate、pan 或 zoom", vtk_request_id);
       return false;
     }
   } else {
     if (args.size() != 1 ||
         !io::parseEmbeddedNumber(args.empty() ? "" : args[0], -1000.0, 1000.0, dy)) {
-      io::emitEmbeddedError(output, "wheel 格式应为：wheel deltaY，范围为 -1000 到 1000");
+      io::emitEmbeddedError(output, "wheel 格式应为：wheel deltaY，范围为 -1000 到 1000", vtk_request_id);
       return false;
     }
     state.camera_action = EmbeddedCameraAction::Wheel;
@@ -239,9 +246,10 @@ bool parseCameraCommand(const io::EmbeddedCommandLine& command, EmbeddedViewStat
   return true;
 }
 
-bool isOnlyClose(const io::EmbeddedCommandLine& command, std::ostream& output) {
+bool isOnlyClose(const io::EmbeddedCommandLine& command, std::ostream& output,
+                 std::uint64_t vtk_request_id = 0) {
   if (command.arguments.empty()) return true;
-  io::emitEmbeddedError(output, "close 不接受参数");
+  io::emitEmbeddedError(output, "close 不接受参数", vtk_request_id);
   return false;
 }
 
@@ -353,6 +361,7 @@ EmbeddedNavigationSession::EmbeddedNavigationSession(
 }
 
 void EmbeddedNavigationSession::run(std::istream& input, std::ostream& output) {
+  output << "@@VTK_COMMANDS 1\n" << std::flush;
   if (!renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_,
                         output, true)) {
     return;
@@ -363,36 +372,46 @@ void EmbeddedNavigationSession::run(std::istream& input, std::ostream& output) {
     io::EmbeddedCommandLine command;
     std::string error;
     if (!io::parseEmbeddedCommandLine(line, command, error)) {
-      io::emitEmbeddedError(output, error);
+      io::emitEmbeddedError(output, error, command.vtk_request_id);
       continue;
     }
 
+    if (command.vtk_request_id != 0 && command.verb != "view" && command.verb != "focus" &&
+        command.verb != "drag" && command.verb != "wheel" && command.verb != "reset") {
+      io::emitEmbeddedError(output, "带编号VTK命令只支持视图与相机控制", command.vtk_request_id);
+      continue;
+    }
     if (command.verb == "view") {
       if (parseView(command, view_state_,
-                    [](EmbeddedStage, std::string&) { return true; }, output)) {
-        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_, output);
+                    [](EmbeddedStage, std::string&) { return true; }, output,
+                    command.vtk_request_id)) {
+        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_,
+                         output, false, "渲染帧失败：", command.vtk_request_id);
       }
       continue;
     }
     if (command.verb == "focus") {
-      if (parseFocus(command, view_state_, output)) {
-        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_, output);
+      if (parseFocus(command, view_state_, output, command.vtk_request_id)) {
+        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_,
+                         output, false, "渲染帧失败：", command.vtk_request_id);
       }
       continue;
     }
     if (command.verb == "drag" || command.verb == "wheel" || command.verb == "reset") {
-      if (parseCameraCommand(command, view_state_, output)) {
-        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_, output);
+      if (parseCameraCommand(command, view_state_, output, command.vtk_request_id)) {
+        renderNavigation(view_state_, stages_, ground_, costmap_, path_, vehicle_, title_, render_,
+                         output, false, "渲染帧失败：", command.vtk_request_id);
       }
       continue;
     }
     if (command.verb == "close") {
-      if (isOnlyClose(command, output)) break;
+      if (isOnlyClose(command, output, command.vtk_request_id)) break;
       continue;
     }
     if (command.verb != "check" && command.verb != "plan") {
       io::emitEmbeddedError(output,
-          "未知命令，仅支持 check、plan、view、focus、drag、wheel、reset、close");
+          "未知命令，仅支持 check、plan、view、focus、drag、wheel、reset、close",
+          command.vtk_request_id);
       continue;
     }
 
@@ -450,41 +469,51 @@ EmbeddedNativeSession::EmbeddedNativeSession(const NativeOutput& native_output,
 }
 
 void EmbeddedNativeSession::run(std::istream& input, std::ostream& output) {
+  output << "@@VTK_COMMANDS 1\n" << std::flush;
   if (!renderNative(view_state_, native_output_, title_, render_, output, true)) return;
   std::string line;
   while (std::getline(input, line)) {
     io::EmbeddedCommandLine command;
     std::string error;
     if (!io::parseEmbeddedCommandLine(line, command, error)) {
-      io::emitEmbeddedError(output, error);
+      io::emitEmbeddedError(output, error, command.vtk_request_id);
+      continue;
+    }
+    if (command.vtk_request_id != 0 && command.verb != "view" && command.verb != "focus" &&
+        command.verb != "drag" && command.verb != "wheel" && command.verb != "reset") {
+      io::emitEmbeddedError(output, "带编号VTK命令只支持视图与相机控制", command.vtk_request_id);
       continue;
     }
     if (command.verb == "view") {
       const bool valid = parseView(command, view_state_,
           [&](EmbeddedStage stage, std::string& message) {
             return nativeStageSupported(native_output_, stage, message);
-          }, output);
-      if (valid) renderNative(view_state_, native_output_, title_, render_, output);
+          }, output, command.vtk_request_id);
+      if (valid) renderNative(view_state_, native_output_, title_, render_, output,
+                              false, command.vtk_request_id);
       continue;
     }
     if (command.verb == "focus") {
-      if (parseFocus(command, view_state_, output)) {
-        renderNative(view_state_, native_output_, title_, render_, output);
+      if (parseFocus(command, view_state_, output, command.vtk_request_id)) {
+        renderNative(view_state_, native_output_, title_, render_, output,
+                     false, command.vtk_request_id);
       }
       continue;
     }
     if (command.verb == "drag" || command.verb == "wheel" || command.verb == "reset") {
-      if (parseCameraCommand(command, view_state_, output)) {
-        renderNative(view_state_, native_output_, title_, render_, output);
+      if (parseCameraCommand(command, view_state_, output, command.vtk_request_id)) {
+        renderNative(view_state_, native_output_, title_, render_, output,
+                     false, command.vtk_request_id);
       }
       continue;
     }
     if (command.verb == "close") {
-      if (isOnlyClose(command, output)) break;
+      if (isOnlyClose(command, output, command.vtk_request_id)) break;
       continue;
     }
     io::emitEmbeddedError(output,
-        "原生输出仅支持 view、focus、drag、wheel、reset、close；不支持代价地图、车辆检查或路径规划");
+        "原生输出仅支持 view、focus、drag、wheel、reset、close；不支持代价地图、车辆检查或路径规划",
+        command.vtk_request_id);
   }
 }
 

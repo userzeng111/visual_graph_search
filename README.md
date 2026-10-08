@@ -28,6 +28,8 @@ VTK阶段验证的控件与完整说明已整合到“阶段与显示设置”�
 
 线程日志已按算法修正，只有CSF显示“布料迭代串行”；三后端真实ROI核查与日常同步通过，2026-10-05用户验收后与性能优化共同归档。
 
+后续代码审查的三项缺陷已修复并同步日常Release：扫掠增加区间包络与净空认证，补全采样间薄低障的实际通行标志；VTK帧按命令编号确认，超时后可继续复用地图；非法或空预算输入清路重绘、提示错误，恢复合法值可继续预检。双构建各11项CTest、六组Node和六组真实ROI地图产物对照通过；garden原45点路线完整保留，真实VTK超时恢复通过。2026-10-08用户授权归档收口，详见[代码审查与修复验证](worklog/archive/architecture/20261005-04-建图导航性能与日志代码审查.md)。
+
 ```powershell
 Set-Location 'D:\WorkSpace\DevProject\LearnTools\visual_graph_search-master'
 .\start_pcd_nav.cmd                # 启动 Electron 与内嵌 VTK

@@ -15,6 +15,30 @@ bool parseEmbeddedCommandLine(const std::string& line, EmbeddedCommandLine& comm
     error = "命令为空";
     return false;
   }
+  if (command.verb == "vtk") {
+    std::string request_id;
+    if (!(input >> request_id) || request_id.empty() ||
+        request_id.find_first_not_of("0123456789") != std::string::npos) {
+      error = "VTK命令编号无效";
+      return false;
+    }
+    try {
+      std::size_t consumed = 0;
+      const auto parsed = std::stoull(request_id, &consumed, 10);
+      if (consumed != request_id.size() || parsed == 0 || parsed > 9007199254740991ULL) {
+        error = "VTK命令编号超出有效范围";
+        return false;
+      }
+      command.vtk_request_id = parsed;
+    } catch (const std::exception&) {
+      error = "VTK命令编号超出有效范围";
+      return false;
+    }
+    if (!(input >> command.verb)) {
+      error = "VTK命令缺少视图指令";
+      return false;
+    }
+  }
   std::string argument;
   while (input >> argument) command.arguments.push_back(std::move(argument));
   error.clear();
@@ -90,12 +114,18 @@ void emitPipelineStage(std::ostream& output, const PipelineStageRecord& record) 
   output << "}\n" << std::flush;
 }
 
-void emitEmbeddedError(std::ostream& output, const std::string& message) {
-  output << "@@VTK_ERROR " << message << '\n' << std::flush;
+void emitEmbeddedError(std::ostream& output, const std::string& message,
+                       std::uint64_t vtk_request_id) {
+  output << "@@VTK_ERROR ";
+  if (vtk_request_id != 0) output << vtk_request_id << ' ';
+  output << message << '\n' << std::flush;
 }
 
-void emitVtkFrame(std::ostream& output, std::uint64_t frame_number) {
-  output << "@@VTK_FRAME " << frame_number << '\n' << std::flush;
+void emitVtkFrame(std::ostream& output, std::uint64_t frame_number,
+                  std::uint64_t vtk_request_id) {
+  output << "@@VTK_FRAME " << frame_number;
+  if (vtk_request_id != 0) output << ' ' << vtk_request_id;
+  output << '\n' << std::flush;
 }
 
 }  // namespace pcdnav::io

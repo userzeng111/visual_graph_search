@@ -377,7 +377,7 @@ void testInitialValidationFailuresStayFatalButFrameWriteFailuresAreLocal() {
   } catch (const std::runtime_error&) {
     navigation_threw = true;
   }
-  require(navigation_threw && navigation_output.str().empty(),
+  require(navigation_threw && navigation_output.str() == "@@VTK_COMMANDS 1\n",
           "初始导航场景校验异常应向CLI传播，不能伪装为可恢复VTK错误");
 
   pcdnav::NativeOutput invalid_native;
@@ -399,7 +399,7 @@ void testInitialValidationFailuresStayFatalButFrameWriteFailuresAreLocal() {
   } catch (const std::runtime_error&) {
     native_threw = true;
   }
-  require(native_threw && native_output.str().empty(),
+  require(native_threw && native_output.str() == "@@VTK_COMMANDS 1\n",
           "初始原生数据校验异常应传播为构建失败，不能继续正常返回");
 
   pcdnav::controllers::EmbeddedNavigationSession frame_write_failure(
@@ -411,7 +411,8 @@ void testInitialValidationFailuresStayFatalButFrameWriteFailuresAreLocal() {
   std::istringstream frame_commands("close\n");
   std::ostringstream frame_output;
   frame_write_failure.run(frame_commands, frame_output);
-  require(frame_output.str().find("@@VTK_ERROR 渲染帧失败：注入PNG帧写入异常") != std::string::npos &&
+  require(frame_output.str().find("@@VTK_COMMANDS 1\n") == 0 &&
+              frame_output.str().find("@@VTK_ERROR 渲染帧失败：注入PNG帧写入异常") != std::string::npos &&
               frame_output.str().find("@@VTK_FRAME") == std::string::npos,
           "初始PNG帧写入异常应沿旧VTK错误协议返回");
 }
@@ -428,20 +429,21 @@ void testRendererFailureAndNativeProtocolAreSessionLocal() {
         return static_cast<std::uint64_t>(200 + attempts);
       });
   std::istringstream recovery_commands(
-      "view raw 255 0 800 600 3\n"
-      "view raw 255 0 800 600 21\n"
-      "view raw 255 0 800\n"
-      "view raw 255 0 800 600 2\n"
+      "vtk 900 view raw 255 0 800 600 3\n"
+      "vtk 901 view raw 255 0 800 600 3\n"
+      "vtk 902 view raw 255 0 800 600 21\n"
+      "vtk 903 view raw 255 0 800 600 2\n"
       "close\n");
   std::ostringstream recovery_output;
   recovery_session.run(recovery_commands, recovery_output);
-  require(attempts == 3 &&
-              recovery_output.str().find("@@VTK_FRAME 201") != std::string::npos &&
-              recovery_output.str().find("@@VTK_FRAME 203") != std::string::npos &&
+  require(attempts == 4 &&
+              recovery_output.str().find("@@VTK_COMMANDS 1\n") == 0 &&
+              recovery_output.str().find("@@VTK_COMMANDS 1\n@@VTK_FRAME 201\n") == 0 &&
               recovery_output.str().find("@@VTK_FRAME 202") == std::string::npos &&
-              recovery_output.str().find("渲染帧失败：注入单帧异常") != std::string::npos &&
-              recovery_output.str().find("点大小必须是1到20之间的整数像素值") != std::string::npos &&
-              recovery_output.str().find("view 格式应为") != std::string::npos,
+              recovery_output.str().find("@@VTK_FRAME 203 901\n") != std::string::npos &&
+              recovery_output.str().find("@@VTK_FRAME 204 903\n") != std::string::npos &&
+              recovery_output.str().find("@@VTK_ERROR 900 渲染帧失败：注入单帧异常") != std::string::npos &&
+              recovery_output.str().find("@@VTK_ERROR 902 点大小必须是1到20之间的整数像素值") != std::string::npos,
           "视图帧失败后非法命令触发了重试，或后续合法视图未恢复");
 
   pcdnav::NativeOutput native;
@@ -459,15 +461,18 @@ void testRendererFailureAndNativeProtocolAreSessionLocal() {
       });
   std::istringstream commands(
       "view segmentation 255 3 800 600 1\n"
-      "plan 303 0.5 0.3 0 4 hybrid 0 1 2 2 2 auto 6 2 auto\n"
+      "vtk 77 view terrain 255 3 800 600 1\n"
+      "vtk 78 plan 303 0.5 0.3 0 4 hybrid 0 1 2 2 2 auto 6 2 auto\n"
       "close\n");
   std::ostringstream output;
   native_session.run(commands, output);
-  require(frames.size() == 1 && frames.front().stage == pcdnav::EmbeddedStage::Terrain,
+  require(frames.size() == 2 && frames.front().stage == pcdnav::EmbeddedStage::Terrain &&
+              frames.back().stage == pcdnav::EmbeddedStage::Terrain,
           "原生会话接受不支持的导航/阶段命令或污染初始视图");
-  require(output.str().find("@@VTK_FRAME 42") != std::string::npos &&
+  require(output.str().find("@@VTK_COMMANDS 1\n@@VTK_FRAME 42\n") == 0 &&
+          output.str().find("@@VTK_FRAME 43 77\n") != std::string::npos &&
           output.str().find("@@NAV_RESULT") == std::string::npos &&
-          output.str().find("原生输出仅支持") != std::string::npos,
+          output.str().find("@@VTK_ERROR 78 带编号VTK命令只支持视图与相机控制") != std::string::npos,
           "原生视图的限制没有保持为本会话协议错误");
 }
 

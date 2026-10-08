@@ -1,4 +1,5 @@
 #include "pcdnav/algorithms/planning.hpp"
+#include "../src/algorithms/planning/detail/planning.hpp"
 
 #include <cmath>
 #include <iostream>
@@ -13,6 +14,7 @@ using pcdnav::Costmap;
 using pcdnav::PathPoint;
 using pcdnav::PlannerOptions;
 using pcdnav::Vehicle;
+using pcdnav::algorithm_detail::VehicleTraversal;
 
 void require(bool condition, const std::string& message) {
   if (!condition) throw std::runtime_error(message);
@@ -127,6 +129,178 @@ void testAutoGoalsUsesLargestComponent() {
   const auto plan = pcdnav::planWaypoints(cm, vehicle, {start, goal}, options);
   require(plan.success && !plan.fallback,
           "车辆安全直线段上的默认 Hybrid 路径必须成功且不可回退");
+}
+
+void testThinWallBetweenLineSamplesIsRejected() {
+  Costmap cm = makeMap(100, 200, 0.01);
+  Vehicle vehicle;
+  vehicle.length = 0.02;
+  vehicle.width = 0.02;
+  vehicle.safety_margin = 0.0;
+  const PathPoint from{0.525, 0.505, 0.0, 0.0};
+  const PathPoint to{1.525, 0.505, 0.0, 0.0};
+  cm.lethal[cm.index(50, 100)] = 1;
+  VehicleTraversal traversal(cm, false);
+  require(!pcdnav::algorithm_detail::sweepCurveFree(cm, vehicle, from, 0.0,
+              std::numeric_limits<double>::quiet_NaN(), traversal),
+          "零长度扫掠也必须拒绝无效曲率");
+  require(!pcdnav::algorithm_detail::sweepLineFree(cm, vehicle, from,
+              {std::numeric_limits<double>::max(), from.y, 0.0, 0.0}, traversal),
+          "无法用整型表示的扫掠采样数必须安全失败");
+
+  for (int i = 0; i <= 20; ++i) {
+    const double x = from.x + (to.x - from.x) * static_cast<double>(i) / 20.0;
+    require(traversal.poseFree(vehicle,
+                pcdnav::algorithm_detail::poseWithGround(cm, {x, from.y, 0.0, 0.0})),
+            "旧的五厘米采样点应复现漏过一厘米薄墙的条件");
+  }
+  require(!pcdnav::algorithm_detail::sweepLineFree(cm, vehicle, from, to, traversal),
+          "区间包络必须拒绝采样点之间的一厘米薄墙");
+}
+
+void testRotatingCornerBetweenCurveSamplesIsRejected() {
+  Costmap cm = makeMap(500, 500, 0.01);
+  Vehicle vehicle;
+  vehicle.length = 2.0;
+  vehicle.width = 0.1;
+  vehicle.safety_margin = 0.0;
+  vehicle.min_turn_radius = 0.5;
+  const PathPoint start{2.0, 2.0, 0.0, 0.0};
+  cm.lethal[cm.index(205, 201)] = 1;
+  VehicleTraversal traversal(cm, false);
+
+  for (int i = 0; i <= 10; ++i) {
+    const PathPoint sample = pcdnav::algorithm_detail::poseWithGround(
+        cm, pcdnav::algorithm_detail::advanceCurve(start, i * 0.05, 2.0));
+    require(traversal.poseFree(vehicle, sample),
+            "旧的五厘米圆弧采样点应避开仅在转角中途相交的格子");
+  }
+  const PathPoint corner_contact = pcdnav::algorithm_detail::poseWithGround(
+      cm, pcdnav::algorithm_detail::advanceCurve(start, 0.025, 2.0));
+  require(!traversal.poseFree(vehicle, corner_contact),
+          "回归障碍必须只与五厘米采样间的旋转角部相交");
+  require(!pcdnav::algorithm_detail::sweepCurveFree(
+              cm, vehicle, start, 0.5, 2.0, traversal),
+          "旋转角点的区间位移界必须拒绝圆弧擦碰");
+}
+
+void testAdaptiveSweepEnvelopeKeepsNarrowClearance() {
+  Costmap cm = makeMap(100, 200, 0.01);
+  Vehicle vehicle;
+  vehicle.length = 0.02;
+  vehicle.width = 0.02;
+  vehicle.safety_margin = 0.0;
+  for (int col = 50; col <= 150; ++col) cm.lethal[cm.index(52, col)] = 1;
+  VehicleTraversal traversal(cm, false);
+  require(pcdnav::algorithm_detail::sweepLineFree(
+              cm, vehicle, {0.505, 0.505, 0.0, 0.0},
+              {1.505, 0.505, 0.0, 0.0}, traversal),
+          "自适应细分应保留车体与相邻墙面有半厘米真实间隙的合法路线");
+}
+
+void testSweepEnvelopeUsesHighestPossibleCenterGround() {
+  Costmap cm = makeMap(100, 100, 0.01);
+  std::fill(cm.ground_z.begin(), cm.ground_z.end(), 0.0);
+  Vehicle vehicle;
+  vehicle.length = 0.06;
+  vehicle.width = 0.01;
+  vehicle.height = 1.0;
+  vehicle.headroom = 0.0;
+  vehicle.safety_margin = 0.0;
+  cm.ground_z[cm.index(50, 53)] = 1.0;
+  cm.region[cm.index(50, 50)] = 3;
+  cm.ceiling_z[cm.index(50, 50)] = 1.5;
+  VehicleTraversal traversal(cm, false);
+  const double xs[] = {0.505, 0.55, 0.595};
+  for (const double x : xs) {
+    const PathPoint sample = pcdnav::algorithm_detail::poseWithGround(
+        cm, {x, 0.505, 0.0, 0.0});
+    require(traversal.poseFree(vehicle, sample),
+            "原有离散样本位于低地面且满足局部净空");
+  }
+  const PathPoint high_ground_pose = pcdnav::algorithm_detail::poseWithGround(
+      cm, {0.535, 0.505, 0.0, 0.0});
+  require(!traversal.poseFree(vehicle, high_ground_pose),
+          "高地面上的车顶应与相邻低净空格冲突");
+  require(!pcdnav::algorithm_detail::sweepLineFree(
+              cm, vehicle, {xs[0], 0.505, 0.0, 0.0},
+              {xs[2], 0.505, 0.0, 0.0}, traversal),
+          "中心运动范围内最高地面必须参与净空区间认证");
+}
+
+void testSweptLowContactFlagTracksActualFootprint() {
+  const auto initialize_low_layers = [](Costmap& cm) {
+    const size_t count = cm.region.size();
+    cm.layer_mask.assign(count, 0);
+    cm.unclassified.assign(count, 0);
+    cm.non_low_ceiling_z = cm.ceiling_z;
+  };
+  const auto mark_low = [](Costmap& cm, int row, int col) {
+    const int id = cm.index(row, col);
+    cm.region[id] = 2;
+    cm.lethal[id] = 1;
+    cm.layer_mask[id] = 1U << 2;
+    cm.cost[id] = 100.0;
+  };
+
+  Vehicle vehicle;
+  vehicle.length = 0.02;
+  vehicle.width = 0.02;
+  vehicle.height = 0.1;
+  vehicle.headroom = 0.0;
+  vehicle.safety_margin = 0.0;
+  PlannerOptions options;
+  options.planner = "hybrid";
+  options.low_obstacle_policy = pcdnav::LowObstaclePolicy::Allow;
+  options.max_expansions = 50000;
+  options.time_limit_s = 3.0;
+  options.snap_distance = 0.0;
+  options.step_size = 0.35;
+  options.smooth = false;
+  const std::vector<PathPoint> points{{0.205, 0.305, 0.0, 0.0},
+                                      {1.255, 0.305, 0.0, 0.0}};
+
+  Costmap crossing = makeMap(100, 200, 0.01);
+  initialize_low_layers(crossing);
+  for (int row = 0; row < crossing.rows; ++row) {
+    mark_low(crossing, row, 22);
+  }
+  VehicleTraversal allow_crossing(crossing, true);
+  for (int i = 0; i <= 21; ++i) {
+    const double x = points.front().x + 0.05 * i;
+    require(allow_crossing.poseFree(
+                vehicle, pcdnav::algorithm_detail::poseWithGround(
+                             crossing, {x, points.front().y, 0.0, 0.0})),
+            "旧五厘米样本应全部错过一厘米低障，复现触及标志漏报条件");
+  }
+  double contact_fraction = 0.0;
+  require(allow_crossing.poseFree(
+              vehicle, pcdnav::algorithm_detail::poseWithGround(
+                           crossing, {0.225, 0.305, 0.0, 0.0}),
+              nullptr, &contact_fraction) && contact_fraction > 0.0,
+          "回归低障必须与区间内的原车体足迹实际相交");
+  bool touched = false;
+  const double exposure = pcdnav::algorithm_detail::pathLowExposure(
+      crossing, vehicle, points, allow_crossing, false, touched);
+  require(std::isfinite(exposure) && exposure == 0.0 && touched,
+          "五厘米积分样本可保持零分，但区间实际碰到薄低障必须标记触及");
+  const auto crossing_plan = pcdnav::planWaypoints(crossing, vehicle, points, options);
+  require(crossing_plan.success && crossing_plan.path.size() == 4 &&
+              crossing_plan.low_obstacle_used,
+          "Allow 路线实际穿过采样间薄低障时公开结果必须报告使用了低障");
+
+  Costmap neighbor = makeMap(100, 200, 0.01);
+  initialize_low_layers(neighbor);
+  for (int col = 20; col <= 126; ++col) mark_low(neighbor, 32, col);
+  VehicleTraversal allow_neighbor(neighbor, true);
+  touched = false;
+  const double neighbor_exposure = pcdnav::algorithm_detail::pathLowExposure(
+      neighbor, vehicle, points, allow_neighbor, false, touched);
+  require(std::isfinite(neighbor_exposure) && !touched,
+          "只被保守包络触及、车体实际保留五毫米间隙的低障不得误报");
+  const auto neighbor_plan = pcdnav::planWaypoints(neighbor, vehicle, points, options);
+  require(neighbor_plan.success && !neighbor_plan.low_obstacle_used,
+          "公开路线未实际经过相邻低障时不得设置低障使用标志");
 }
 
 void testAutoGoalsRejectsNarrowLargestComponent() {
@@ -617,6 +791,11 @@ int main() {
   try {
     runTest("足迹和净空", testPoseFootprintAndClearance);
     runTest("旋转足迹角部和超界坐标", testRotatedFootprintCornerAndFarCoordinate);
+    runTest("直线采样间薄墙", testThinWallBetweenLineSamplesIsRejected);
+    runTest("圆弧采样间旋转角点", testRotatingCornerBetweenCurveSamplesIsRejected);
+    runTest("自适应包络保留窄净空", testAdaptiveSweepEnvelopeKeepsNarrowClearance);
+    runTest("区间最高地面净空认证", testSweepEnvelopeUsesHighestPossibleCenterGround);
+    runTest("扫掠低障触及标志精确性", testSweptLowContactFlagTracksActualFootprint);
     runTest("栅格路径", testGridPathCarriesGroundAndYaw);
     runTest("自动目标", testAutoGoalsUsesLargestComponent);
     runTest("自动目标避开窄通道", testAutoGoalsRejectsNarrowLargestComponent);

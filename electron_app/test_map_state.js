@@ -473,6 +473,95 @@ async function testMapDependencyInvalidation() {
   assert(vm.runInContext('mapNeedsRebuild', context), '膨胀开启时改车体长宽必须标记地图过期');
 }
 
+async function testBudgetInputValidation() {
+  const { context, elements, flushTimers } = rendererContext({ value: null });
+  const checkCalls = [], runCalls = [];
+  context.window.pcdnav.checkWaypoints = async options => {
+    checkCalls.push(options);
+    return { ok: true, checks: [] };
+  };
+  context.window.pcdnav.runPipeline = async options => {
+    runCalls.push(options);
+    return { ok: false, message: '测试不应提交无效预算' };
+  };
+  loadRenderer(context);
+  const map = {
+    rows: 2, cols: 2, region: [0, 0, 0, 0], baseRegion: [0, 0, 0, 0], inflated: [0, 0, 0, 0],
+    lethal: [0, 0, 0, 0], path: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
+    meta: { rows: 2, cols: 2, resolution: 1, origin_x: 0, origin_y: 0, path_count: 2,
+      path_length: 1.414, vehicle_height: 1.5, headroom: .5,
+      ground_z: [0, 0, 0, 0], ceiling_z: [null, null, null, null], cost: [0, 0, 0, 0] },
+  };
+  vm.runInContext(`__setMapState({navView:${JSON.stringify(map)},stages:null,T:null});`, context);
+  elements.get('pcd').value = 'D:\\maps\\budget-input.pcd';
+  elements.get('start').value = '0,0';
+  elements.get('goal').value = '1,1';
+  const navView = context.window.pcdnavMVC.model.state.navView;
+  const canvas = elements.get('cvNav');
+  const restorePath = () => {
+    navView.path = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
+    navView.meta.path_count = 2;
+    context.window.pcdnavMVC.view.drawNav();
+  };
+
+  elements.get('timeLimit').value = '12';
+  elements.get('timeLimit').listeners.get('input')();
+  assert.equal(navView.path.length, 0, '有效预算修改仍须立即清除旧路线');
+  assert.equal(context.window.pcdnavMVC.model.state.mapNeedsRebuild, false, '有效预算修改不得使地图过期');
+  await flushTimers();
+  assert.equal(checkCalls.length, 1, '有效预算修改仍须触发去抖预检');
+  assert.equal(checkCalls[0].timeLimit, 12, '预检请求必须收集当前有效时间预算');
+
+  for (const [id, value, label] of [
+    ['timeLimit', '0', '单次搜索时间上限'],
+    ['maxExpansions', '9', 'Hybrid A* 最大扩展数'],
+  ]) {
+    restorePath();
+    if (id === 'maxExpansions') elements.get('timeLimit').value = '12';
+    const previousPaintCount = canvas.rectangles.length;
+    const previousCheckCount = checkCalls.length;
+    elements.get('statusNav').textContent = '规划成功 | 旧路线';
+    elements.get(id).value = value;
+    assert.doesNotThrow(() => elements.get(id).listeners.get('input')(),
+      `${label}越界时，真实 input 监听不能抛出未捕获异常`);
+    assert.equal(navView.path.length, 0, `${label}越界后模型路线必须清除`);
+    assert(canvas.rectangles.length > previousPaintCount, `${label}越界后画布必须重绘以擦除旧路线`);
+    assert(elements.get('statusNav').textContent.includes(label), `${label}越界后状态必须说明参数错误`);
+    assert.equal(elements.get(id).attributes.get('aria-invalid'), 'true', `${label}越界必须保留表单校验错误`);
+    await flushTimers();
+    assert.equal(checkCalls.length, previousCheckCount, `${label}越界时不得向原生桥发送预检`);
+  }
+
+  restorePath();
+  const previousCheckCount = checkCalls.length;
+  elements.get('timeLimit').value = '';
+  elements.get('maxExpansions').value = '250000';
+  assert.doesNotThrow(() => elements.get('timeLimit').listeners.get('input')(),
+    '空预算中间态不能退化为按默认值预检');
+  await flushTimers();
+  assert.equal(checkCalls.length, previousCheckCount, '空预算中间态不得排队预检');
+  assert.equal(navView.path.length, 0, '空预算输入仍须清除旧路线');
+  assert(elements.get('statusNav').textContent.includes('单次搜索时间上限'), '空预算输入必须给出可理解的错误状态');
+
+  await elements.get('btnRun').onclick();
+  assert.equal(runCalls.length, 0, '运行入口不得把界面空预算静默替换为默认值后提交');
+  assert(elements.get('statusNav').textContent.includes('单次搜索时间上限'), '拒绝无效预算后应显示明确失败原因');
+  assert.equal(context.window.pcdnavMVC.model.state.running, false, '拒绝无效预算后任务状态必须复原');
+
+  await flushTimers();
+  elements.get('timeLimit').value = '12';
+  elements.get('maxExpansions').value = '250000';
+  elements.get('maxExpansions').listeners.get('input')();
+  await flushTimers();
+  assert.equal(checkCalls.length, previousCheckCount + 1, '预算恢复合法后应重新安排预检');
+  assert.equal(checkCalls.at(-1).timeLimit, 12, '恢复后的预检应使用新时间预算');
+  assert.equal(checkCalls.at(-1).maxExpansions, 250000, '恢复后的预检应使用新扩展预算');
+  assert.equal(navView.path.length, 0, '预算恢复合法后仍须保持旧路线清除');
+  assert.equal(context.window.pcdnavMVC.model.state.mapNeedsRebuild, false, '恢复合法预算不得使地图过期');
+  assert(!elements.get('statusNav').textContent.includes('参数无效'), '预算恢复合法后错误状态应消失');
+  assert.equal(elements.get('performanceValidation').dataset.state, 'ready', '预算恢复合法后性能表单应恢复有效状态');
+}
+
 async function testPipelineDependentControlsToggle() {
   const { context, elements } = rendererContext({ value: null });
   loadRenderer(context);
@@ -1193,6 +1282,7 @@ async function testSettingsReadFailure() {
   await testRendererEmbeddedVtk();
   await testPipelineProgressAndReusePatch();
   await testMapDependencyInvalidation();
+  await testBudgetInputValidation();
   await testPipelineDependentControlsToggle();
   await testRendererNativeOutput();
   await testVtkLateCommandAcrossReset();

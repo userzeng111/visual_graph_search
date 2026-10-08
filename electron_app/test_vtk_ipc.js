@@ -131,6 +131,142 @@ async function testNavigationTimeoutCoversBudgetAndClosesViewer() {
   }
 }
 
+function makeServiceVtkViewer(service, exportDir, vtkCommandsVersion, commands, closeCommands = []) {
+  const viewer = {
+    closed: false, ready: true, initialFrameReady: true, initialFramePromise: Promise.resolve(),
+    commandTail: Promise.resolve(), payloadReady: true, readingFrame: false,
+    pendingFrameSequence: null, pendingFrameCommandId: null, lastSeenSequence: 0,
+    lastDeliveredSequence: 0, frameAck: null, navAck: null, checkSequence: 0,
+    vtkCommandsVersion, vtkCommandSequence: 0, generation: 1, exportDir,
+    onFrame() {}, onLog() {},
+    child: {
+      killed: false, exitCode: null,
+      stdin: {
+        write(command, callback) { commands.push(command.trim()); callback?.(); },
+        end(command) { closeCommands.push(command); },
+      },
+      kill() { this.killed = true; },
+    },
+  };
+  service.activeViewer = viewer;
+  return viewer;
+}
+
+async function testVtkCommandAckCorrelationAndLegacyTimeout() {
+  const exportDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pcdnav-vtk-ack-'));
+  const timers = [];
+  const commands = [];
+  const legacyCommands = [];
+  const closeCommands = [];
+  const originalSetTimeout = global.setTimeout;
+  const originalClearTimeout = global.clearTimeout;
+  global.setTimeout = (callback, milliseconds, ...args) => {
+    const timer = {
+      milliseconds,
+      callback: () => callback(...args),
+      cleared: false,
+      unref() { return this; },
+    };
+    timers.push(timer);
+    return timer;
+  };
+  global.clearTimeout = (timer) => { if (timer) timer.cleared = true; };
+
+  try {
+    const service = new PcdNavigationService({ cliPath: 'mock' });
+    const viewer = makeServiceVtkViewer(service, exportDir, 1, commands);
+    const first = service.queueVtkCommand(viewer, 'view terrain 255 0 640 480');
+    first.catch(() => {});
+    for (let attempt = 0; attempt < 8 && !viewer.frameAck; attempt += 1) await Promise.resolve();
+    assert.equal(commands[0], 'vtk 1 view terrain 255 0 640 480', '新协议必须给视图命令加编号');
+    viewer.frameAck.timeout.callback();
+    await assert.rejects(first, /超时/, '第一条新协议命令超时必须结束自己的等待');
+
+    const second = service.queueVtkCommand(viewer, 'reset');
+    second.catch(() => {});
+    for (let attempt = 0; attempt < 8 && viewer.frameAck?.commandId !== 2; attempt += 1) await Promise.resolve();
+    assert.equal(viewer.frameAck.commandId, 2, '超时后新协议viewer仍可发送下一条命令');
+
+    fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('命令1迟到帧'));
+    fs.writeFileSync(path.join(exportDir, 'vtk_stage.txt'), '命令1');
+    service.queueFrame(viewer, 1, 1);
+    await new Promise((resolve) => originalSetTimeout(resolve, 20));
+    assert.equal(viewer.frameAck.commandId, 2, '命令1成功迟到帧不得确认命令2');
+
+    fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('命令2匹配帧'));
+    fs.writeFileSync(path.join(exportDir, 'vtk_stage.txt'), '命令2');
+    service.queueFrame(viewer, 2, 2);
+    const secondResult = await Promise.race([
+      second,
+      new Promise((resolve) => originalSetTimeout(() => resolve(null), 500)),
+    ]);
+    assert(secondResult, '命令2必须由自己的帧ACK完成');
+    assert.equal(secondResult.sequence, 2);
+
+    const third = service.queueVtkCommand(viewer, 'wheel 1');
+    third.catch(() => {});
+    for (let attempt = 0; attempt < 8 && viewer.frameAck?.commandId !== 3; attempt += 1) await Promise.resolve();
+    viewer.frameAck.timeout.callback();
+    await assert.rejects(third, /超时/);
+    const fourth = service.queueVtkCommand(viewer, 'focus 1 2 10');
+    fourth.catch(() => {});
+    for (let attempt = 0; attempt < 8 && viewer.frameAck?.commandId !== 4; attempt += 1) await Promise.resolve();
+    assert.equal(viewer.frameAck.commandId, 4);
+    service.rejectFrameAck(viewer, '命令3迟到错误', 3);
+    assert.equal(viewer.frameAck.commandId, 4, '命令3迟到错误不得拒绝命令4');
+
+    fs.unlinkSync(path.join(exportDir, 'vtk_frame.png'));
+    service.queueFrame(viewer, 3, 3);
+    await new Promise((resolve) => originalSetTimeout(resolve, 20));
+    assert.equal(viewer.frameAck.commandId, 4,
+      '命令3迟到帧读取失败不得拒绝命令4');
+    fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('命令4匹配帧'));
+    service.queueFrame(viewer, 4, 4);
+    const fourthResult = await Promise.race([
+      fourth,
+      new Promise((resolve) => originalSetTimeout(() => resolve(null), 500)),
+    ]);
+    assert(fourthResult, '命令4必须由自己的帧ACK完成');
+    assert.equal(fourthResult.sequence, 4);
+
+    const legacyService = new PcdNavigationService({ cliPath: 'mock' });
+    const legacyViewer = makeServiceVtkViewer(legacyService, exportDir, 0, legacyCommands);
+    const legacyRequest = legacyService.queueVtkCommand(legacyViewer, 'reset');
+    for (let attempt = 0; attempt < 8 && !legacyViewer.frameAck; attempt += 1) await Promise.resolve();
+    assert.deepStrictEqual(legacyCommands, ['reset'], '旧CLI仍接收原始VTK命令');
+    fs.writeFileSync(path.join(exportDir, 'vtk_frame.png'), Buffer.from('旧CLI正常帧'));
+    legacyService.queueFrame(legacyViewer, 1);
+    const legacyResult = await Promise.race([
+      legacyRequest,
+      new Promise((resolve) => originalSetTimeout(() => resolve(null), 500)),
+    ]);
+    assert(legacyResult && legacyResult.sequence === 1, '旧CLI原始帧响应仍能正常确认');
+
+    const oldTimeoutService = new PcdNavigationService({ cliPath: 'mock' });
+    const oldTimeoutViewer = makeServiceVtkViewer(
+      oldTimeoutService, exportDir, 0, legacyCommands, closeCommands,
+    );
+    const oldRequest = oldTimeoutService.queueVtkCommand(oldTimeoutViewer, 'view terrain 255 0 640 480');
+    oldRequest.catch(() => {});
+    for (let attempt = 0; attempt < 8 && !oldTimeoutViewer.frameAck; attempt += 1) await Promise.resolve();
+    oldTimeoutViewer.frameAck.timeout.callback();
+    await assert.rejects(oldRequest, /超时/, '旧CLI帧ACK超时必须明确失败');
+    assert(oldTimeoutViewer.closed && oldTimeoutService.activeViewer === null,
+      '旧CLI帧ACK超时后必须作废viewer，避免迟到帧被后续请求复用');
+    const afterTimeout = oldTimeoutService.queueVtkCommand(oldTimeoutViewer, 'reset');
+    await assert.rejects(afterTimeout, /没有可用/, '旧CLI失效viewer不得继续接收VTK命令');
+    assert.deepStrictEqual(closeCommands, ['close\n'], '旧CLI超时必须请求关闭原生会话');
+  } finally {
+    global.setTimeout = originalSetTimeout;
+    global.clearTimeout = originalClearTimeout;
+    for (const filename of ['vtk_frame.png', 'vtk_stage.txt']) {
+      const file = path.join(exportDir, filename);
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    }
+    fs.rmdirSync(exportDir);
+  }
+}
+
 function writeNativeExport(exportDir, backend) {
   fs.mkdirSync(exportDir, { recursive: true });
   const stages = backend === 'grid_map' ? ['raw', 'terrain'] : ['raw', 'terrain', 'segmentation', 'ground', 'obstacles'];
@@ -159,14 +295,19 @@ class MockChild extends EventEmitter {
     this.killed = false;
     this.exitCode = null;
     this.commands = [];
+    this.wireCommands = [];
     this.nextSequence = 2;
     this.stdin = new Writable({
       write: (chunk, _encoding, callback) => {
-        const command = String(chunk).trim();
+        const wireCommand = String(chunk).trim();
+        this.wireCommands.push(wireCommand);
+        const parts = wireCommand.split(' ');
+        const commandId = parts[0] === 'vtk' ? Number(parts[1]) : null;
+        const command = commandId === null ? wireCommand : parts.slice(2).join(' ');
         this.commands.push(command);
         if (command === 'close') process.nextTick(() => this.close(0));
         if (command.startsWith('view ') || command.startsWith('focus ') || command === 'reset') {
-          this.frame(this.nextSequence++);
+          this.frame(this.nextSequence++, commandId);
         }
         if (/^(check|plan) /.test(command)) {
           const parts = command.split(' ');
@@ -199,12 +340,12 @@ class MockChild extends EventEmitter {
     });
   }
 
-  frame(sequence) {
+  frame(sequence, commandId = null) {
     fs.writeFileSync(path.join(this.exportDir, 'vtk_frame.png'), Buffer.from(`帧${sequence}`));
     if (this.stageDescription !== undefined) {
       fs.writeFileSync(path.join(this.exportDir, 'vtk_stage.txt'), this.stageDescription, 'utf8');
     }
-    this.stdout.write(`@@VTK_FRAME ${sequence}\n`);
+    this.stdout.write(`@@VTK_FRAME ${sequence}${commandId === null ? '' : ` ${commandId}`}\n`);
   }
 
   releaseNavigation() {
@@ -288,9 +429,10 @@ function makeHarness(missingInitialFrame = false, includeLayerMask = true, norma
     children.push(child);
     process.nextTick(() => {
       if (exitBeforeReady !== null) { child.close(exitBeforeReady); return; }
+      const commandCapability = configuration.vtkCommands === false ? '' : '@@VTK_COMMANDS 1\n';
       child.stdout.write(nativeOutput
-        ? '原生构建耗时 37 ms\n原生准备完成\n@@VTK_FRAME 0\n@@NATIVE_READY\n@@VTK_READY\n@@VTK_FRAME 1\n'
-        : '总耗时 42 ms\n准备完成\n@@NAV_READY 1\n@@VTK_READY\n@@VTK_FRAME 0\n@@VTK_FRAME 1\n');
+        ? `原生构建耗时 37 ms\n原生准备完成\n@@VTK_FRAME 0\n@@NATIVE_READY\n@@VTK_READY\n${commandCapability}@@VTK_FRAME 1\n`
+        : `总耗时 42 ms\n准备完成\n@@NAV_READY 1\n@@VTK_READY\n${commandCapability}@@VTK_FRAME 0\n@@VTK_FRAME 1\n`);
     });
     return child;
   };
@@ -343,6 +485,7 @@ function mainEvent(harness) { return eventFrom(harness.owner); }
 async function run() {
   await testCheckSupersededWhileWaitingForInitialFrame();
   await testNavigationTimeoutCoversBudgetAndClosesViewer();
+  await testVtkCommandAckCorrelationAndLegacyTimeout();
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), 'pcdnav-vtk-test-'));
   const executable = path.join(temporary, 'pcdnav_cli.exe');
   fs.writeFileSync(executable, 'mock');

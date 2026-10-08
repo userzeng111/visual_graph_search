@@ -38,10 +38,12 @@ PathPoint poseWithGround(const Costmap& cm, PathPoint pose);
 PathPoint advanceCurve(const PathPoint& pose, double signed_length, double curvature);
 bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
                     const PathPoint& start, double signed_length, double curvature,
-                    const VehicleTraversal& traversal, double* low_exposure = nullptr);
+                    const VehicleTraversal& traversal, double* low_exposure = nullptr,
+                    bool* touched_low = nullptr);
 bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
                    const PathPoint& from, const PathPoint& to,
-                   const VehicleTraversal& traversal, double* low_exposure = nullptr);
+                   const VehicleTraversal& traversal, double* low_exposure = nullptr,
+                   bool* touched_low = nullptr);
 bool makeConstantCurve(const PathPoint& from, const PathPoint& to,
                        const Vehicle& vehicle, double& signed_length,
                        double& curvature);

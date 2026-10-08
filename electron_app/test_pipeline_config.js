@@ -17,6 +17,10 @@ assert(config.cliArguments({ fragmentFilterEnabled: false }).includes('--no-frag
 assert.equal(defaults.processingThreads, 0);
 assert.equal(defaults.timeLimit, 6);
 assert.equal(defaults.maxExpansions, 150000);
+for (const id of ['timeLimit', 'maxExpansions']) {
+  assert.equal(config.validateField(config.fields.find(field => field.id === id), ''), false,
+    `${id}的空输入必须由界面校验拒绝`);
+}
 const performanceGroup = config.groups.find(group => group.id === 'performance');
 assert.match(performanceGroup.description, /之后发起的路径搜索/);
 assert.match(performanceGroup.description, /按单次搜索计/);

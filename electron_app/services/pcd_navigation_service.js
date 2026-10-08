@@ -69,9 +69,10 @@ class PcdNavigationService {
     ack.reject(new Error(reason));
   }
 
-  rejectFrameAck(viewer, reason) {
+  rejectFrameAck(viewer, reason, commandId) {
     if (!viewer.frameAck) return;
     const ack = viewer.frameAck;
+    if (commandId !== undefined && ack.commandId !== commandId) return;
     viewer.frameAck = null;
     clearTimeout(ack.timeout);
     ack.reject(new Error(reason));
@@ -131,7 +132,9 @@ class PcdNavigationService {
       while (this.isActiveViewer(viewer) && viewer.payloadReady &&
              viewer.pendingFrameSequence !== null) {
         const sequence = viewer.pendingFrameSequence;
+        const commandId = viewer.pendingFrameCommandId;
         viewer.pendingFrameSequence = null;
+        viewer.pendingFrameCommandId = null;
         let png, description;
         try {
           [png, description] = await Promise.all([
@@ -145,8 +148,8 @@ class PcdNavigationService {
         } catch (error) {
           this.emitLog(viewer, `[VTK 帧读取失败] ${error.message}\n`);
           if (!viewer.initialFrameReady) this.rejectInitialFrame(viewer, '无法读取嵌入式 VTK 初始帧');
-          if (viewer.frameAck && sequence >= viewer.frameAck.minimumSequence) {
-            this.rejectFrameAck(viewer, '无法读取嵌入式 VTK 帧');
+          if (viewer.frameAck && this.matchesFrameAck(viewer.frameAck, sequence, commandId)) {
+            this.rejectFrameAck(viewer, '无法读取嵌入式 VTK 帧', viewer.frameAck.commandId);
           }
           continue;
         }
@@ -164,7 +167,7 @@ class PcdNavigationService {
           viewer.initialFrameReady = true;
           viewer.resolveInitialFrame();
         }
-        if (viewer.frameAck && sequence >= viewer.frameAck.minimumSequence) {
+        if (viewer.frameAck && this.matchesFrameAck(viewer.frameAck, sequence, commandId)) {
           const ack = viewer.frameAck;
           viewer.frameAck = null;
           clearTimeout(ack.timeout);
@@ -179,11 +182,18 @@ class PcdNavigationService {
     }
   }
 
-  queueFrame(viewer, sequence) {
+  matchesFrameAck(ack, sequence, commandId) {
+    return ack.commandId === null
+      ? commandId === null && sequence >= ack.minimumSequence
+      : commandId === ack.commandId;
+  }
+
+  queueFrame(viewer, sequence, commandId = null) {
     if (!this.isActiveViewer(viewer) || !Number.isSafeInteger(sequence) || sequence < 0 ||
         sequence <= viewer.lastSeenSequence) return;
     viewer.lastSeenSequence = sequence;
     viewer.pendingFrameSequence = Math.max(viewer.pendingFrameSequence ?? -1, sequence);
+    viewer.pendingFrameCommandId = commandId;
     if (viewer.payloadReady) void this.publishLatestFrame(viewer);
   }
 
@@ -195,14 +205,25 @@ class PcdNavigationService {
       await viewer.initialFramePromise;
       if (!this.isActiveViewer(viewer)) throw new Error('嵌入式 VTK 视图已关闭');
       return new Promise((resolve, reject) => {
+        const commandId = viewer.vtkCommandsVersion === 1 ? ++viewer.vtkCommandSequence : null;
+        if (commandId !== null && !Number.isSafeInteger(commandId)) {
+          reject(new Error('VTK命令编号超出有效范围'));
+          return;
+        }
         const minimumSequence = viewer.lastSeenSequence + 1;
-        const timeout = setTimeout(() => this.rejectFrameAck(viewer, '等待嵌入式 VTK 帧超时'), 5000);
-        viewer.frameAck = { minimumSequence, resolve, reject, timeout };
+        const timeout = setTimeout(() => {
+          this.rejectFrameAck(viewer, '等待嵌入式 VTK 帧超时', commandId);
+          if (commandId === null) this.closeViewer(viewer);
+        }, 5000);
+        viewer.frameAck = { commandId, minimumSequence, resolve, reject, timeout };
         try {
-          viewer.child.stdin.write(`${command}\n`, (error) => {
-            if (error) this.rejectFrameAck(viewer, `发送 VTK 命令失败：${error.message}`);
+          const line = commandId === null ? command : `vtk ${commandId} ${command}`;
+          viewer.child.stdin.write(`${line}\n`, (error) => {
+            if (error) this.rejectFrameAck(viewer, `发送 VTK 命令失败：${error.message}`, commandId);
           });
-        } catch (error) { this.rejectFrameAck(viewer, `发送 VTK 命令失败：${error.message}`); }
+        } catch (error) {
+          this.rejectFrameAck(viewer, `发送 VTK 命令失败：${error.message}`, commandId);
+        }
       });
     };
     const queued = viewer.commandTail.then(execute, execute);
@@ -388,6 +409,7 @@ class PcdNavigationService {
           rejectInitialFrame: rejectInitialFramePromise,
           readingFrame: false,
           pendingFrameSequence: null,
+          pendingFrameCommandId: null,
           lastSeenSequence: -1,
           lastDeliveredSequence: -1,
           frameAck: null,
@@ -395,6 +417,8 @@ class PcdNavigationService {
           navSupported: false,
           checkSequence: 0,
           nativeOutput,
+          vtkCommandsVersion: 0,
+          vtkCommandSequence: 0,
           nativeReady: false,
           vtkReady: false,
           mapSignature: signature,
@@ -488,6 +512,10 @@ class PcdNavigationService {
             else viewer.navSupported = true;
             return;
           }
+          if (line === '@@VTK_COMMANDS 1') {
+            viewer.vtkCommandsVersion = 1;
+            return;
+          }
           const navigation = /^@@NAV_RESULT (\d+) (.*)$/.exec(line);
           if (navigation) {
             const ack = viewer.navAck;
@@ -518,16 +546,29 @@ class PcdNavigationService {
             else activateEmbeddedViewer();
             return;
           }
+          const vtkCommandError = /^@@VTK_ERROR (\d+) (.*)$/.exec(line);
+          if (vtkCommandError) {
+            const commandId = Number(vtkCommandError[1]);
+            const message = vtkCommandError[2] || '视图操作失败';
+            appendLog(`[VTK 错误] ${message}\n`);
+            this.rejectFrameAck(viewer, message, commandId);
+            return;
+          }
           const vtkError = /^@@VTK_ERROR(?:\s+(.*))?$/.exec(line);
           if (vtkError) {
             const message = vtkError[1] || '视图操作失败';
             appendLog(`[VTK 错误] ${message}\n`);
-            this.rejectFrameAck(viewer, message);
+            this.rejectFrameAck(viewer, message, null);
             return;
           }
-          const frame = /^@@VTK_FRAME\s+(\d+)$/.exec(line);
+          const frame = /^@@VTK_FRAME\s+(\d+)(?:\s+(\d+))?$/.exec(line);
           if (frame) {
-            this.queueFrame(viewer, Number(frame[1]));
+            const commandId = frame[2] === undefined ? null : Number(frame[2]);
+            if (commandId !== null && (!Number.isSafeInteger(commandId) || commandId <= 0)) {
+              appendLog('[原生协议错误] VTK命令编号无效，已忽略帧响应。\n');
+              return;
+            }
+            this.queueFrame(viewer, Number(frame[1]), commandId);
             return;
           }
           if (line.startsWith('@@')) {

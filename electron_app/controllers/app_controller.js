@@ -102,6 +102,8 @@ async function initializeSettings() {
 }
 
 function collectPipelineOptions(useAuto = false, costmapOnly = false) {
+  const validationError = view.validatePipelineForm();
+  if (validationError) throw new Error(validationError);
   model.state.pcd = $('pcd').value;
   model.setWaypoints({ start: $('start').value, goal: $('goal').value,
     via: $('via').value, inspect: $('inspect').value });
@@ -135,7 +137,15 @@ function showWaypointChecks(checks, roles, writeLog = true) {
 function scheduleWaypointCheck() {
   invalidateChecks();
   if (!state.navView || state.running || typeof bridge.checkWaypoints !== 'function') return;
-  const options = collectPipelineOptions();
+  let options;
+  try { options = collectPipelineOptions(); }
+  catch (error) {
+    state.precheckMessage = `参数无效：${error.message || error}`;
+    $('waypointStatus').textContent = state.precheckMessage;
+    updatePlanHint();
+    $('statusNav').textContent = $('planHint').textContent;
+    return;
+  }
   const roles = waypointRoles(options);
   if (!roles.length) return;
   const sequence = state.checkSequence;

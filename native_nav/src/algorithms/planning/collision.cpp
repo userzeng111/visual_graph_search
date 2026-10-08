@@ -8,6 +8,165 @@
 namespace pcdnav::algorithm_detail {
 namespace {
 constexpr double kPi = 3.14159265358979323846;
+constexpr int kMaxSweepSubdivisionDepth = 24;
+constexpr int kMaxSweepCertificationChecks = 4096;
+constexpr int kMaxCenterGroundCells = 256;
+
+bool centerGroundUpperBound(const Costmap& cm, const PathPoint& center,
+                            double center_motion_bound, double& max_ground) {
+  if (!std::isfinite(center.x) || !std::isfinite(center.y) ||
+      !std::isfinite(center_motion_bound) || center_motion_bound < 0.0) {
+    return false;
+  }
+  const double outward_motion = std::nextafter(
+      center_motion_bound, std::numeric_limits<double>::infinity());
+  const double min_x = std::nextafter(
+      center.x - outward_motion, -std::numeric_limits<double>::infinity());
+  const double min_y = std::nextafter(
+      center.y - outward_motion, -std::numeric_limits<double>::infinity());
+  const double max_x = std::nextafter(
+      center.x + outward_motion, std::numeric_limits<double>::infinity());
+  const double max_y = std::nextafter(
+      center.y + outward_motion, std::numeric_limits<double>::infinity());
+  int first_row = 0, first_col = 0, last_row = 0, last_col = 0;
+  if (!worldToCellSafe(cm, min_x, min_y, first_row, first_col) ||
+      !worldToCellSafe(cm, max_x, max_y, last_row, last_col) ||
+      first_row < 0 || first_col < 0 || last_row >= cm.rows ||
+      last_col >= cm.cols || first_row > last_row || first_col > last_col) {
+    return false;
+  }
+  const auto row_count = static_cast<long long>(last_row) - first_row + 1;
+  const auto col_count = static_cast<long long>(last_col) - first_col + 1;
+  if (row_count * col_count > kMaxCenterGroundCells) return false;
+
+  max_ground = -std::numeric_limits<double>::infinity();
+  for (int row = first_row; row <= last_row; ++row) {
+    for (int col = first_col; col <= last_col; ++col) {
+      const size_t id = static_cast<size_t>(row) * static_cast<size_t>(cm.cols) +
+                        static_cast<size_t>(col);
+      const double ground = cm.ground_z[id];
+      if (!std::isfinite(ground)) return false;
+      max_ground = std::max(max_ground, ground);
+    }
+  }
+  return std::isfinite(max_ground);
+}
+
+bool certifySweepInterval(const Costmap& cm, const Vehicle& vehicle,
+                          const PathPoint& start, double signed_length,
+                          double curvature, const VehicleTraversal& traversal,
+                          int depth, int& checks_remaining,
+                          bool* touched_low) {
+  if (--checks_remaining < 0 || !std::isfinite(signed_length) ||
+      !std::isfinite(curvature)) {
+    return false;
+  }
+
+  const double half_length = signed_length * 0.5;
+  if (half_length == 0.0) return false;
+  PathPoint middle = poseWithGround(cm, advanceCurve(start, half_length, curvature));
+  double middle_low_fraction = 0.0;
+  if (!std::isfinite(middle.z) ||
+      !traversal.poseFree(vehicle, middle, nullptr,
+                          touched_low ? &middle_low_fraction : nullptr)) {
+    return false;
+  }
+  if (touched_low && middle_low_fraction > 0.0) *touched_low = true;
+  const auto split = [&]() {
+    const double min_interval = std::max(1e-9, cm.resolution * 1e-7);
+    if (depth >= kMaxSweepSubdivisionDepth ||
+        std::abs(signed_length) <= min_interval || checks_remaining <= 0) {
+      return false;
+    }
+    const PathPoint second_start = advanceCurve(start, half_length, curvature);
+    return certifySweepInterval(cm, vehicle, start, half_length, curvature,
+                                traversal, depth + 1, checks_remaining,
+                                touched_low) &&
+           certifySweepInterval(cm, vehicle, second_start,
+                                signed_length - half_length, curvature,
+                                traversal, depth + 1, checks_remaining,
+                                touched_low);
+  };
+
+  const double center_motion = std::nextafter(
+      std::abs(half_length), std::numeric_limits<double>::infinity());
+  const double half_vehicle_length = std::nextafter(
+      vehicle.length * 0.5 + vehicle.safety_margin,
+      std::numeric_limits<double>::infinity());
+  const double half_vehicle_width = std::nextafter(
+      vehicle.width * 0.5 + vehicle.safety_margin,
+      std::numeric_limits<double>::infinity());
+  const double corner_radius = std::nextafter(
+      std::hypot(half_vehicle_length, half_vehicle_width),
+      std::numeric_limits<double>::infinity());
+  const double turn_radius = std::abs(curvature) >= 1e-10
+      ? 1.0 / std::abs(curvature)
+      : 0.0;
+  const double coordinate_scale = std::max({
+      1.0, std::abs(start.x), std::abs(start.y), std::abs(middle.x),
+      std::abs(middle.y), std::abs(cm.origin_x), std::abs(cm.origin_y),
+      cm.source_grid ? std::abs(cm.source_origin_x) : 0.0,
+      cm.source_grid ? std::abs(cm.source_origin_y) : 0.0,
+      std::abs(half_length), corner_radius, turn_radius});
+  const double rounding_padding = std::nextafter(
+      coordinate_scale * (64.0 * std::numeric_limits<double>::epsilon()),
+      std::numeric_limits<double>::infinity());
+  const double angle_scale = std::max({
+      1.0, std::abs(start.yaw), std::abs(curvature * half_length)});
+  const double angle_padding = std::nextafter(
+      angle_scale * (64.0 * std::numeric_limits<double>::epsilon()),
+      std::numeric_limits<double>::infinity());
+  const double angular_motion = std::nextafter(
+      std::abs(curvature) * center_motion + angle_padding,
+      std::numeric_limits<double>::infinity());
+  const double rotation_motion = std::nextafter(
+      corner_radius * angular_motion,
+      std::numeric_limits<double>::infinity());
+  const double body_motion = std::nextafter(
+      center_motion + rotation_motion + rounding_padding,
+      std::numeric_limits<double>::infinity());
+  double max_center_ground = 0.0;
+  if (!std::isfinite(body_motion) ||
+      !centerGroundUpperBound(cm, middle,
+                              std::nextafter(center_motion + rounding_padding,
+                                             std::numeric_limits<double>::infinity()),
+                              max_center_ground)) {
+    return split();
+  }
+
+  Vehicle envelope_vehicle = vehicle;
+  envelope_vehicle.safety_margin = std::nextafter(
+      vehicle.safety_margin + body_motion,
+      std::numeric_limits<double>::infinity());
+  if (max_center_ground > middle.z) {
+    const double ground_headroom = std::nextafter(
+        max_center_ground - middle.z,
+        std::numeric_limits<double>::infinity());
+    envelope_vehicle.headroom = std::nextafter(
+        vehicle.headroom + ground_headroom,
+        std::numeric_limits<double>::infinity());
+  }
+  if (!std::isfinite(envelope_vehicle.safety_margin) ||
+      !std::isfinite(envelope_vehicle.headroom)) {
+    return split();
+  }
+  double envelope_low_fraction = 0.0;
+  if (traversal.poseFree(envelope_vehicle, middle, nullptr,
+                         touched_low && !*touched_low
+                             ? &envelope_low_fraction : nullptr)) {
+    if (!touched_low || *touched_low || envelope_low_fraction <= 0.0) return true;
+  }
+  return split();
+}
+
+bool certifySweep(const Costmap& cm, const Vehicle& vehicle,
+                  const PathPoint& start, double signed_length,
+                  double curvature, const VehicleTraversal& traversal,
+                  bool* touched_low) {
+  int checks_remaining = kMaxSweepCertificationChecks;
+  return certifySweepInterval(cm, vehicle, start, signed_length, curvature,
+                              traversal, 0, checks_remaining, touched_low);
+}
 }
 double normalizeYaw(double yaw) {
   if (!std::isfinite(yaw)) return missingHeight;
@@ -95,10 +254,22 @@ PathPoint advanceCurve(const PathPoint& pose, double signed_length,
 bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
                     const PathPoint& pose, double signed_length,
                     double curvature, const VehicleTraversal& traversal,
-                    double* low_exposure) {
+                    double* low_exposure, bool* touched_low) {
+  if (!hasMapStorage(cm) || !std::isfinite(signed_length) ||
+      !std::isfinite(curvature)) return false;
+  if (signed_length == 0.0) {
+    double low_fraction = 0.0;
+    const bool free = traversal.poseFree(
+        vehicle, poseWithGround(cm, pose), nullptr,
+        touched_low ? &low_fraction : nullptr);
+    if (touched_low && low_fraction > 0.0) *touched_low = true;
+    return free;
+  }
   const double spacing = std::max(0.05, cm.resolution * 0.5);
-  const int samples = std::max(1, static_cast<int>(std::ceil(
-      std::abs(signed_length) / spacing)));
+  const double sample_count = std::ceil(std::abs(signed_length) / spacing);
+  if (!std::isfinite(sample_count) ||
+      sample_count >= std::numeric_limits<int>::max()) return false;
+  const int samples = std::max(1, static_cast<int>(sample_count));
   for (int i = 0; i <= samples; ++i) {
     PathPoint sample = advanceCurve(
         pose, signed_length * static_cast<double>(i) / samples, curvature);
@@ -106,10 +277,18 @@ bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
     double low_fraction = 0.0;
     if (!std::isfinite(sample.z) ||
         !traversal.poseFree(vehicle, sample, nullptr, &low_fraction)) return false;
+    if (touched_low && low_fraction > 0.0) *touched_low = true;
     if (low_exposure) {
       const double weight = (i == 0 || i == samples) ? 0.5 : 1.0;
       *low_exposure += std::abs(signed_length) / samples * low_fraction * weight;
     }
+  }
+  for (int i = 0; i < samples; ++i) {
+    const double from_length = signed_length * static_cast<double>(i) / samples;
+    const double to_length = signed_length * static_cast<double>(i + 1) / samples;
+    const PathPoint interval_start = advanceCurve(pose, from_length, curvature);
+    if (!certifySweep(cm, vehicle, interval_start, to_length - from_length,
+                      curvature, traversal, touched_low)) return false;
   }
   return true;
 }
@@ -117,14 +296,25 @@ bool sweepCurveFree(const Costmap& cm, const Vehicle& vehicle,
 bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
                    const PathPoint& from, const PathPoint& to,
                    const VehicleTraversal& traversal,
-                   double* low_exposure) {
+                   double* low_exposure, bool* touched_low) {
+  if (!hasMapStorage(cm)) return false;
   const double dx = to.x - from.x;
   const double dy = to.y - from.y;
   const double distance = std::hypot(dx, dy);
-  if (distance < 1e-9) return traversal.poseFree(vehicle, poseWithGround(cm, from));
+  if (!std::isfinite(distance)) return false;
+  if (distance < 1e-9) {
+    double low_fraction = 0.0;
+    const bool free = traversal.poseFree(
+        vehicle, poseWithGround(cm, from), nullptr,
+        touched_low ? &low_fraction : nullptr);
+    if (touched_low && low_fraction > 0.0) *touched_low = true;
+    return free;
+  }
   const double yaw = std::atan2(dy, dx);
-  const int samples = std::max(
-      1, static_cast<int>(std::ceil(distance / std::max(0.05, cm.resolution * 0.5))));
+  const double sample_count = std::ceil(distance / std::max(0.05, cm.resolution * 0.5));
+  if (!std::isfinite(sample_count) ||
+      sample_count >= std::numeric_limits<int>::max()) return false;
+  const int samples = std::max(1, static_cast<int>(sample_count));
   for (int i = 0; i <= samples; ++i) {
     const double t = static_cast<double>(i) / samples;
     PathPoint sample{from.x + dx * t, from.y + dy * t, yaw, 0.0};
@@ -132,10 +322,17 @@ bool sweepLineFree(const Costmap& cm, const Vehicle& vehicle,
     double low_fraction = 0.0;
     if (!std::isfinite(sample.z) ||
         !traversal.poseFree(vehicle, sample, nullptr, &low_fraction)) return false;
+    if (touched_low && low_fraction > 0.0) *touched_low = true;
     if (low_exposure) {
       const double weight = (i == 0 || i == samples) ? 0.5 : 1.0;
       *low_exposure += distance / samples * low_fraction * weight;
     }
+  }
+  for (int i = 0; i < samples; ++i) {
+    const double t = static_cast<double>(i) / samples;
+    const PathPoint interval_start{from.x + dx * t, from.y + dy * t, yaw, 0.0};
+    if (!certifySweep(cm, vehicle, interval_start, distance / samples, 0.0,
+                      traversal, touched_low)) return false;
   }
   return true;
 }
@@ -314,10 +511,10 @@ double pathLowExposure(const Costmap& cm, const Vehicle& vehicle,
         return std::numeric_limits<double>::infinity();
       }
       safe = sweepCurveFree(cm, vehicle, path[i - 1], signed_length, curvature,
-                            traversal, &exposure);
+                            traversal, &exposure, &touched_low);
     } else {
       safe = sweepLineFree(cm, vehicle, path[i - 1], path[i], traversal,
-                           &exposure);
+                           &exposure, &touched_low);
     }
     if (!safe) {
       return std::numeric_limits<double>::infinity();
